@@ -13,7 +13,7 @@ import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useRef, useCallback , useMemo} from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet,
-  FlatList, StatusBar, ActivityIndicator,
+  FlatList, ActivityIndicator,
 } from 'react-native';
 import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
@@ -124,7 +124,6 @@ export default function InChatSearchScreen() {
 
   return (
     <View style={s.root}>
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
       <Stack.Screen options={{ headerShown: false }} />
 
       <View style={s.header}>

@@ -15,7 +15,7 @@
 import React, { useEffect, useState } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator,
-  ScrollView, Switch, Modal, KeyboardAvoidingView, Platform,
+  ScrollView, Switch, Modal,
 } from 'react-native';
 import * as Location from 'expo-location';
 import { Stack, useLocalSearchParams } from 'expo-router';
@@ -27,6 +27,7 @@ import { getPlaces, setPlaces } from '../lib/family/store';
 import { reloadPlaces } from '../lib/family/presence';
 import { type Geofence } from '../lib/family/geofence';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const RADII = [100, 200, 500, 1000];
 const MIN_RADIUS = 50;
 const MAX_RADIUS = 5000;
@@ -144,7 +145,7 @@ export default function FamilyPlacesScreen() {
   const activeCount = places.filter((p) => p.enabled !== false).length;
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: colors.bg }}>
+    <KeyboardAvoid style={{ flex: 1, backgroundColor: colors.bg }}>
       <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: circleName ? `Safe Zones · ${circleName}` : 'Safe Zones', headerTitleAlign: 'center' }} />
       <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} keyboardShouldPersistTaps="handled">
 
@@ -255,7 +256,7 @@ export default function FamilyPlacesScreen() {
           </View>
         </View>
       </Modal>
-    </KeyboardAvoidingView>
+    </KeyboardAvoid>
   );
 }
 

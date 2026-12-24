@@ -16,7 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Animated, FlatList, StatusBar, StyleSheet,
+  Alert, Animated, FlatList, StyleSheet,
   Text, TouchableOpacity, View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -176,7 +176,6 @@ export default function MsgRequests() {
 
   return (
     <View style={s.screen}>
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
 
       {/* Header */}
       <View style={s.header}>

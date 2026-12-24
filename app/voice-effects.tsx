@@ -2,18 +2,18 @@
 // Change voice pitch, speed, reverb for privacy or fun
 // Record preview with effect applied before sending
 
-import { BRAND_ACCENT } from '../constants/theme';
-import React, { useState, useRef, useEffect } from 'react';
+import { BRAND_ACCENT, type Palette } from '../constants/theme';
+import { useTheme } from '../lib/theme';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet,
-  StatusBar, Animated, Dimensions, Alert, ScrollView, Platform,
+  Animated, Dimensions, Alert, ScrollView, Platform,
 } from 'react-native';
 import { Stack } from 'expo-router';
 import { Audio } from 'expo-av';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
 const { width: SW } = Dimensions.get('window');
-const C = { bg: '#FFFFFF', accent: '#A78BFA', card: '#F9FAFB', green: BRAND_ACCENT };
 
 const EFFECTS = [
   { id: 'none', name: 'Normal', icon: '\uD83C\uDFA4', desc: 'Your natural voice', pitch: 1.0, rate: 1.0, color: '#6B7280' },
@@ -31,6 +31,8 @@ const EFFECTS = [
 const SETTINGS_KEY = 'vc_voice_effect';
 
 export default function VoiceEffectsScreen() {
+  const { colors } = useTheme();
+  const s = useMemo(() => makeStyles(colors), [colors]);
   const [selected, setSelected] = useState('none');
   const [recording, setRecording] = useState(null);
   const [recordedUri, setRecordedUri] = useState(null);
@@ -104,9 +106,8 @@ export default function VoiceEffectsScreen() {
 
   return (
     <>
-      <Stack.Screen options={{ title: 'Voice Effects', headerStyle: { backgroundColor: '#FFFFFF' }, headerTintColor: '#1F2937' }} />
+      <Stack.Screen options={{ headerShown: true, title: 'Voice Effects', headerTitleAlign: 'center', headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false }} />
       <ScrollView style={s.container}>
-        <StatusBar barStyle="light-content" />
 
         {/* Preview area */}
         <View style={s.previewCard}>
@@ -173,11 +174,11 @@ export default function VoiceEffectsScreen() {
   );
 }
 
-const s = StyleSheet.create({
-  container: { flex: 1, backgroundColor: C.bg, padding: 16 },
-  previewCard: { backgroundColor: C.card, borderRadius: 20, padding: 24, alignItems: 'center', marginBottom: 16, borderWidth: 1, borderColor: '#E5E7EB' },
+const makeStyles = (c: Palette) => StyleSheet.create({
+  container: { flex: 1, backgroundColor: c.bg, padding: 16 },
+  previewCard: { backgroundColor: c.card, borderRadius: 20, padding: 24, alignItems: 'center', marginBottom: 16, borderWidth: 1, borderColor: c.border },
   effectName: { fontSize: 22, fontWeight: '900', marginTop: 8 },
-  effectDesc: { color: '#6B7280', fontSize: 13, marginTop: 4 },
+  effectDesc: { color: c.textDim, fontSize: 13, marginTop: 4 },
   recordRow: { marginTop: 20 },
   recordBtn: { backgroundColor: '#A78BFA', borderRadius: 30, paddingVertical: 14, paddingHorizontal: 32 },
   recordTxt: { color: '#000', fontSize: 14, fontWeight: '800' },
@@ -188,11 +189,11 @@ const s = StyleSheet.create({
   useCallTxt: { color: '#4A9FFF', fontSize: 12, fontWeight: '700' },
   activeEffect: { marginTop: 12, backgroundColor: BRAND_ACCENT + '15', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6 },
   activeTxt: { color: BRAND_ACCENT, fontSize: 11, fontWeight: '600' },
-  sectionTitle: { color: '#6B7280', fontSize: 11, fontWeight: '800', letterSpacing: 1, marginBottom: 8 },
+  sectionTitle: { color: c.textDim, fontSize: 11, fontWeight: '800', letterSpacing: 1, marginBottom: 8 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  effectCard: { width: (SW - 48) / 2, backgroundColor: C.card, borderRadius: 14, padding: 14, borderWidth: 1, borderColor: '#E5E7EB', alignItems: 'center' },
-  gridName: { color: '#1F2937', fontSize: 13, fontWeight: '700', marginTop: 6 },
-  gridDesc: { color: '#6B7280', fontSize: 10, marginTop: 2, textAlign: 'center' },
+  effectCard: { width: (SW - 48) / 2, backgroundColor: c.card, borderRadius: 14, padding: 14, borderWidth: 1, borderColor: c.border, alignItems: 'center' },
+  gridName: { color: c.text, fontSize: 13, fontWeight: '700', marginTop: 6 },
+  gridDesc: { color: c.textDim, fontSize: 10, marginTop: 2, textAlign: 'center' },
   paramRow: { flexDirection: 'row', gap: 8, marginTop: 6 },
-  paramTxt: { color: '#9CA3AF', fontSize: 9, fontWeight: '700' },
+  paramTxt: { color: c.textDim, fontSize: 9, fontWeight: '700' },
 });

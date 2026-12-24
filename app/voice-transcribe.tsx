@@ -12,7 +12,7 @@
 import { BRAND_ACCENT } from '../constants/theme';
 import React, { useState, useEffect, useRef, useCallback , useMemo} from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, StatusBar, Alert, TextInput, ScrollView,
+  View, Text, TouchableOpacity, StyleSheet, Alert, TextInput, ScrollView,
 } from 'react-native';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -86,7 +86,6 @@ export default function VoiceTranscribeScreen() {
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" />
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />

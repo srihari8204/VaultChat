@@ -2,12 +2,13 @@
 // A Circle is a private group; invite links are the existing group-invite system.
 
 import React, { useState } from 'react';
-import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, ScrollView, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, ScrollView } from 'react-native';
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { createCircle, joinCircle } from '../lib/family/circle';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 export default function FamilySetupScreen() {
   const { colors } = useTheme();
   const router = useRouter();
@@ -36,7 +37,7 @@ export default function FamilySetupScreen() {
   };
 
   return (
-    <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={{ flex: 1, backgroundColor: colors.bg }}>
+    <KeyboardAvoid style={{ flex: 1, backgroundColor: colors.bg }}>
       <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Family Circle', headerTitleAlign: 'center' }} />
       <ScrollView contentContainerStyle={st.wrap} keyboardShouldPersistTaps="handled">
         <View style={[st.hero, { backgroundColor: colors.primary + '14' }]}>
@@ -52,7 +53,7 @@ export default function FamilySetupScreen() {
             style={[st.input, { color: colors.text }]} returnKeyType="done" onSubmitEditing={create} />
         </View>
         <TouchableOpacity onPress={create} disabled={!name.trim() || !!busy} style={[st.btn, { backgroundColor: name.trim() ? colors.primary : colors.border }]}>
-          {busy === 'create' ? <ActivityIndicator color="#fff" /> : <><Ionicons name="add" size={18} color="#fff" /><Text style={st.btnTxt}>Create circle</Text></>}
+          {busy === 'create' ? <ActivityIndicator color="#fff" /> : <><Ionicons name="add" size={18} color={name.trim() ? '#fff' : colors.textDim} /><Text style={[st.btnTxt, !name.trim() && { color: colors.textDim }]}>Create circle</Text></>}
         </TouchableOpacity>
 
         <View style={st.orRow}><View style={[st.line, { backgroundColor: colors.border }]} /><Text style={{ color: colors.textFaint, fontSize: 12 }}>OR</Text><View style={[st.line, { backgroundColor: colors.border }]} /></View>
@@ -64,10 +65,10 @@ export default function FamilySetupScreen() {
             autoCapitalize="none" autoCorrect={false} style={[st.input, { color: colors.text }]} returnKeyType="go" onSubmitEditing={join} />
         </View>
         <TouchableOpacity onPress={join} disabled={!code.trim() || !!busy} style={[st.btn, { backgroundColor: code.trim() ? colors.primary : colors.border }]}>
-          {busy === 'join' ? <ActivityIndicator color="#fff" /> : <><Ionicons name="enter" size={18} color="#fff" /><Text style={st.btnTxt}>Join circle</Text></>}
+          {busy === 'join' ? <ActivityIndicator color="#fff" /> : <><Ionicons name="enter" size={18} color={code.trim() ? '#fff' : colors.textDim} /><Text style={[st.btnTxt, !code.trim() && { color: colors.textDim }]}>Join circle</Text></>}
         </TouchableOpacity>
       </ScrollView>
-    </KeyboardAvoidingView>
+    </KeyboardAvoid>
   );
 }
 

@@ -10,9 +10,11 @@ import { useMe } from '../../../components/finance/useMe';
 import { inrShort } from '../../../utils/financeFormat';
 import { listGroups, listCollections, type ChittiGroup } from '../../../db/chitti';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 type Tab = 'active' | 'closed' | 'draft';
 
 export default function ChittiList() {
+  const insets = useSafeAreaInsets();
   const router = useRouter();
   const me = useMe();
   const [tab, setTab] = useState<Tab>('active');
@@ -68,7 +70,7 @@ export default function ChittiList() {
         ))}
         <View style={{ height: 90 }} />
       </ScrollView>
-      <TouchableOpacity style={s.fab} activeOpacity={0.9} onPress={() => router.push('/finance/chitti/new')}>
+      <TouchableOpacity style={[s.fab, { bottom: 20 + insets.bottom }]} activeOpacity={0.9} onPress={() => router.push('/finance/chitti/new')}>
         <Ionicons name="add" size={22} color="#fff" />
         <Text style={s.fabTxt}>New Chitti Group</Text>
       </TouchableOpacity>

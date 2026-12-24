@@ -13,6 +13,7 @@ import {
   type SOSHistoryItem, type TrustedContact, type UserSettings,
 } from '../lib/chatService';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 const NAV = [{id:'chats',icon:'💬',label:'Chats',route:'/(tabs)/chats'},{id:'shield',icon:'🛡️',label:'Shield',route:'/dashboard'},{id:'community',icon:'🌐',label:'Community',route:'/communities'},{id:'vault',icon:'📦',label:'Vault',route:'/filevault'},{id:'alerts',icon:'🔔',label:'Alerts',route:'/notifications'}];
 
 const SETTING_DEFS: { key: keyof UserSettings; title: string; desc: string; icon: string }[] = [
@@ -33,6 +34,7 @@ function fmtTime(iso: string): string {
 }
 
 function NotificationsContent() {
+  const insets = useSafeAreaInsets();
   const S = useS();
   const { colors } = useTheme();
   const router=useRouter();
@@ -134,7 +136,6 @@ function NotificationsContent() {
 
   return (
     <View style={S.container}>
-      <LinearGradient colors={['#FFFFFF','#040F20','#060F24']} style={StyleSheet.absoluteFillObject}/>
       <Animated.View style={{flex:1,opacity:fadeIn}}>
         <View style={S.header}>
           <TouchableOpacity onPress={()=>router.back()} style={S.backBtn}><Ionicons name="arrow-back" size={20} color={colors.primary} /></TouchableOpacity>
@@ -178,12 +179,12 @@ function NotificationsContent() {
               <Text style={{color:colors.textFaint,fontSize:9,fontWeight:'800',letterSpacing:2,marginBottom:10}}>PRIVACY</Text>
               {SETTING_DEFS.map((d)=>(
                 <View key={d.key} style={S.settingRow}>
-                  <View style={{width:40,height:40,borderRadius:20,backgroundColor:'rgba(6,14,34,0.9)',justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'rgba(255,255,255,0.06)'}}><Text style={{fontSize:20}}>{d.icon}</Text></View>
+                  <View style={{width:40,height:40,borderRadius:20,backgroundColor:colors.surfaceSolid,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:colors.border}}><Text style={{fontSize:20}}>{d.icon}</Text></View>
                   <View style={{flex:1}}>
                     <Text style={{color:colors.text,fontSize:13,fontWeight:'700'}}>{d.title}</Text>
                     <Text style={{color:colors.textFaint,fontSize:10,marginTop:2}}>{d.desc}</Text>
                   </View>
-                  <Switch value={!!settings[d.key]} onValueChange={()=>toggleSetting(d.key)} trackColor={{false:'rgba(255,255,255,0.06)',true:colors.primary+'66'}} thumbColor={settings[d.key]?colors.primary:'rgba(255,255,255,0.3)'}/>
+                  <Switch value={!!settings[d.key]} onValueChange={()=>toggleSetting(d.key)} trackColor={{false:colors.border,true:colors.primary+'66'}} thumbColor={settings[d.key]?colors.primary:colors.textFaint}/>
                 </View>
               ))}
             </View>
@@ -197,7 +198,7 @@ function NotificationsContent() {
               </View>
               <Animated.View style={{borderRadius:22,borderWidth:2,borderColor:panicBorderColor,overflow:'hidden'}}>
                 <TouchableOpacity onPress={armPanic} activeOpacity={0.85} disabled={sending}>
-                  <LinearGradient colors={panicArmed?['rgba(127,29,29,0.9)','rgba(153,27,27,0.9)']:['rgba(26,10,10,0.9)','rgba(42,10,10,0.9)']} style={{padding:28,alignItems:'center',gap:8}}>
+                  <LinearGradient colors={panicArmed?[colors.danger+'55',colors.danger+'77']:[colors.danger+'14',colors.danger+'26']} style={{padding:28,alignItems:'center',gap:8}}>
                     <Animated.Text style={{fontSize:52,transform:[{scale:panicAnim}]}}>🆘</Animated.Text>
                     <Text style={{color:colors.danger,fontSize:17,fontWeight:'900',letterSpacing:2}}>{sending?'SENDING…':panicArmed?'SENDING IN '+panicCountdown+'...':'PANIC ALERT'}</Text>
                     <Text style={{color:colors.textDim,fontSize:11}}>{panicArmed?'Tap again to cancel':'Tap to arm — auto-sends in 3 seconds'}</Text>
@@ -222,7 +223,7 @@ function NotificationsContent() {
         </ScrollView>
       </Animated.View>
 
-      <View style={S.navBar}>
+      <View style={[S.navBar, { bottom: 18 + insets.bottom }]}>
         {NAV.map(item=>(
           <TouchableOpacity key={item.id} onPress={()=>handleNav(item)} style={[S.navItem,navTab===item.id&&S.navItemActive]}>
             <Text style={{fontSize:20,lineHeight:22}}>{item.icon}</Text>
@@ -246,17 +247,17 @@ export default function NotificationsScreen() {
 }
 
 const makeStyles = (c: Palette) => StyleSheet.create({
-  container:{flex:1,backgroundColor:'#FFFFFF'},
+  container:{flex:1,backgroundColor:c.bg},
   header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingTop:50,paddingBottom:14,gap:10},
-  title:{color:'#fff',fontSize:20,fontWeight:'900'},
-  backBtn:{width:36,height:36,borderRadius:18,backgroundColor:'rgba(10,22,40,0.8)',justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'rgba(255,255,255,0.06)'},
-  tabs:{flexDirection:'row',marginHorizontal:18,backgroundColor:'rgba(6,14,34,0.9)',borderRadius:14,padding:4,marginBottom:14},
+  title:{color:c.text,fontSize:20,fontWeight:'900'},
+  backBtn:{width:36,height:36,borderRadius:18,backgroundColor:c.card,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:c.border},
+  tabs:{flexDirection:'row',marginHorizontal:18,backgroundColor:c.surfaceSolid,borderRadius:14,padding:4,marginBottom:14},
   tab:{flex:1,paddingVertical:9,alignItems:'center',borderRadius:10},
-  tabActive:{backgroundColor:'rgba(10,22,40,0.9)',borderWidth:1,borderColor:'rgba(74,159,255,0.15)'},
+  tabActive:{backgroundColor:c.card,borderWidth:1,borderColor:'rgba(74,159,255,0.15)'},
   tabText:{fontSize:10,fontWeight:'800',letterSpacing:0.5},
-  alertRow:{backgroundColor:'rgba(10,22,40,0.8)',borderRadius:16,padding:14,marginBottom:8,borderWidth:1,borderColor:'rgba(255,255,255,0.06)',borderLeftWidth:3},
-  settingRow:{flexDirection:'row',alignItems:'center',backgroundColor:'rgba(10,22,40,0.8)',borderRadius:16,padding:14,marginBottom:8,borderWidth:1,borderColor:'rgba(255,255,255,0.06)',gap:12},
-  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:'rgba(4,12,28,0.92)',borderRadius:28,borderWidth:1,borderColor:'rgba(74,159,255,0.12)',paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
+  alertRow:{backgroundColor:c.card,borderRadius:16,padding:14,marginBottom:8,borderWidth:1,borderColor:c.border,borderLeftWidth:3},
+  settingRow:{flexDirection:'row',alignItems:'center',backgroundColor:c.card,borderRadius:16,padding:14,marginBottom:8,borderWidth:1,borderColor:c.border,gap:12},
+  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:c.card,borderRadius:28,borderWidth:1,borderColor:c.border,paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
   navItem:{alignItems:'center',gap:4,paddingVertical:6,paddingHorizontal:12,borderRadius:20,borderWidth:1,borderColor:'transparent'},
   navItemActive:{backgroundColor:'rgba(74,159,255,0.12)',borderColor:'rgba(74,159,255,0.25)'},
   navLabel:{fontSize:9,letterSpacing:0.5,fontWeight:'600'},

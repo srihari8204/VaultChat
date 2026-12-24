@@ -2,9 +2,9 @@
 // Connection status, message queue, sync progress, cache management
 
 import React, { useState, useEffect, useRef , useMemo} from 'react';
-import {
+import { StatusBar,
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  StatusBar, Platform, Alert, ActivityIndicator, Animated,
+  Platform, Alert, ActivityIndicator, Animated,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -186,7 +186,6 @@ export default function OfflineModeScreen() {
   return (
     <View style={s.root}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
 
       <LinearGradient colors={['#F9FAFB', colors.bg]} style={s.header}>
         <View style={[s.headerRow, { marginTop: TOP }]}>

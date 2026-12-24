@@ -14,13 +14,13 @@ import { useRouter, useLocalSearchParams } from 'expo-router';
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
 import * as MediaLibrary from 'expo-media-library';
 import { Ionicons } from '@expo/vector-icons';
-import { useTheme } from '../lib/theme';
-import { type Palette } from '../constants/theme';
+import { AuroraDark, type Palette } from '../constants/theme';
 
 const MAX_VIDEO_SECONDS = 60;
 
 export default function CameraScreen() {
-  const { colors } = useTheme();
+  // Always dark: the camera surface is black in both themes.
+  const colors = AuroraDark;
   const s = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
   const { chatId, peerUid, peerName, returnTo, startMode } = useLocalSearchParams();

@@ -32,6 +32,7 @@ import 'react-native-get-random-values';
 import { randomBytes } from '@noble/hashes/utils.js';
 
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 // 9 Categories from PDF
 const CATEGORIES = [
   { key: 'passwords',    icon: '\uD83D\uDD11', name: 'Passwords',     color: '#EF4444' },
@@ -73,6 +74,7 @@ function useS() {
 }
 
 export default function EncryptedNotesScreen() {
+  const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
@@ -376,12 +378,12 @@ export default function EncryptedNotesScreen() {
       />
 
       {/* Show/Hide sensitive toggle */}
-      <TouchableOpacity style={s.sensToggle} onPress={() => setHideSensitive(h => !h)}>
+      <TouchableOpacity style={[s.sensToggle, { bottom: 90 + insets.bottom }]} onPress={() => setHideSensitive(h => !h)}>
         <Text style={s.sensToggleTxt}>{hideSensitive ? '\uD83D\uDC41 Show' : '\uD83D\uDE48 Hide'} Sensitive</Text>
       </TouchableOpacity>
 
       {/* FAB */}
-      <TouchableOpacity style={s.fab} onPress={() => openEditor()} activeOpacity={0.8}>
+      <TouchableOpacity style={[s.fab, { bottom: 24 + insets.bottom }]} onPress={() => openEditor()} activeOpacity={0.8}>
         <Ionicons name="add" size={28} color="#FFF" />
       </TouchableOpacity>
 

@@ -11,9 +11,10 @@
 // not merely hidden. Neither PIN is ever stored. See
 // services/security/duressVault.ts + vaultKeys.ts (Node-proven separation).
 // ================================================================
-import { LinearGradient } from 'expo-linear-gradient';
+import { type Palette } from '../constants/theme';
+import { useTheme } from '../lib/theme';
 import { useRouter } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Animated, Platform, StyleSheet,
   Text, TouchableOpacity, Vibration, View,
@@ -22,13 +23,11 @@ import { stealthMode } from '../lib/stealthMode';
 import { isVaultSetup, setupVaults, unlockWithPin } from '../services/security/duressVault';
 import { activateGhost, deactivateGhost, seedDecoyAccount } from '../lib/ghostProtocol';
 
-const C = {
-  bg:'#FFFFFF', primary:'#4A9FFF',
-  dim:'rgba(255,255,255,0.4)', faint:'rgba(255,255,255,0.15)',
-};
 
 export default function DuressPin() {
   const router = useRouter();
+  const { colors } = useTheme();
+  const Ss = useMemo(() => makeSs(colors), [colors]);
   const [entered, setEntered]   = useState('');
   const [label,   setLabel]     = useState('Enter PIN');
   const [isSetup, setIsSetup]   = useState(false);
@@ -131,8 +130,7 @@ export default function DuressPin() {
   };
 
   return (
-    <View style={{flex:1,backgroundColor:C.bg}}>
-      <LinearGradient colors={['#FFFFFF','#FFFFFF']} style={StyleSheet.absoluteFillObject}/>
+    <View style={{flex:1,backgroundColor:colors.bg}}>
       <View style={Ss.root}>
 
         {/* Icon */}
@@ -175,17 +173,19 @@ export default function DuressPin() {
   );
 }
 
-const Ss = StyleSheet.create({
+// Themed: this screen drew white text and white keypad digits on a white
+// background, so nothing but the padlock was visible.
+const makeSs = (c: Palette) => StyleSheet.create({
   root:      {flex:1,justifyContent:'center',alignItems:'center',gap:14},
-  title:     {color:'#fff',fontSize:26,fontWeight:'900'},
-  label:     {color:C.dim,fontSize:13,textAlign:'center',paddingHorizontal:32},
+  title:     {color:c.text,fontSize:26,fontWeight:'900'},
+  label:     {color:c.textDim,fontSize:13,textAlign:'center',paddingHorizontal:32},
   dots:      {flexDirection:'row',gap:18,marginVertical:12},
   dot:       {width:14,height:14,borderRadius:7,borderWidth:2,
-               borderColor:'rgba(74,159,255,0.4)',backgroundColor:'transparent'},
-  dotFilled: {backgroundColor:'#4A9FFF',borderColor:'#4A9FFF'},
+               borderColor:c.primary,backgroundColor:'transparent'},
+  dotFilled: {backgroundColor:c.primary,borderColor:c.primary},
   keypad:    {flexDirection:'row',flexWrap:'wrap',width:252,marginTop:8},
   key:       {width:84,height:84,justifyContent:'center',alignItems:'center'},
-  keyTxt:    {color:'#fff',fontSize:26,fontWeight:'300'},
-  hint:      {color:'rgba(74,159,255,0.6)',fontSize:11,
+  keyTxt:    {color:c.text,fontSize:26,fontWeight:'300'},
+  hint:      {color:c.textDim,fontSize:11,
                textAlign:'center',paddingHorizontal:40,marginTop:4},
 });

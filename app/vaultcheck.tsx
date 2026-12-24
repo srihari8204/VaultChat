@@ -20,14 +20,16 @@ import { type Palette } from '../constants/theme';
 import { getMedia } from '../lib/mediaStore';
 import { verifyMedia, formatReport, type VaultCheckReport } from '../lib/vaultcheck';
 
-const VERDICT_STYLE: Record<string, { icon: any; color: string; label: string }> = {
-  'likely-authentic': { icon: 'shield-checkmark', color: '#00D4AA', label: 'LIKELY AUTHENTIC' },
-  'unknown':          { icon: 'help-circle',      color: '#FFC53D', label: 'NOT VERIFIED' },
-  'likely-fake':      { icon: 'alert-circle',     color: '#FF3C6E', label: 'ALTERED' },
+// `color` suits the dark theme; `onLight` is a darker tone of the same hue —
+// the bright ones wash out on a light card (amber was ~1.3:1).
+const VERDICT_STYLE: Record<string, { icon: any; color: string; onLight: string; label: string }> = {
+  'likely-authentic': { icon: 'shield-checkmark', color: '#00D4AA', onLight: '#047857', label: 'LIKELY AUTHENTIC' },
+  'unknown':          { icon: 'help-circle',      color: '#FFC53D', onLight: '#B45309', label: 'NOT VERIFIED' },
+  'likely-fake':      { icon: 'alert-circle',     color: '#FF3C6E', onLight: '#BE123C', label: 'ALTERED' },
 };
 
 export default function VaultCheckScreen() {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const { attachmentId, uri, msgType, mime, filename, isMine } = useLocalSearchParams();
 
@@ -66,11 +68,12 @@ export default function VaultCheckScreen() {
     catch { Alert.alert('Could not share', 'Try again.'); }
   }, [report]);
 
-  const v = report ? VERDICT_STYLE[report.verdict] : null;
+  const vs = report ? VERDICT_STYLE[report.verdict] : null;
+  const v = vs ? { ...vs, color: scheme === 'light' ? vs.onLight : vs.color } : null;
 
   return (
     <>
-      <Stack.Screen options={{ title: 'Verify media', headerBackTitle: 'Back' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Verify media', headerTitleAlign: 'center', headerBackTitle: 'Back' }} />
       <ScrollView style={S.page} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
         {!report && !error && (
           <View style={S.loading}>

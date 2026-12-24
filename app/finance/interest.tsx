@@ -2,7 +2,7 @@
 // dates or duration). Saves to on-device history; result exports to PDF.
 
 import React, { useState } from 'react';
-import { View, Text, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN } from '../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine } from '../../components/finance/ui';
@@ -13,6 +13,7 @@ import { periodRateToAnnualPct, type LedgerPeriod } from '../../utils/finance';
 import { insertInterest } from '../../db/interestHistory';
 import { sharePdf, pdfDocument, kvTable } from '../../utils/financeIO';
 
+import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 export default function InterestCalc() {
   const me = useMe();
   const [type, setType] = useState<InterestType>('simple');
@@ -76,7 +77,7 @@ export default function InterestCalc() {
   return (
     <View style={s.screen}>
       <FinHeader title="Interest Calculator" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <Label>Interest Type</Label>
           <View style={s.radioRow}>
@@ -143,7 +144,7 @@ export default function InterestCalc() {
           )}
           <View style={{ height: 30 }} />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

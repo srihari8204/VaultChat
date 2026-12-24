@@ -6,7 +6,7 @@ import { BRAND_ACCENT } from '../constants/theme';
 import React, { useState, useRef , useMemo} from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, PanResponder,
-  StatusBar, Alert,
+  Alert,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -15,6 +15,11 @@ import { captureRef } from 'react-native-view-shot';
 import * as Sharing from 'expo-sharing';
 
 
+// The board is a fixed dark surface in both themes: the pens (white first) are
+// chosen for it, and the eraser works by painting this same colour. It had
+// become theme-coloured with a white eraser, so on a light theme the default
+// pen was invisible and on a dark one the eraser drew white lines.
+const CANVAS = '#0D1117';
 const COLORS = ['#FFFFFF', '#FF3C6E', '#4A9FFF', BRAND_ACCENT, '#F59E0B', '#A78BFA', BRAND_ACCENT, '#EC4899', '#8B5CF6'];
 const BRUSH_SIZES = [2, 4, 8, 14, 22];
 
@@ -46,7 +51,7 @@ export default function WhiteboardScreen() {
     },
     onPanResponderRelease: () => {
       if (currentPath.length > 0) {
-        setPaths(prev => [...prev, { points: currentPath, color: tool === 'eraser' ? '#FFFFFF' : color, width: tool === 'eraser' ? brushSize * 3 : brushSize }]);
+        setPaths(prev => [...prev, { points: currentPath, color: tool === 'eraser' ? CANVAS : color, width: tool === 'eraser' ? brushSize * 3 : brushSize }]);
         setCurrentPath([]);
       }
     },
@@ -96,21 +101,20 @@ export default function WhiteboardScreen() {
 
   return (
     <>
-      <Stack.Screen options={{ title: 'Whiteboard', headerStyle: { backgroundColor: '#FFFFFF' }, headerTintColor: '#1F2937',
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Whiteboard', headerTitleAlign: 'center',
         headerRight: () => (
           <View style={{ flexDirection: 'row', gap: 14, marginRight: 8 }}>
-            <TouchableOpacity onPress={undo}><Text style={{ color: '#4A9FFF', fontSize: 13, fontWeight: '700' }}>Undo</Text></TouchableOpacity>
+            <TouchableOpacity onPress={undo}><Text style={{ color: colors.primary, fontSize: 13, fontWeight: '700' }}>Undo</Text></TouchableOpacity>
             <TouchableOpacity onPress={saveAndShare}><Text style={{ color: BRAND_ACCENT, fontSize: 13, fontWeight: '700' }}>Share</Text></TouchableOpacity>
           </View>
         ),
       }} />
       <View style={s.container}>
-        <StatusBar barStyle="light-content" />
 
         {/* Canvas */}
         <View ref={canvasRef} style={s.canvas} {...panResponder.panHandlers}>
           {paths.map((p, i) => renderPath(p, i))}
-          {currentPath.length > 0 && renderPath({ points: currentPath, color: tool === 'eraser' ? '#FFFFFF' : color, width: tool === 'eraser' ? brushSize * 3 : brushSize }, 'current')}
+          {currentPath.length > 0 && renderPath({ points: currentPath, color: tool === 'eraser' ? CANVAS : color, width: tool === 'eraser' ? brushSize * 3 : brushSize }, 'current')}
         </View>
 
         {/* Toolbar */}
@@ -152,8 +156,8 @@ export default function WhiteboardScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
-  canvas: { flex: 1, backgroundColor: c.bg },
-  toolbar: { backgroundColor: '#161B22', padding: 12, paddingBottom: 28, borderTopWidth: 1, borderTopColor: '#21262D' },
+  canvas: { flex: 1, backgroundColor: CANVAS },
+  toolbar: { backgroundColor: '#161B22', padding: 12, paddingBottom: 40, borderTopWidth: 1, borderTopColor: '#21262D' },
   toolRow: { flexDirection: 'row', justifyContent: 'center', gap: 16, marginBottom: 12 },
   toolBtn: { width: 44, height: 44, borderRadius: 22, backgroundColor: '#21262D', justifyContent: 'center', alignItems: 'center' },
   toolActive: { backgroundColor: '#4A9FFF33', borderWidth: 2, borderColor: '#4A9FFF' },

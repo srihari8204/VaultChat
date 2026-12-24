@@ -4,6 +4,7 @@
 // Photo upload is deferred to Phase 4 (file storage).
 
 import * as ImagePicker from 'expo-image-picker';
+import Constants from 'expo-constants';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useState, type ComponentProps } from 'react';
 import { useTheme } from '../../lib/theme';
@@ -365,7 +366,7 @@ export default function ProfileScreen() {
         activeOpacity={1}
         style={{ alignItems: 'center', paddingVertical: 24 }}
       >
-        <Text style={{ color: colors.textDim, fontSize: 12 }}>VaultChat 1.1.1</Text>
+        <Text style={{ color: colors.textDim, fontSize: 12 }}>VaultChat {Constants.expoConfig?.version ?? ''}</Text>
       </TouchableOpacity>
     </ScrollView>
   );

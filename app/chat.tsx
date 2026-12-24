@@ -17,7 +17,7 @@
 // Read receipts:
 //   POST /chats/:id/read with the latest visible message id, debounced.
 
-import { BRAND_ACCENT, brandAlpha } from '../constants/theme';
+import { AuroraLight, BRAND_ACCENT, brandAlpha } from '../constants/theme';
 import { Audio, ResizeMode, Video } from 'expo-av';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
 import * as DocumentPicker from 'expo-document-picker';
@@ -43,7 +43,6 @@ import {
   FlatList,
   Image,
   Keyboard,
-  KeyboardAvoidingView,
   Linking,
   Modal,
   PanResponder,
@@ -168,6 +167,8 @@ import {
   stop as recStop,
 } from '../lib/voiceRecorder';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { useKeyboardInset } from '../lib/useKeyboardInset';
 // Optimistic bubbles carry a few extra fields beyond a server Message.
 type DisplayMessage = Message & {
   _tempId?: string;
@@ -187,11 +188,13 @@ function useS() {
   return useMemo(() => makeStyles(colors), [colors]);
 }
 
-// Fixed accent styles (theme-agnostic) used by the plain renderWithHighlight helper.
+// Styles for the plain renderWithHighlight helper. Links and mentions take the
+// bubble's own text colour: the fixed pale blue / green they used were
+// unreadable on a white incoming bubble and on the accent-coloured own bubble.
 const HL = StyleSheet.create({
   highlight: { backgroundColor: 'rgba(252, 211, 77, 0.45)', color: '#111' },
-  link:      { color: '#7DD3FC', textDecorationLine: 'underline' },
-  mention:   { color: '#34D399', fontWeight: '700' },
+  link:      { textDecorationLine: 'underline', fontWeight: '600' },
+  mention:   { fontWeight: '800' },
 });
 
 export default function ChatScreen() {
@@ -207,17 +210,11 @@ export default function ChatScreen() {
   const S = useS();
   const chatId = ((params.id ?? params.chatId) ?? '') as string;
 
-  // Keyboard avoidance, driven manually. edge-to-edge breaks adjustResize, and
-  // KeyboardAvoidingView's "padding" left residual space after the keyboard
-  // closed. Tracking the height ourselves resets cleanly to 0 on hide.
-  const [kbHeight, setKbHeight] = useState(0);
-  useEffect(() => {
-    const showEvt = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const s = Keyboard.addListener(showEvt, (e) => setKbHeight(e.endCoordinates?.height ?? 0));
-    const h = Keyboard.addListener(hideEvt, () => setKbHeight(0));
-    return () => { s.remove(); h.remove(); };
-  }, []);
+  // Keyboard avoidance, driven manually. Edge-to-edge breaks adjustResize, and
+  // the stock avoiding view's "padding" left residual space after the keyboard
+  // closed. `bottomPad` clears the keyboard while it is open and the system
+  // navigation bar otherwise — without it the composer sat under the bar.
+  const { pad: bottomPad, keyboard: kbOpenHeight, bottom: navInset } = useKeyboardInset();
 
   // Warm the "already viewed" set so view-once bubbles render as consumed
   // immediately (no flash of the shield) on first paint.
@@ -2159,7 +2156,7 @@ export default function ChatScreen() {
   }
 
   return (
-    <View style={[S.screen, { paddingBottom: kbHeight }]}>
+    <View style={[S.screen, { paddingBottom: bottomPad }]}>
       {/* Per-chat wallpaper — painted behind the (transparent) message list */}
       {wallpaper && (
         <View style={StyleSheet.absoluteFill} pointerEvents="none">
@@ -2191,7 +2188,7 @@ export default function ChatScreen() {
           <TouchableOpacity activeOpacity={0.6} onPress={openProfile}>
             <Text style={S.title} numberOfLines={1}>{title}</Text>
             {chat && (
-              <Text style={S.sub}>
+              <Text style={S.sub} numberOfLines={1}>
                 {headerSub}
                 <Text style={S.e2eBadge}>  ·  </Text>
                 <Ionicons name="lock-closed" size={11} color="#22C55E" />
@@ -2341,9 +2338,9 @@ export default function ChatScreen() {
           <Ionicons name="navigate" size={20} color={colors.primary} />
           <View style={{ flex: 1 }}>
             <Text style={{ color: colors.primary, fontSize: 13, fontWeight: '700' }}>{membersById.get(liveLoc.userId)?.name || 'Someone'} is sharing live location</Text>
-            <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11, marginTop: 1 }} numberOfLines={1}>{liveLoc.address || `${liveLoc.latitude.toFixed(5)}, ${liveLoc.longitude.toFixed(5)}`} · Navigate</Text>
+            <Text style={{ color: colors.textDim, fontSize: 11, marginTop: 1 }} numberOfLines={1}>{liveLoc.address || `${liveLoc.latitude.toFixed(5)}, ${liveLoc.longitude.toFixed(5)}`} · Navigate</Text>
           </View>
-          <TouchableOpacity onPress={() => setLiveLoc(null)} hitSlop={8}><Text style={{ color: 'rgba(255,255,255,0.5)', fontSize: 16 }}>✕</Text></TouchableOpacity>
+          <TouchableOpacity onPress={() => setLiveLoc(null)} hitSlop={8}><Text style={{ color: colors.textDim, fontSize: 16 }}>✕</Text></TouchableOpacity>
         </TouchableOpacity>
       )}
 
@@ -2447,7 +2444,7 @@ export default function ChatScreen() {
       {/* Scroll-to-bottom FAB with new-message count (WhatsApp-style) */}
       {showScrollDown && (
         <TouchableOpacity
-          style={S.scrollDownBtn}
+          style={[S.scrollDownBtn, { bottom: 92 + bottomPad }]}
           activeOpacity={0.85}
           onPress={() => { try { listRef.current?.scrollToOffset({ offset: 0, animated: true }); } catch {}; setNewSinceUp(0); setShowScrollDown(false); atBottomRef.current = true; }}
         >
@@ -2490,7 +2487,7 @@ export default function ChatScreen() {
       {/* Edit-mode banner */}
       {editingId != null && (
         <View style={S.editBar}>
-          <Text style={S.editTxt}>Editing message #{editingId}</Text>
+          <Text style={S.editTxt}>Editing message</Text>
           <TouchableOpacity onPress={onCancelEdit} hitSlop={8}>
             <Text style={S.editCancelTxt}>Cancel</Text>
           </TouchableOpacity>
@@ -2574,7 +2571,7 @@ export default function ChatScreen() {
         <View style={[S.composer, S.recordingComposer]}>
           <View style={S.recordingDot} />
           <Text style={S.recordingTimer}>{formatRecDuration(recElapsedMs)}</Text>
-          <Text style={S.recordingHint}>Slide to cancel · tap send</Text>
+          <Text style={S.recordingHint} numberOfLines={1}>Recording… tap send, or the bin to cancel</Text>
           <TouchableOpacity style={S.recCancelBtn} onPress={cancelRecording} activeOpacity={0.8}>
             <Ionicons name="trash-outline" size={22} color={colors.danger} />
           </TouchableOpacity>
@@ -2849,8 +2846,7 @@ export default function ChatScreen() {
         animationType="slide"
         onRequestClose={() => setPendingItems([])}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        <KeyboardAvoid
           style={{ flex: 1, backgroundColor: '#000' }}
         >
           {(() => {
@@ -2912,7 +2908,7 @@ export default function ChatScreen() {
                   </ScrollView>
                 )}
 
-                <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, paddingBottom: Platform.OS === 'ios' ? 28 : 14, backgroundColor: '#000' }}>
+                <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, paddingBottom: kbOpenHeight > 0 ? 10 : Math.max(navInset, 14), backgroundColor: '#000' }}>
                   {/* Per-item view-once toggle (WhatsApp "1-in-a-circle") */}
                   <TouchableOpacity
                     onPress={() => updateCurrentItem({ viewOnce: !cur.viewOnce })}
@@ -2947,7 +2943,7 @@ export default function ChatScreen() {
               </>
             );
           })()}
-        </KeyboardAvoidingView>
+        </KeyboardAvoid>
       </Modal>
 
       {/* Forward chat picker */}
@@ -2994,9 +2990,11 @@ export default function ChatScreen() {
                     activeOpacity={0.7}
                   >
                     <Text style={S.forwardRowTxt} numberOfLines={1}>
-                      {item.name || item.id.slice(0, 8)}
+                      {item.type === 'direct'
+                        ? (item.peerName || item.name || 'Direct chat')
+                        : (item.name || 'Group chat')}
                     </Text>
-                    <Text style={S.forwardRowSub}>{item.type}</Text>
+                    <Text style={S.forwardRowSub}>{item.type === 'group' ? 'Group' : 'Chat'}</Text>
                   </TouchableOpacity>
                 )}
               />
@@ -3339,7 +3337,7 @@ function PollBubble({
             activeOpacity={0.7}
             disabled={pending != null}
           >
-            <Text style={[S.pollOptionMark, checked && S.pollOptionMarkOn]}>
+            <Text style={[S.pollOptionMark, isMine && S.pollOptionMarkMine, checked && (isMine ? S.pollOptionMarkOnMine : S.pollOptionMarkOn)]}>
               {checked ? (allowMultiple ? '☑' : '◉') : (allowMultiple ? '☐' : '○')}
             </Text>
             <View style={{ flex: 1 }}>
@@ -4124,14 +4122,14 @@ function MessageBubble({
             activeOpacity={0.6}
             onPress={() => { const t = replyTarget?.id ?? msg.replyToId; if (t && t > 0) onJumpTo?.(t); }}
           >
-            <View style={S.replyPreviewLine} />
+            <View style={[S.replyPreviewLine, isMine && S.replyPreviewLineMine]} />
             <View style={{ flex: 1 }}>
-              <Text style={S.replyPreviewWho} numberOfLines={1}>
+              <Text style={[S.replyPreviewWho, isMine && S.replyPreviewWhoMine]} numberOfLines={1}>
                 {replyTarget
                   ? (replyTarget.senderId === meId ? 'You' : (replyTargetMember?.name || replyTargetMember?.email || 'Unknown'))
                   : 'Replied message'}
               </Text>
-              <Text style={S.replyPreviewBody} numberOfLines={1}>
+              <Text style={[S.replyPreviewBody, isMine && S.replyPreviewBodyMine]} numberOfLines={1}>
                 {!replyTarget ? 'Tap to view'
                   : replyTarget.type === 'image' ? '📷 Photo'
                   : replyTarget.type === 'audio' ? '🎙️ Voice message'
@@ -4221,6 +4219,25 @@ function MessageBubble({
             thumb={typeof msg.meta?.thumb === 'string' ? msg.meta.thumb : undefined}
             encrypted={isEncMedia}
           />
+        ) : (msg.type === 'audio' || msg.type === 'file') ? (
+          // No attachment id yet: the sender's own voice note / file is still
+          // uploading. This used to fall through to the text branch and paint
+          // an empty bubble.
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 170 }}>
+            <Ionicons
+              name={msg.type === 'audio' ? 'mic' : 'document-text'}
+              size={22}
+              color={isMine ? colors.bubbleOutText : colors.textDim}
+            />
+            <View style={{ flexShrink: 1 }}>
+              <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontWeight: '600' }]} numberOfLines={1}>
+                {msg.type === 'audio' ? 'Voice message' : String(msg.meta?.filename || 'File')}
+              </Text>
+              <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontSize: 12, opacity: 0.8 }]}>
+                {!isMine ? 'Unavailable' : msg._state === 'failed' ? 'Not sent' : 'Uploading…'}
+              </Text>
+            </View>
+          </View>
         ) : isVaultbeam ? (
           <VaultBeamBubble msg={msg} isMine={isMine} plain={plain} />
         ) : isSticker ? (
@@ -4244,8 +4261,8 @@ function MessageBubble({
               onPress={() => { if (ok) navigateTo(L.lat, L.lng, L.address || 'Shared location'); }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 190 }}>
-                <View style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: 'rgba(157,111,208,0.18)', alignItems: 'center', justifyContent: 'center' }}>
-                  <Ionicons name={L?.live ? 'navigate' : 'location'} size={22} color="#9D6FD0" />
+                <View style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: isMine ? 'rgba(255,255,255,0.22)' : 'rgba(157,111,208,0.18)', alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name={L?.live ? 'navigate' : 'location'} size={22} color={isMine ? '#FFFFFF' : '#9D6FD0'} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontWeight: '700' }]}>
@@ -4256,7 +4273,7 @@ function MessageBubble({
                       {L.address}
                     </Text>
                   )}
-                  {ok && <Text style={{ color: '#9D6FD0', fontSize: 12, fontWeight: '700', marginTop: 2 }}>Open in Maps ›</Text>}
+                  {ok && <Text style={{ color: isMine ? '#FFFFFF' : '#9D6FD0', fontSize: 12, fontWeight: '700', marginTop: 2 }}>Open in Maps ›</Text>}
                 </View>
               </View>
             </TouchableOpacity>
@@ -4327,7 +4344,13 @@ function MessageBubble({
             <Ionicons
               name={tickState === 'pending' ? 'time-outline' : tickState === 'sent' ? 'checkmark' : 'checkmark-done'}
               size={14}
-              color={tickState === 'read' ? '#4A9FFF' : colors.textDim}
+              color={
+                // Text bubbles are accent-coloured: blue-on-purple and grey-on-purple
+                // ticks were all but invisible. Media bubbles keep the usual colours.
+                isMine && !(isImage || isVideo || isGif)
+                  ? (tickState === 'read' ? '#8FF0FF' : colors.bubbleMetaOut)
+                  : (tickState === 'read' ? '#4A9FFF' : colors.textDim)
+              }
               style={{ marginLeft: 3 }}
             />
           )}
@@ -4354,7 +4377,10 @@ function MessageBubble({
   );
 }
 
-const makeStyles = (c: Palette) => StyleSheet.create({
+// Pale yellow / lavender / neon green labels only read on dark surfaces; on a
+// light theme they are swapped for darker tones of the same hue.
+const isLightPalette = (c: Palette) => c.bg === AuroraLight.bg;
+const makeStyles = (c: Palette, warn = isLightPalette(c) ? '#B45309' : '#FCD34D', lav = isLightPalette(c) ? '#6D3FA8' : '#C4B5FD', ok = isLightPalette(c) ? '#15803D' : '#22C55E') => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.chatBg },
   lockGate:      { ...StyleSheet.absoluteFillObject, backgroundColor: c.bg, alignItems: 'center', justifyContent: 'center', padding: 32, zIndex: 50 },
   lockGateTitle: { color: c.text, fontSize: 20, fontWeight: '800', marginTop: 16 },
@@ -4366,10 +4392,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   lockGateBack:  { color: c.textDim, fontSize: 14, fontWeight: '600' },
   center:        { justifyContent: 'center', alignItems: 'center' },
 
-  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border, gap: 8, backgroundColor: c.bg },
-  headerIconBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
+  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border, gap: 3, backgroundColor: c.bg },
+  headerIconBtn: { width: 36, height: 40, alignItems: 'center', justifyContent: 'center' },
   headerIcon:    { fontSize: 20 },
-  headerAvatarWrap:  { width: 36, height: 36 },
+  headerAvatarWrap:  { width: 40, height: 40, marginRight: 6, marginLeft: 2 },
   // Scroll-to-bottom FAB
   scrollDownBtn:     { position: 'absolute', right: 14, bottom: 92, width: 44, height: 44, borderRadius: 22, backgroundColor: c.surfaceSolid, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border, alignItems: 'center', justifyContent: 'center', ...ELEVATION.md, shadowColor: '#000' },
   scrollDownBadge:   { position: 'absolute', top: -5, right: -5, minWidth: 20, height: 20, borderRadius: 10, backgroundColor: c.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5, borderWidth: 2, borderColor: c.bg },
@@ -4409,7 +4435,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backTxt:       { color: c.text, fontSize: 24 },
   title:         { color: c.text, fontSize: 18, fontWeight: '700' },
   sub:           { color: c.textDim, fontSize: 12 },
-  e2eBadge:      { color: '#22C55E', fontSize: 11, fontWeight: '600' },
+  e2eBadge:      { color: ok, fontSize: 11, fontWeight: '600' },
 
   errorBar:      { backgroundColor: 'rgba(239,68,68,0.12)', borderColor: 'rgba(239,68,68,0.4)', borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 10, borderRadius: 10 },
   errorTxt:      { color: c.danger, fontSize: 12 },
@@ -4418,10 +4444,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   // from screenshot/error banners (purple) so the user reads it as a
   // "nostalgia" moment rather than an alert.
   memoryBubble:        { backgroundColor: 'rgba(180,160,255,0.10)', borderColor: 'rgba(180,160,255,0.35)', borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 12, borderRadius: 10 },
-  memoryBubbleTitle:   { color: '#C4B5FD', fontSize: 12, fontWeight: '700' },
+  memoryBubbleTitle:   { color: lav, fontSize: 12, fontWeight: '700' },
   memoryBubbleBody:    { color: c.text, fontSize: 13, marginTop: 4, fontStyle: 'italic' },
   memoryBubbleDismiss: { color: c.textDim, fontSize: 10, marginTop: 6 },
-  screenshotBannerTxt: { color: '#FCD34D', fontSize: 12, fontWeight: '600' },
+  screenshotBannerTxt: { color: warn, fontSize: 12, fontWeight: '600' },
 
   mentionBar:    { backgroundColor: c.surfaceSolid, borderTopWidth: 1, borderTopColor: c.border, maxHeight: 220 },
   mentionRow:    { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 8 },
@@ -4458,7 +4484,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   bubbleTxt:     { color: c.bubbleInText, fontSize: 15, lineHeight: 20 },
   bubbleTxtMine: { color: c.bubbleOutText },
   bubbleMeta:    { color: c.bubbleMetaOut, fontSize: 10, alignSelf: 'flex-end', marginTop: 2 },
-  ttlBadge:      { color: '#FCD34D', fontSize: 10, fontWeight: '700' },
+  ttlBadge:      { fontSize: 10, fontWeight: '700' },
   tick:          { color: c.bubbleMetaOut, fontSize: 11, fontWeight: '700' },
   tickRead:      { color: c.tickRead,      fontSize: 11, fontWeight: '700' },
 
@@ -4468,15 +4494,15 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   editBar:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(108,99,255,0.12)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.border },
   // Vanish-Mode banner above the composer when chat.vanishMode is ON.
   vanishBar:     { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(252,211,77,0.10)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(252,211,77,0.40)' },
-  vanishBarTxt:  { color: '#FCD34D', fontSize: 12, fontWeight: '600' },
+  vanishBarTxt:  { color: warn, fontSize: 12, fontWeight: '600' },
   // 💨 badge inside the bubble meta line for messages stamped vanish_after_read.
-  vanishBadge:   { color: '#FCD34D', fontSize: 10, fontWeight: '700' },
+  vanishBadge:   { fontSize: 10, fontWeight: '700' },
   // Invisible Ink obscured text: bullets render slightly tighter and a
   // touch dimmer than normal text so the bubble visibly reads as "covered".
   invisibleInk:  { letterSpacing: 1, opacity: 0.75 },
   // Composer banner when Invisible Ink is armed (matches vanishBar shape).
   inkBar:        { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(180,160,255,0.12)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(180,160,255,0.45)' },
-  inkBarTxt:     { color: '#C4B5FD', fontSize: 12, fontWeight: '600' },
+  inkBarTxt:     { color: lav, fontSize: 12, fontWeight: '600' },
   editTxt:       { color: c.primary, fontSize: 12, fontWeight: '600' },
   editCancelTxt: { color: c.textDim, fontSize: 12 },
 
@@ -4557,6 +4583,9 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   pollOptionRow:          { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 },
   pollOptionMark:         { color: c.textDim, fontSize: 16, width: 18, textAlign: 'center' },
   pollOptionMarkOn:       { color: c.primary },
+  // On the sender's own (accent-coloured) bubble the accent tick was invisible.
+  pollOptionMarkMine:     { color: c.bubbleMetaOut },
+  pollOptionMarkOnMine:   { color: c.bubbleOutText },
   pollOptionLine:         { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
   pollOptionLabel:        { color: c.text, fontSize: 13, flex: 1 },
   pollOptionLabelMine:    { color: c.bubbleOutText },
@@ -4567,7 +4596,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   pollBarFillMine:        { backgroundColor: c.bubbleOutText },
   pollFooter:             { color: c.textDim, fontSize: 11, marginTop: 6 },
   pollFooterMine:         { color: c.bubbleMetaOut },
-  attachedImage: { width: 220, height: 220, borderRadius: 8, backgroundColor: '#0F1217' },
+  attachedImage: { width: 220, height: 220, borderRadius: 8, backgroundColor: c.surfaceSolid },
   dlOverlay:     { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: 'rgba(0,0,0,0.25)' },
   dlOverlayTxt:  { color: '#fff', fontSize: 12, fontWeight: '700' },
   imageError:    { width: 180, padding: 16, alignItems: 'center', gap: 4 },
@@ -4578,7 +4607,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   videoWrap:     { width: 240, height: 240, borderRadius: 8, overflow: 'hidden', backgroundColor: '#000', position: 'relative' },
   videoView:     { width: '100%', height: '100%' },
   videoDuration: { position: 'absolute', right: 8, bottom: 8, color: '#fff', fontSize: 11, fontWeight: '700', backgroundColor: 'rgba(0,0,0,0.55)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, overflow: 'hidden' },
-  videoLoading:  { width: 240, height: 240, borderRadius: 8, backgroundColor: '#0F1217', alignItems: 'center', justifyContent: 'center' },
+  videoLoading:  { width: 240, height: 240, borderRadius: 8, backgroundColor: c.surfaceSolid, alignItems: 'center', justifyContent: 'center' },
   videoPlaceholder: { alignItems: 'center', justifyContent: 'center', backgroundColor: '#10141B' },
   // Round "video note" (Telegram/WhatsApp style) — distinct from a rectangular video.
   videoNoteWrap: { width: 200, height: 200, borderRadius: 100, overflow: 'hidden', backgroundColor: '#000', position: 'relative', alignSelf: 'center', borderWidth: 2, borderColor: 'rgba(255,255,255,0.18)' },
@@ -4593,7 +4622,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   viewOnceShieldIcon:    { fontSize: 28 },
   viewOnceShieldTxt:     { color: c.text, fontSize: 14, fontWeight: '700' },
   viewOnceShieldHint:    { color: c.textDim, fontSize: 11, textAlign: 'center' },
-  viewOnceTombstone:     { width: 220, padding: 16, borderRadius: 12, alignItems: 'center', backgroundColor: '#0F1217', borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
+  viewOnceTombstone:     { width: 220, padding: 16, borderRadius: 12, alignItems: 'center', backgroundColor: c.surfaceSolid, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   viewOnceTombstoneTxt:  { color: c.textDim, fontSize: 12, fontStyle: 'italic' },
 
   // Day 9 — file bubble (documents)
@@ -4626,6 +4655,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   replyPreviewLine:    { width: 2, backgroundColor: c.primary, borderRadius: 1 },
   replyPreviewWho:     { color: c.primary, fontSize: 11, fontWeight: '700' },
   replyPreviewBody:    { color: c.bubbleInText, fontSize: 12 },
+  // In the sender's own bubble the quote sits on the accent colour.
+  replyPreviewLineMine: { backgroundColor: c.bubbleOutText },
+  replyPreviewWhoMine:  { color: c.bubbleOutText },
+  replyPreviewBodyMine: { color: c.bubbleMetaOut },
 
   // Day 8 — "↪ Forwarded" tag at top of bubble
   forwardedTag:        { color: c.textDim, fontSize: 11, fontStyle: 'italic', marginBottom: 2 },
@@ -4634,7 +4667,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   reactionRow:         { flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: -6, marginBottom: 6, paddingHorizontal: 4 },
   reactionRowMine:     { justifyContent: 'flex-end' },
   reactionRowTheirs:   { justifyContent: 'flex-start' },
-  reactionChip:        { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12, backgroundColor: '#1F2937', borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
+  reactionChip:        { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12, backgroundColor: c.card, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   reactionChipMine:    { backgroundColor: 'rgba(108,99,255,0.25)', borderColor: c.primary },
   reactionChipEmoji:   { fontSize: 14 },
   reactionChipCount:   { color: c.textDim, fontSize: 11, fontWeight: '600' },
@@ -4642,12 +4675,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   // Day 8 — quick-react picker
   modalBackdrop:       { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', alignItems: 'center', padding: 20 },
-  reactSheet:          { flexDirection: 'row', gap: 4, padding: 8, backgroundColor: '#1F2937', borderRadius: 32 },
+  reactSheet:          { flexDirection: 'row', gap: 4, padding: 8, backgroundColor: c.card, borderRadius: 32, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   reactSheetBtn:       { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center' },
   reactSheetEmoji:     { fontSize: 26 },
 
   // Day 8 — forward chat picker
-  forwardSheet:        { width: '100%', maxHeight: '70%', backgroundColor: '#0F1217', borderRadius: 16, padding: 16, gap: 8 },
+  forwardSheet:        { width: '100%', maxHeight: '70%', backgroundColor: c.surfaceSolid, borderRadius: 16, padding: 16, gap: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   forwardTitle:        { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 8 },
   forwardPreview:      { flexDirection: 'row', gap: 8, backgroundColor: c.card, borderRadius: 10, padding: 10, marginBottom: 8 },
   forwardPreviewWho:   { color: c.primary, fontSize: 13, fontWeight: '700' },

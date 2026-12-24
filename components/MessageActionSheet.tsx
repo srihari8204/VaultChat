@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 export interface SheetAction {
   key: string;
   label: string;
@@ -35,6 +36,7 @@ export function MessageActionSheet({
   reactions?: string[];
 }) {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(colors), [colors]);
   const slide = useRef(new Animated.Value(SCREEN_H)).current;
   const backdrop = useRef(new Animated.Value(0)).current;
@@ -67,7 +69,7 @@ export function MessageActionSheet({
         <Pressable style={{ flex: 1 }} onPress={close} />
       </Animated.View>
 
-      <Animated.View style={[s.sheet, { transform: [{ translateY: slide }] }]}>
+      <Animated.View style={[s.sheet, { paddingBottom: Math.max(34, insets.bottom + 14), transform: [{ translateY: slide }] }]}>
         <View style={s.handle} />
 
         {/* Quick reactions */}

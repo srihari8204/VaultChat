@@ -19,6 +19,7 @@ import { Avatar } from '../components/ui';
 import { listChats, createGroupChat, attachmentUrl } from '../lib/chatService';
 import { getAccessToken } from '../lib/api';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 interface Pick { userId: string; name: string; photoURL: string | null }
 
 function useS() {
@@ -27,6 +28,7 @@ function useS() {
 }
 
 export default function CreateGroupScreen() {
+  const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
@@ -176,7 +178,7 @@ export default function CreateGroupScreen() {
         />
       )}
 
-      <View style={s.bottomBar}>
+      <View style={[s.bottomBar, { paddingBottom: 16 + insets.bottom }]}>
         <TouchableOpacity
           style={[s.createBtn, !canCreate && s.createBtnOff]}
           onPress={create}

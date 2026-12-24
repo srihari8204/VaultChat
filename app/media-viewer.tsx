@@ -293,7 +293,7 @@ export default function MediaViewerScreen() {
 
   return (
     <>
-      <Stack.Screen options={{ title: fileName, headerStyle: { backgroundColor: '#000' }, headerTintColor: '#fff',
+      <Stack.Screen options={{ headerShown: true, title: fileName, headerStyle: { backgroundColor: '#000' }, headerTintColor: '#fff', headerShadowVisible: false,
         // Share/Save are hidden for view-once media. Offering "Download" on a
         // photo the sender was promised is one-view-only would hand the
         // recipient a permanent copy through the app's own UI — the protection

@@ -19,7 +19,6 @@ import {
   FlatList,
   Image,
   RefreshControl,
-  StatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -107,7 +106,6 @@ function PinGate({
 
   return (
     <View style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
-      <StatusBar barStyle="light-content" />
       <Text style={S.gateIcon}>🔒</Text>
       <Text style={S.gateTitle}>Enter your PIN</Text>
       <Text style={S.gateSub}>Hidden chats are protected by your app PIN (the same MPIN you use to sign in).</Text>
@@ -208,7 +206,6 @@ function HiddenList({ router }: { router: any }) {
 
   return (
     <View style={S.screen}>
-      <StatusBar barStyle="light-content" />
       <View style={S.header}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />

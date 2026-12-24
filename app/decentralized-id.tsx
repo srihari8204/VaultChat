@@ -6,6 +6,7 @@
 // leaves the device; "verified" means we actually signed a fresh challenge and
 // verified it against the public key. No blockchain, no gas, no fabrication.
 
+import { StatusBar } from 'expo-status-bar';
 import { BRAND_ACCENT } from '../constants/theme';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Stack } from 'expo-router';
@@ -20,7 +21,8 @@ import {
 } from '../lib/decentralizedId';
 
 const C = {
-  bg: '#FFFFFF', primary: '#4A9FFF', secondary: '#7C3AED',
+  // Dark in both themes. `bg` had been set to white under white text.
+  bg: '#0A0A0F', primary: '#4A9FFF', secondary: '#7C3AED',
   accent: BRAND_ACCENT, gold: '#F59E0B', text: '#fff',
   dim: 'rgba(255,255,255,0.5)', faint: 'rgba(255,255,255,0.2)',
   card: 'rgba(10,22,40,0.8)', border: 'rgba(255,255,255,0.06)',
@@ -82,11 +84,15 @@ export default function DecentralizedIDScreen() {
   return (
     <>
       <Stack.Screen options={{
+        headerShown: true,
         title: 'Decentralised ID',
-        headerStyle: { backgroundColor: '#FFFFFF' },
-        headerTintColor: '#1F2937',
+        headerTitleAlign: 'center',
+        headerStyle: { backgroundColor: C.bg },
+        headerTintColor: C.text,
+        headerShadowVisible: false,
       }} />
       <View style={st.screen}>
+        <StatusBar style="light" />
         <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
 
           {/* Hero */}

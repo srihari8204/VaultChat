@@ -12,7 +12,6 @@ import {
   Modal,
   Alert,
   StyleSheet,
-  StatusBar,
 } from 'react-native';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
@@ -129,8 +128,7 @@ export default function EmailBridgeScreen() {
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" backgroundColor="#FFFFFF" />
-
+      
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
@@ -149,7 +147,7 @@ export default function EmailBridgeScreen() {
 
         {/* ── Info Card ───────────────────────────────── */}
         <LinearGradient
-          colors={['#0D1B3E', '#F9FAFB']}
+          colors={[colors.surfaceSolid, colors.card]}
           start={{ x: 0, y: 0 }}
           end={{ x: 1, y: 1 }}
           style={styles.infoCard}
@@ -171,7 +169,7 @@ export default function EmailBridgeScreen() {
             <TextInput
               style={styles.input}
               placeholder="recipient@email.com"
-              placeholderTextColor="#3A4A6B"
+              placeholderTextColor={colors.textFaint}
               value={toEmail}
               onChangeText={setToEmail}
               keyboardType="email-address"
@@ -185,7 +183,7 @@ export default function EmailBridgeScreen() {
             <TextInput
               style={styles.input}
               placeholder="Email subject"
-              placeholderTextColor="#3A4A6B"
+              placeholderTextColor={colors.textFaint}
               value={subject}
               onChangeText={setSubject}
             />
@@ -196,7 +194,7 @@ export default function EmailBridgeScreen() {
             <TextInput
               style={[styles.input, styles.bodyInput]}
               placeholder="Type your message..."
-              placeholderTextColor="#3A4A6B"
+              placeholderTextColor={colors.textFaint}
               value={body}
               onChangeText={setBody}
               multiline
@@ -292,7 +290,7 @@ export default function EmailBridgeScreen() {
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>{'\uD83D\uDD10'} Decrypt Email</Text>
               <TouchableOpacity onPress={() => setDecryptModal(false)}>
-                <Ionicons name="close" size={20} color="#5A6E8F" />
+                <Ionicons name="close" size={20} color={colors.textDim} />
               </TouchableOpacity>
             </View>
 
@@ -369,7 +367,7 @@ export default function EmailBridgeScreen() {
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#FFFFFF',
+    backgroundColor: c.bg,
   },
   scroll: {
     flex: 1,
@@ -400,7 +398,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     fontWeight: '700',
   },
   headerTitle: {
-    color: '#000000',
+    color: c.text,
     fontSize: 22,
     fontWeight: '800',
     flex: 1,
@@ -435,7 +433,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginRight: 12,
   },
   infoText: {
-    color: '#8899BB',
+    color: c.textDim,
     fontSize: 13,
     lineHeight: 19,
     flex: 1,
@@ -449,7 +447,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginTop: 8,
   },
   sectionTitle: {
-    color: '#000000',
+    color: c.text,
     fontSize: 17,
     fontWeight: '700',
     flex: 1,
@@ -463,14 +461,14 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     alignItems: 'center',
   },
   countBadgeText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 12,
     fontWeight: '700',
   },
 
   // Compose
   composeCard: {
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.surfaceSolid,
     borderRadius: 16,
     padding: 18,
     marginBottom: 24,
@@ -481,7 +479,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginBottom: 14,
   },
   inputLabel: {
-    color: '#6B7FA3',
+    color: c.textDim,
     fontSize: 12,
     fontWeight: '600',
     marginBottom: 6,
@@ -493,7 +491,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     borderRadius: 12,
     paddingHorizontal: 14,
     paddingVertical: 12,
-    color: '#000000',
+    color: c.text,
     fontSize: 15,
     borderWidth: 1,
     borderColor: c.border,
@@ -509,14 +507,14 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginTop: 4,
   },
   sendBtnText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 16,
     fontWeight: '700',
   },
 
   // Email cards
   emailCard: {
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.surfaceSolid,
     borderRadius: 16,
     padding: 16,
     marginBottom: 12,
@@ -544,7 +542,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginRight: 10,
   },
   emailAvatarText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 16,
     fontWeight: '700',
   },
@@ -552,12 +550,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     flex: 1,
   },
   emailSender: {
-    color: '#000000',
+    color: c.text,
     fontSize: 14,
     fontWeight: '600',
   },
   emailTime: {
-    color: '#5A6E8F',
+    color: c.textDim,
     fontSize: 12,
     marginTop: 2,
   },
@@ -575,13 +573,13 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     fontWeight: '700',
   },
   emailSubject: {
-    color: '#E0E8F5',
+    color: c.text,
     fontSize: 15,
     fontWeight: '600',
     marginBottom: 6,
   },
   emailPreview: {
-    color: '#3A4A6B',
+    color: c.textFaint,
     fontSize: 13,
     lineHeight: 18,
     marginBottom: 12,
@@ -592,7 +590,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     alignItems: 'center',
   },
   decryptBtnText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 14,
     fontWeight: '700',
   },
@@ -604,7 +602,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     justifyContent: 'flex-end',
   },
   modalContainer: {
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.surfaceSolid,
     borderTopLeftRadius: 24,
     borderTopRightRadius: 24,
     maxHeight: '85%',
@@ -624,12 +622,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     borderBottomColor: c.border,
   },
   modalTitle: {
-    color: '#000000',
+    color: c.text,
     fontSize: 18,
     fontWeight: '700',
   },
   modalClose: {
-    color: '#5A6E8F',
+    color: c.textDim,
     fontSize: 20,
     fontWeight: '600',
     padding: 4,
@@ -642,7 +640,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginBottom: 12,
   },
   modalLabel: {
-    color: '#5A6E8F',
+    color: c.textDim,
     fontSize: 12,
     fontWeight: '600',
     textTransform: 'uppercase',
@@ -650,7 +648,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginBottom: 3,
   },
   modalValue: {
-    color: '#E0E8F5',
+    color: c.text,
     fontSize: 15,
   },
   modalDivider: {
@@ -673,7 +671,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     marginBottom: 12,
   },
   encryptedBlockText: {
-    color: '#8899BB',
+    color: c.textDim,
     fontSize: 14,
     textAlign: 'center',
     lineHeight: 20,
@@ -686,7 +684,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     alignItems: 'center',
   },
   modalDecryptBtnText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 15,
     fontWeight: '700',
   },
@@ -729,7 +727,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     fontWeight: '600',
   },
   decryptedBody: {
-    color: '#E0E8F5',
+    color: c.text,
     fontSize: 15,
     lineHeight: 23,
     marginBottom: 20,

@@ -50,6 +50,17 @@ const FOLDERS: { id: FolderId; label: string }[] = [
 // reuses the previous object for any chat whose fields are unchanged, so the
 // memoized rows skip re-render; it also reuses the array identity when the list
 // is positionally identical, so the SectionList itself doesn't churn.
+// Errors reach this screen as whatever the network layer threw — often a bare
+// machine code such as "timeout" or "not_found". Never show those raw.
+function friendlyError(e: any, fallback: string): string {
+  const m = String(e?.message ?? '').trim();
+  if (!m) return fallback;
+  if (/time(d)?\s?out|abort/i.test(m)) return "Can't reach VaultChat right now. Showing your saved chats — pull down to retry.";
+  if (/network request failed|failed to fetch|network error|offline|ENOTFOUND|ECONN/i.test(m)) return "You're offline. Showing your saved chats.";
+  if (!/\s/.test(m)) return fallback;          // single token = a code, not a sentence
+  return m;
+}
+
 function chatsShallowEqual(a: ChatSummary, b: ChatSummary): boolean {
   const ka = Object.keys(a) as (keyof ChatSummary)[];
   if (ka.length !== Object.keys(b).length) return false;
@@ -119,7 +130,7 @@ export default function ChatsScreen() {
       // Publish total unread (non-archived) so the Chats tab can badge it.
       setUnreadTotal(list.reduce((n, c) => n + (c.archived ? 0 : (c.unreadCount > 0 ? 1 : 0)), 0));
     } catch (e: any) {
-      setError(e?.message ?? 'Failed to load chats');
+      setError(friendlyError(e, 'Failed to load chats'));
     }
   }, []);
 
@@ -232,7 +243,7 @@ export default function ChatsScreen() {
           s.off('message_edited', refresh); s.off('presence_changed', onPresence);
           s.off('typing_start', onTyping); s.off('typing_stop', onTypingStop);
         };
-      } catch (e: any) { if (!cancelled) setError(e?.message ?? 'Realtime unavailable'); }
+      } catch (e: any) { if (!cancelled) setError(friendlyError(e, 'Realtime unavailable')); }
     })();
     return () => { cancelled = true; if (off) off(); };
   }, [scheduleRefresh]);
@@ -266,19 +277,19 @@ export default function ChatsScreen() {
     const next = !chat.pinned;
     patch(chat.id, { pinned: next });
     try { await pinChat(chat.id, next); await fetchList(); }
-    catch (e: any) { patch(chat.id, { pinned: !next }); setError(e?.message ?? 'Pin failed'); }
+    catch (e: any) { patch(chat.id, { pinned: !next }); setError(friendlyError(e, 'Pin failed')); }
   };
   const doMute = async (chat: ChatSummary) => {
     const next = !chat.muted;
     patch(chat.id, { muted: next });
     try { await muteChat(chat.id, next); await fetchList(); }
-    catch (e: any) { patch(chat.id, { muted: !next }); setError(e?.message ?? 'Mute failed'); }
+    catch (e: any) { patch(chat.id, { muted: !next }); setError(friendlyError(e, 'Mute failed')); }
   };
   const doArchive = async (chat: ChatSummary) => {
     const next = !chat.archived;
     patch(chat.id, { archived: next });
     try { await archiveChat(chat.id, next); await fetchList(); }
-    catch (e: any) { patch(chat.id, { archived: !next }); setError(e?.message ?? 'Archive failed'); }
+    catch (e: any) { patch(chat.id, { archived: !next }); setError(friendlyError(e, 'Archive failed')); }
   };
   const doDelete = (chat: ChatSummary) => {
     Alert.alert(
@@ -290,7 +301,7 @@ export default function ChatsScreen() {
           text: 'Delete', style: 'destructive', onPress: async () => {
             setChats(prev => prev.filter(c => c.id !== chat.id));
             try { await setHidden(chat.id, true); await fetchList(); }
-            catch (e: any) { setError(e?.message ?? 'Delete failed'); fetchList(); }
+            catch (e: any) { setError(friendlyError(e, 'Delete failed')); fetchList(); }
           },
         },
       ],

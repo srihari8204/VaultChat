@@ -7,8 +7,7 @@ import {
   StatusBar, ActivityIndicator, Dimensions, Animated, PanResponder,
   Platform, Share,
 } from 'react-native';
-import { useTheme } from '../lib/theme';
-import { type Palette } from '../constants/theme';
+import { AuroraDark, type Palette } from '../constants/theme';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Video, ResizeMode, AVPlaybackStatus } from 'expo-av';
 import * as ScreenOrientation from 'expo-screen-orientation';
@@ -30,12 +29,14 @@ const formatTime = (ms: number) => {
 };
 
 function useS() {
-  const { colors } = useTheme();
+  // Always dark: the player surface is black in both themes.
+  const colors = AuroraDark;
   return useMemo(() => makeStyles(colors), [colors]);
 }
 
 export default function VideoPlayerScreen() {
-  const { colors } = useTheme();
+  // Always dark: the player surface is black in both themes.
+  const colors = AuroraDark;
   const styles = useS();
   const router = useRouter();
   const { uri, filename } = useLocalSearchParams();

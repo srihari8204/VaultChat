@@ -16,12 +16,14 @@
 
 import { memo, useCallback, useRef, useState } from 'react';
 import {
-  FlatList, KeyboardAvoidingView, Modal, Platform, Pressable, StyleSheet,
+  FlatList, Modal, Pressable, StyleSheet,
   Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { CallChatMessage } from '../../lib/call/types';
 
+import KeyboardAvoid from '../ui/KeyboardAvoid';
+import { useKeyboardInset } from '../../lib/useKeyboardInset';
 export interface CallChatSheetProps {
   visible: boolean;
   onClose: () => void;
@@ -39,6 +41,7 @@ const Line = memo(function Line({ m }: { m: CallChatMessage }) {
 });
 
 function CallChatSheetImpl({ visible, onClose, messages, onSend }: CallChatSheetProps) {
+  const kb = useKeyboardInset();
   const [draft, setDraft] = useState('');
   const listRef = useRef<FlatList<CallChatMessage>>(null);
 
@@ -52,8 +55,7 @@ function CallChatSheetImpl({ visible, onClose, messages, onSend }: CallChatSheet
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <Pressable style={S.backdrop} onPress={onClose} />
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      <KeyboardAvoid
         style={S.sheet}
       >
         <View style={S.grabber} />
@@ -78,7 +80,7 @@ function CallChatSheetImpl({ visible, onClose, messages, onSend }: CallChatSheet
           }
         />
 
-        <View style={S.composer}>
+        <View style={[S.composer, { paddingBottom: kb.keyboard > 0 ? 10 : Math.max(26, kb.bottom + 10) }]}>
           <TextInput
             style={S.input}
             value={draft}
@@ -94,7 +96,7 @@ function CallChatSheetImpl({ visible, onClose, messages, onSend }: CallChatSheet
             <Ionicons name="send" size={20} color={draft.trim() ? '#fff' : 'rgba(255,255,255,0.3)'} />
           </TouchableOpacity>
         </View>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </Modal>
   );
 }

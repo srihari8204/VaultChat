@@ -1,12 +1,13 @@
 // app/mini-apps.tsx
 // Mini Apps Platform — built-in mini apps with working Calculator and Todo List
 
-import { BRAND_ACCENT } from '../../constants/theme';
+import { useTheme } from '../../lib/theme';
+import { BRAND_ACCENT, type Palette } from '../../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Stack, useRouter } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
   ScrollView,
@@ -51,6 +52,8 @@ interface TodoItem {
 }
 
 export default function MiniAppsScreen() {
+  const { colors } = useTheme();
+  const styles = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
   const [activeApp, setActiveApp] = useState<string | null>(null);
 
@@ -161,7 +164,7 @@ export default function MiniAppsScreen() {
     return (
       <View style={styles.appContainer}>
         <TouchableOpacity onPress={() => setActiveApp(null)} style={styles.closeAppBtn}>
-          <Ionicons name="arrow-back" size={16} color="#4A9FFF" />
+          <Ionicons name="arrow-back" size={16} color={colors.primary} />
           <Text style={styles.closeAppText}>Back to Apps</Text>
         </TouchableOpacity>
         <View style={styles.calcDisplay}>
@@ -213,7 +216,7 @@ export default function MiniAppsScreen() {
     return (
       <View style={styles.appContainer}>
         <TouchableOpacity onPress={() => setActiveApp(null)} style={styles.closeAppBtn}>
-          <Ionicons name="arrow-back" size={16} color="#4A9FFF" />
+          <Ionicons name="arrow-back" size={16} color={colors.primary} />
           <Text style={styles.closeAppText}>Back to Apps</Text>
         </TouchableOpacity>
         <Text style={styles.todoTitle}>✅ Todo List</Text>
@@ -226,14 +229,14 @@ export default function MiniAppsScreen() {
           <TextInput
             style={styles.todoInput}
             placeholder="Add a task..."
-            placeholderTextColor="#4A5568"
+            placeholderTextColor={colors.textFaint}
             value={todoInput}
             onChangeText={setTodoInput}
             onSubmitEditing={addTodo}
             returnKeyType="done"
           />
           <TouchableOpacity style={styles.todoAddBtn} onPress={addTodo}>
-            <Ionicons name="add" size={24} color="#000000" />
+            <Ionicons name="add" size={24} color="#FFFFFF" />
           </TouchableOpacity>
         </View>
         <ScrollView style={{ maxHeight: 400 }} showsVerticalScrollIndicator={false}>
@@ -243,7 +246,7 @@ export default function MiniAppsScreen() {
                 style={[styles.todoCheck, item.done && styles.todoCheckDone]}
                 onPress={() => toggleTodo(item.id)}
               >
-                {item.done && <Ionicons name="checkmark" size={14} color="#000000" />}
+                {item.done && <Ionicons name="checkmark" size={14} color="#FFFFFF" />}
               </TouchableOpacity>
               <Text style={[styles.todoText, item.done && styles.todoTextDone]}>
                 {item.text}
@@ -304,7 +307,7 @@ export default function MiniAppsScreen() {
         {/* ── Header ────────────────────────────────── */}
         <View style={styles.headerRow}>
           <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
-            <Ionicons name="arrow-back" size={20} color="#E8E8E8" />
+            <Ionicons name="arrow-back" size={20} color={colors.text} />
           </TouchableOpacity>
           <View style={{ flex: 1 }}>
             <Text style={styles.headerTitle}>🔲 Mini Apps</Text>
@@ -344,7 +347,7 @@ export default function MiniAppsScreen() {
         {/* ── Developer Section ─────────────────────── */}
         <Text style={[styles.sectionTitle, { marginTop: 28 }]}>Developer</Text>
         <LinearGradient
-          colors={['#0F1D32', '#F9FAFB']}
+          colors={[colors.card, colors.card]}
           style={styles.devCard}
         >
           <View style={styles.devIconWrap}>
@@ -378,10 +381,12 @@ export default function MiniAppsScreen() {
 }
 
 // ── Styles ───────────────────────────────────────────────────────
-const styles = StyleSheet.create({
+// Themed: this tab was dark in both themes, with black text on dark buttons
+// inside the calculator and todo list.
+const makeStyles = (c: Palette) => StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: '#0D0F14',
+    backgroundColor: c.bg,
   },
   scroll: {
     padding: 20,
@@ -396,27 +401,27 @@ const styles = StyleSheet.create({
     width: 40,
     height: 40,
     borderRadius: 20,
-    backgroundColor: '#1A1D27',
+    backgroundColor: c.card,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
   },
   backArrow: {
-    color: '#E8E8E8',
+    color: c.text,
     fontSize: 20,
   },
   headerTitle: {
-    color: '#E8E8E8',
+    color: c.text,
     fontSize: 26,
     fontWeight: '700',
   },
   headerSub: {
-    color: '#6B7280',
+    color: c.textDim,
     fontSize: 13,
     marginTop: 2,
   },
   sectionTitle: {
-    color: '#E8E8E8',
+    color: c.text,
     fontSize: 18,
     fontWeight: '700',
     marginBottom: 14,
@@ -430,12 +435,12 @@ const styles = StyleSheet.create({
   },
   appCard: {
     width: '30%',
-    backgroundColor: '#1A1D27',
+    backgroundColor: c.card,
     borderRadius: 14,
     padding: 14,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#2A2D3A',
+    borderColor: c.border,
   },
   appIconWrap: {
     width: 48,
@@ -449,13 +454,13 @@ const styles = StyleSheet.create({
     fontSize: 24,
   },
   appName: {
-    color: '#E8E8E8',
+    color: c.text,
     fontSize: 11,
     fontWeight: '600',
     textAlign: 'center',
   },
   comingSoon: {
-    color: '#6B7280',
+    color: c.textDim,
     fontSize: 9,
     marginTop: 2,
     fontStyle: 'italic',
@@ -467,25 +472,25 @@ const styles = StyleSheet.create({
     padding: 22,
     alignItems: 'center',
     borderWidth: 1,
-    borderColor: '#1A2744',
+    borderColor: c.border,
   },
   devIconWrap: {
     width: 60,
     height: 60,
     borderRadius: 18,
-    backgroundColor: '#1A2744',
+    backgroundColor: c.surfaceSolid,
     justifyContent: 'center',
     alignItems: 'center',
     marginBottom: 14,
   },
   devTitle: {
-    color: '#000000',
+    color: c.text,
     fontSize: 18,
     fontWeight: '700',
     marginBottom: 6,
   },
   devDesc: {
-    color: '#8899AA',
+    color: c.textDim,
     fontSize: 13,
     lineHeight: 19,
     textAlign: 'center',
@@ -502,7 +507,7 @@ const styles = StyleSheet.create({
     borderRadius: 12,
   },
   devBtnText: {
-    color: '#000000',
+    color: '#FFFFFF',
     fontSize: 14,
     fontWeight: '700',
   },
@@ -518,14 +523,14 @@ const styles = StyleSheet.create({
     marginBottom: 20,
   },
   closeAppText: {
-    color: '#4A9FFF',
+    color: c.primary,
     fontSize: 15,
     fontWeight: '600',
   },
 
   // ── Calculator ────────────────────────────────────
   calcDisplay: {
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.surfaceSolid,
     borderRadius: 16,
     padding: 20,
     marginBottom: 16,
@@ -533,15 +538,15 @@ const styles = StyleSheet.create({
     minHeight: 90,
     justifyContent: 'flex-end',
     borderWidth: 1,
-    borderColor: '#1A2744',
+    borderColor: c.border,
   },
   calcDisplayText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 42,
     fontWeight: '300',
   },
   calcOpIndicator: {
-    color: '#4A9FFF',
+    color: c.primary,
     fontSize: 16,
     position: 'absolute',
     top: 14,
@@ -556,42 +561,42 @@ const styles = StyleSheet.create({
     width: 72,
     height: 72,
     borderRadius: 36,
-    backgroundColor: '#1A2744',
+    backgroundColor: c.surfaceSolid,
     justifyContent: 'center',
     alignItems: 'center',
   },
   calcBtnOp: {
-    backgroundColor: '#4A9FFF',
+    backgroundColor: c.primary,
   },
   calcBtnFunc: {
-    backgroundColor: '#2D3748',
+    backgroundColor: c.border,
   },
   calcBtnZero: {
     width: 152,
     borderRadius: 36,
   },
   calcBtnText: {
-    color: '#000000',
+    color: c.text,
     fontSize: 26,
     fontWeight: '500',
   },
   calcBtnTextOp: {
-    color: '#000000',
+    color: '#FFFFFF',
     fontWeight: '600',
   },
   calcBtnTextFunc: {
-    color: '#000000',
+    color: c.text,
   },
 
   // ── Todo List ─────────────────────────────────────
   todoTitle: {
-    color: '#000000',
+    color: c.text,
     fontSize: 24,
     fontWeight: '700',
     marginBottom: 4,
   },
   todoSubtitle: {
-    color: '#8899AA',
+    color: c.textDim,
     fontSize: 13,
     marginBottom: 18,
   },
@@ -601,11 +606,11 @@ const styles = StyleSheet.create({
   },
   todoInput: {
     flex: 1,
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.surfaceSolid,
     borderRadius: 12,
     borderWidth: 1,
-    borderColor: '#1A2744',
-    color: '#000000',
+    borderColor: c.border,
+    color: c.text,
     fontSize: 14,
     paddingHorizontal: 14,
     paddingVertical: 12,
@@ -615,51 +620,51 @@ const styles = StyleSheet.create({
     width: 48,
     height: 48,
     borderRadius: 12,
-    backgroundColor: '#4A9FFF',
+    backgroundColor: c.primary,
     justifyContent: 'center',
     alignItems: 'center',
   },
   todoAddBtnText: {
-    color: '#000000',
+    color: '#FFFFFF',
     fontSize: 24,
     fontWeight: '600',
   },
   todoItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.card,
     borderRadius: 12,
     padding: 14,
     marginBottom: 8,
     borderWidth: 1,
-    borderColor: '#1A2744',
+    borderColor: c.border,
   },
   todoCheck: {
     width: 26,
     height: 26,
     borderRadius: 13,
     borderWidth: 2,
-    borderColor: '#4A9FFF',
+    borderColor: c.primary,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
   },
   todoCheckDone: {
-    backgroundColor: '#4A9FFF',
-    borderColor: '#4A9FFF',
+    backgroundColor: c.primary,
+    borderColor: c.primary,
   },
   todoCheckMark: {
-    color: '#000000',
+    color: '#FFFFFF',
     fontSize: 14,
     fontWeight: '700',
   },
   todoText: {
     flex: 1,
-    color: '#000000',
+    color: c.text,
     fontSize: 14,
   },
   todoTextDone: {
-    color: '#4A5568',
+    color: c.textFaint,
     textDecorationLine: 'line-through',
   },
   todoDelBtn: {

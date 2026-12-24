@@ -5,6 +5,7 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 interface Props {
   visible: boolean;
   onClose: () => void;
@@ -45,6 +46,7 @@ const OPTIONS = [
 ];
 
 export default function VaultFeatureSheet({ visible, onClose, chatId }: Props) {
+  const insets = useSafeAreaInsets();
   const router = useRouter();
 
   const open = (route: string) => {
@@ -63,7 +65,7 @@ export default function VaultFeatureSheet({ visible, onClose, chatId }: Props) {
     >
       <Pressable style={s.backdrop} onPress={onClose} />
 
-      <View style={s.sheet}>
+      <View style={[s.sheet, { paddingBottom: insets.bottom }]}>
         <View style={s.handle} />
 
         <View style={s.header}>

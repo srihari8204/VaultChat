@@ -9,7 +9,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, ScrollView, Alert, ActivityIndicator,
-  Share, Switch, Modal, TextInput, Animated, Vibration, Pressable, KeyboardAvoidingView, Platform,
+  Share, Switch, Modal, TextInput, Animated, Vibration, Pressable,
 } from 'react-native';
 import * as Location from 'expo-location';
 import { Stack, useRouter, useFocusEffect } from 'expo-router';
@@ -38,6 +38,7 @@ import { getCurrentUserAsync } from './(constants)/authService';
 import { navigateTo } from '../lib/nav/openNavigation';
 import { haversine } from '../lib/nav/geo';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const SOS_HOLD_MS = 1500;
 const AVATAR_COLORS = ['#4A9FFF', '#EC4899', '#22C55E', '#F59E0B', '#A855F7', '#EF4444', '#14B8A6', '#F97316'];
 const colorFor = (id: string) => AVATAR_COLORS[[...id].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_COLORS.length];
@@ -609,7 +610,7 @@ export default function FamilySpaceScreen() {
 
       {/* ── Check-in sheet ── */}
       <Modal visible={checkin} transparent animationType="slide" onRequestClose={() => setCheckin(false)}>
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={st.modalWrap}>
+        <KeyboardAvoid style={st.modalWrap}>
           <Pressable style={{ flex: 1 }} onPress={() => setCheckin(false)} />
           <View style={[st.modal, { backgroundColor: colors.surfaceSolid, borderColor: colors.border }]}>
             <Text style={[st.modalTitle, { color: colors.text }]}>Let your family know</Text>
@@ -632,12 +633,12 @@ export default function FamilySpaceScreen() {
               <Text style={{ color: colors.success, fontWeight: '800', fontSize: 14 }}>I&apos;m OK — answer a check-in request</Text>
             </TouchableOpacity>
           </View>
-        </KeyboardAvoidingView>
+        </KeyboardAvoid>
       </Modal>
 
       {/* ── Manage circle sheet ── */}
       <Modal visible={manage} transparent animationType="slide" onRequestClose={() => setManage(false)}>
-        <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={st.modalWrap}>
+        <KeyboardAvoid style={st.modalWrap}>
           <Pressable style={{ flex: 1 }} onPress={() => setManage(false)} />
           <View style={[st.modal, { backgroundColor: colors.surfaceSolid, borderColor: colors.border }]}>
             <Text style={[st.modalTitle, { color: colors.text }]}>{active?.name}</Text>
@@ -684,7 +685,7 @@ export default function FamilySpaceScreen() {
               </TouchableOpacity>
             )}
           </View>
-        </KeyboardAvoidingView>
+        </KeyboardAvoid>
       </Modal>
     </View>
   );

@@ -2,7 +2,7 @@
 // User enters what they received; remaining auto-computes but stays editable.
 
 import React, { useCallback, useEffect, useState } from 'react';
-import { View, Text, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { FIN } from '../../../constants/financeTheme';
 import { FinHeader, Label, Field, Btn, Card, RowLine } from '../../../components/finance/ui';
@@ -10,6 +10,7 @@ import { formatINR, fmtDateTime, num } from '../../../utils/financeFormat';
 import { getLedger, addLedgerUpdate, type LedgerEntry } from '../../../db/ledger';
 import { round2 } from '../../../utils/interest';
 
+import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function UpdateAmount() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
@@ -45,7 +46,7 @@ export default function UpdateAmount() {
   return (
     <View style={s.screen}>
       <FinHeader title="Update Amount" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <Card>
             <Text style={s.who}>{e.name}</Text>
@@ -70,7 +71,7 @@ export default function UpdateAmount() {
           </View>
           <View style={{ height: 30 }} />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

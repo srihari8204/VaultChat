@@ -6,7 +6,7 @@
 import { useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Alert, FlatList, KeyboardAvoidingView, Platform,
+  ActivityIndicator, Alert, FlatList,
   StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -17,6 +17,7 @@ import { PhoneField, toE164 } from '../components/auth/PhoneField';
 import { createDirectChat, listChats, attachmentUrl, type ChatSummary } from '../lib/chatService';
 import { getAccessToken } from '../lib/api';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 type Contact = { chatId: string; userId: string; name: string; photoURL: string | null; online: boolean };
 
 export default function NewChatScreen() {
@@ -84,7 +85,7 @@ export default function NewChatScreen() {
   const searching = query.trim().length > 0;
 
   return (
-    <KeyboardAvoidingView style={S.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+    <KeyboardAvoid style={S.screen}>
       <View style={S.header}>
         <TouchableOpacity onPress={() => router.back()} style={S.backBtn} activeOpacity={0.7}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
@@ -147,7 +148,7 @@ export default function NewChatScreen() {
           : <Text style={S.empty}>{searching ? 'No contacts found' : 'No contacts yet — add one above or find from your address book.'}</Text>
         }
       />
-    </KeyboardAvoidingView>
+    </KeyboardAvoid>
   );
 }
 

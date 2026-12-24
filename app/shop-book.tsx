@@ -12,7 +12,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet,
-  Alert, ActivityIndicator, RefreshControl, Switch, Platform, KeyboardAvoidingView, Share, Modal,
+  Alert, ActivityIndicator, RefreshControl, Switch, Share, Modal,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
@@ -37,6 +37,8 @@ import {
   t, useShopBookLang, initShopBookLang, setShopBookLang, SB_LANGUAGES,
 } from '../lib/shopbookI18n';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 // ── palette (green + navy, from the SHOP BOOK poster) ──────────────
 const C = {
   green: '#0B7A3B', greenDark: '#075E54', greenSoft: '#DCFCE7',
@@ -149,7 +151,7 @@ function CustomerApp({ me, initialShopId }: { me: { id: string; name: string } |
 
   return (
     <>
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         {tab === 'shops' && !selShop && !ledgerShop && !productSearch && (
           <FindShops onOpen={(sh) => { setSelShop(sh); }} favIds={favIds} onToggleFav={toggleFav}
             onProductSearch={() => setProductSearch(true)} />
@@ -181,7 +183,7 @@ function CustomerApp({ me, initialShopId }: { me: { id: string; name: string } |
         )}
 
         {tab === 'profile' && <CustomerProfile me={me} />}
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
 
       <TabBar
         tabs={[
@@ -1168,7 +1170,7 @@ function OwnerApp({ me }: { me: { id: string; name: string } | null }) {
 
   return (
     <>
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         {tab === 'dashboard' && (
           <OwnerDashboard shop={shop} onSettings={() => setSettings(true)}
             onCoupons={() => setSub('coupons')} onSuppliers={() => setSub('suppliers')}
@@ -1177,7 +1179,7 @@ function OwnerApp({ me }: { me: { id: string; name: string } | null }) {
         {tab === 'orders' && <OwnerOrders />}
         {tab === 'products' && <OwnerProducts shop={shop} />}
         {tab === 'khata' && <OwnerKhata />}
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
       <TabBar
         tabs={[
           { id: 'dashboard', label: t('tab.dashboard'), icon: 'grid' },
@@ -1945,7 +1947,7 @@ function BulkAdd({ onDone }: { onDone: () => void }) {
   return (
     <>
       <SubHeader title="Bulk add products" onBack={onDone} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
           <Text style={s.hint}>
             Paste one product per line. Formats accepted:{'\n'}
@@ -1974,7 +1976,7 @@ function BulkAdd({ onDone }: { onDone: () => void }) {
             {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>Add {parsed.length || ''} product(s)</Text>}
           </TouchableOpacity>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </>
   );
 }
@@ -2182,7 +2184,7 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
   return (
     <>
       <SubHeader title={shop ? 'Shop Settings' : 'Create Your Shop'} onBack={onCancel} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
           {!shop && <Text style={s.hint}>Set up your shop once — customers nearby can then find you and order.</Text>}
           <Field label="Shop name" value={name} onChange={setName} placeholder="Sri Lakshmi Kirana" />
@@ -2271,7 +2273,7 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
             {busy ? <ActivityIndicator color="#fff" /> : <Text style={s.primaryBtnText}>{shop ? 'Save Settings' : 'Create Shop'}</Text>}
           </TouchableOpacity>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </>
   );
 }
@@ -2462,8 +2464,9 @@ function TabBar({ tabs, active, onChange }: {
   tabs: { id: string; label: string; icon: keyof typeof Ionicons.glyphMap }[];
   active: string; onChange: (id: string) => void;
 }) {
+  const insets = useSafeAreaInsets();
   return (
-    <View style={s.tabBar}>
+    <View style={[s.tabBar, { paddingBottom: Math.max(20, insets.bottom + 6) }]}>
       {tabs.map((t) => (
         <TouchableOpacity key={t.id} style={s.tab} onPress={() => onChange(t.id)}>
           <Ionicons name={t.icon} size={22} color={active === t.id ? C.green : C.sub} />

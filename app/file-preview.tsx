@@ -6,7 +6,7 @@
 import React, { useState, useEffect , useMemo} from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  StatusBar, ActivityIndicator, Share, Alert,
+  ActivityIndicator, Share, Alert,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -184,13 +184,15 @@ export default function FilePreviewScreen() {
   return (
     <>
       <Stack.Screen options={{
+        headerShown: true,
         title: (filename || 'Preview') + '',
-        headerStyle: { backgroundColor: '#FFFFFF' },
-        headerTintColor: '#1F2937',
+        headerStyle: { backgroundColor: colors.bg },
+        headerTintColor: colors.text,
+        headerShadowVisible: false,
         headerRight: () => (
           <View style={{ flexDirection: 'row', gap: 12, marginRight: 8 }}>
             <TouchableOpacity onPress={() => setWordWrap(!wordWrap)}>
-              <Text style={{ color: wordWrap ? colors.accent : '#6B7280', fontSize: 12, fontWeight: '700' }}>Wrap</Text>
+              <Text style={{ color: wordWrap ? colors.accent : colors.textDim, fontSize: 12, fontWeight: '700' }}>Wrap</Text>
             </TouchableOpacity>
             <TouchableOpacity onPress={copyAll}>
               <Text style={{ color: colors.accent, fontSize: 12, fontWeight: '700' }}>Copy</Text>
@@ -202,7 +204,6 @@ export default function FilePreviewScreen() {
         ),
       }} />
       <View style={s.container}>
-        <StatusBar barStyle="light-content" />
 
         {/* File info bar */}
         <View style={s.infoBar}>

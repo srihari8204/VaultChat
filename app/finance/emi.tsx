@@ -2,7 +2,7 @@
 // and PDF export. Uses the existing emi()/amortization() math in utils/finance.
 
 import React, { useMemo, useState } from 'react';
-import { View, Text, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { FIN } from '../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Btn, HeroCard, Card, RowLine } from '../../components/finance/ui';
 import { num } from '../../utils/financeFormat';
@@ -10,6 +10,7 @@ import { formatINR } from '../../utils/interest';
 import { emi, amortization } from '../../utils/finance';
 import { sharePdf, pdfDocument, kvTable, htmlTable } from '../../utils/financeIO';
 
+import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 const LOAN_TYPES = ['Home', 'Car', 'Bike', 'Personal', 'Education', 'Business'];
 
 export default function EmiCalc() {
@@ -56,7 +57,7 @@ export default function EmiCalc() {
   return (
     <View style={s.screen}>
       <FinHeader title="EMI Calculator" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <Label>Loan Type</Label>
           <View style={s.chipRow}>
@@ -124,7 +125,7 @@ export default function EmiCalc() {
           )}
           <View style={{ height: 30 }} />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

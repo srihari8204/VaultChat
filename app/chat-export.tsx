@@ -6,7 +6,7 @@
 
 import React, { useState , useMemo} from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, StatusBar, Alert, ActivityIndicator, Share,
+  View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, Share,
 } from 'react-native';
 import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
@@ -152,7 +152,6 @@ export default function ChatExportScreen() {
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" />
 
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>

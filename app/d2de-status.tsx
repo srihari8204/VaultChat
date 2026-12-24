@@ -23,23 +23,26 @@ function useS() {
 }
 
 export default function D2DEStatusScreen() {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   const s = useS();
+  // Neon green is unreadable on a light surface; use a darker green there.
+  const ok = scheme === 'light' ? '#15803D' : '#00FF88';
+  const off = colors.textFaint;
   const layers = getD2DEStatus();
   const active = layers.filter(l => l.active).length;
 
   return (
     <>
-      <Stack.Screen options={{ title: '🔐 D2DE Status', headerStyle: { backgroundColor: '#FFFFFF' }, headerTintColor: '#1F2937' }} />
+      <Stack.Screen options={{ headerShown: true, title: 'Encryption status', headerTitleAlign: 'center', headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false }} />
       <ScrollView style={s.screen}>
 
         {/* Score card */}
         <View style={s.scoreCard}>
-          <Text style={s.scoreNum}>{active}/{layers.length}</Text>
+          <Text style={[s.scoreNum, { color: ok }]}>{active}/{layers.length}</Text>
           <Text style={s.scoreLabel}>Encryption Layers Active</Text>
           <View style={s.scoreBar}>
             {layers.map((l, i) => (
-              <View key={i} style={[s.scoreSeg, { backgroundColor: l.active ? '#00FF88' : '#F3F4F6' }]} />
+              <View key={i} style={[s.scoreSeg, { backgroundColor: l.active ? ok : colors.border }]} />
             ))}
           </View>
           <Text style={s.scoreNote}>
@@ -52,12 +55,12 @@ export default function D2DEStatusScreen() {
 
         {/* Layer cards */}
         {layers.map((layer, i) => (
-          <View key={i} style={[s.layerCard, { borderLeftColor: layer.active ? '#00FF88' : '#D1D5DB' }]}>
+          <View key={i} style={[s.layerCard, { borderLeftColor: layer.active ? ok : off }]}>
             <View style={s.layerHeader}>
-              <View style={[s.layerDot, { backgroundColor: layer.active ? '#00FF88' : '#D1D5DB' }]} />
-              <Text style={[s.layerName, { color: layer.active ? '#fff' : '#6B7280' }]}>{layer.layer}</Text>
-              <View style={[s.layerBadge, { backgroundColor: layer.active ? '#00FF8822' : '#F3F4F6' }]}>
-                <Text style={[s.layerBadgeTxt, { color: layer.active ? '#00FF88' : '#6B7280' }]}>
+              <View style={[s.layerDot, { backgroundColor: layer.active ? ok : off }]} />
+              <Text style={[s.layerName, { color: layer.active ? colors.text : colors.textDim }]}>{layer.layer}</Text>
+              <View style={[s.layerBadge, { backgroundColor: layer.active ? ok + '22' : colors.surface }]}>
+                <Text style={[s.layerBadgeTxt, { color: layer.active ? ok : colors.textDim }]}>
                   {layer.active ? 'ACTIVE' : 'PENDING'}
                 </Text>
               </View>
@@ -83,14 +86,14 @@ export default function D2DEStatusScreen() {
 }
 
 const makeStyles = (c: Palette) => StyleSheet.create({
-  screen:       { flex: 1, backgroundColor: '#FFFFFF' },
-  scoreCard:    { backgroundColor: c.bg, margin: 16, borderRadius: 16, padding: 24, alignItems: 'center', borderWidth: 1, borderColor: '#00FF8822' },
-  scoreNum:     { fontSize: 56, fontWeight: 'bold', color: '#00FF88' },
+  screen:       { flex: 1, backgroundColor: c.bg },
+  scoreCard:    { backgroundColor: c.card, margin: 16, borderRadius: 16, padding: 24, alignItems: 'center', borderWidth: 1, borderColor: c.border },
+  scoreNum:     { fontSize: 56, fontWeight: 'bold' },
   scoreLabel:   { color: c.textDim, fontSize: 14, marginBottom: 16 },
   scoreBar:     { flexDirection: 'row', gap: 6, marginBottom: 12 },
   scoreSeg:     { flex: 1, height: 6, borderRadius: 3 },
   scoreNote:    { color: c.textDim, fontSize: 12, textAlign: 'center' },
-  layerCard:    { backgroundColor: '#FFFFFF', marginHorizontal: 16, marginBottom: 10, borderRadius: 12, padding: 16, borderLeftWidth: 3 },
+  layerCard:    { backgroundColor: c.card, marginHorizontal: 16, marginBottom: 10, borderRadius: 12, padding: 16, borderLeftWidth: 3 },
   layerHeader:  { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 6 },
   layerDot:     { width: 10, height: 10, borderRadius: 5 },
   layerName:    { fontSize: 16, fontWeight: '700', flex: 1 },
@@ -98,7 +101,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   layerBadgeTxt:{ fontSize: 10, fontWeight: 'bold', letterSpacing: 0.5 },
   layerLabel:   { color: c.accent, fontSize: 12, marginBottom: 6 },
   layerInfo:    { color: c.textDim, fontSize: 12, lineHeight: 18 },
-  uniqueBox:    { backgroundColor: c.bg, margin: 16, borderRadius: 12, padding: 18, borderWidth: 1, borderColor: '#FFD16633' },
-  uniqueTitle:  { color: '#FFD166', fontSize: 15, fontWeight: 'bold', marginBottom: 8 },
+  uniqueBox:    { backgroundColor: c.card, margin: 16, borderRadius: 12, padding: 18, borderWidth: 1, borderColor: c.border },
+  uniqueTitle:  { color: c.text, fontSize: 15, fontWeight: 'bold', marginBottom: 8 },
   uniqueBody:   { color: c.textDim, fontSize: 13, lineHeight: 20 },
 });

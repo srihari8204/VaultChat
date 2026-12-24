@@ -2,10 +2,11 @@ import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import { router } from "expo-router";
 import { useState } from "react";
-import { KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
+import { Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from "react-native";
 import { SECURITY_QUESTIONS } from "../constants/securityQuestions";
 import { saveSecurityAnswers } from "../services/securityService";
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 export default function SecurityQuestionsScreen() {
   const [sel,setSel]         = useState([0,3,6]);
   const [ans,setAns]         = useState(["","",""]);
@@ -24,7 +25,7 @@ export default function SecurityQuestionsScreen() {
   };
 
   return (
-    <KeyboardAvoidingView style={{flex:1}} behavior={Platform.OS==="ios"?"padding":undefined}>
+    <KeyboardAvoid style={{flex:1}}>
       <LinearGradient colors={["#FFFFFF","#020E1A","#FFFFFF"]} style={StyleSheet.absoluteFillObject}/>
       <ScrollView contentContainerStyle={S.scroll} keyboardShouldPersistTaps="handled">
         <View style={S.header}>
@@ -61,7 +62,7 @@ export default function SecurityQuestionsScreen() {
           <Text style={S.btnTxt}>Save and Continue</Text>
         </TouchableOpacity>
       </ScrollView>
-    </KeyboardAvoidingView>
+    </KeyboardAvoid>
   );
 }
 

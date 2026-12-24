@@ -8,7 +8,7 @@
 import { Stack, useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform,
+  ActivityIndicator, Alert, Image,
   ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
@@ -17,6 +17,7 @@ import { EmailAccountPicker } from '../components/auth/EmailAccountPicker';
 import { PhoneField, toE164 } from '../components/auth/PhoneField';
 import { lookupUser, onboarding, sendEmailOtp, onboardingError } from '../lib/onboarding';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export default function OnboardLanding() {
@@ -60,7 +61,7 @@ export default function OnboardLanding() {
   return (
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
           <View style={s.logoWrap}>
             <Image source={require('../assets/images/icon.png')} style={s.logo} />
@@ -89,7 +90,7 @@ export default function OnboardLanding() {
 
           <Text style={s.note}>We’ll text nothing — a one-time code goes to your email to confirm it’s you.</Text>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

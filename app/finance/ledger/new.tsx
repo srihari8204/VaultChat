@@ -1,7 +1,7 @@
 // app/finance/ledger/new.tsx — Add a Lend / Borrow ledger entry.
 
 import React, { useState } from 'react';
-import { View, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
 import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN } from '../../../constants/financeTheme';
@@ -11,6 +11,7 @@ import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertLedger } from '../../../db/ledger';
 import type { LedgerPeriod } from '../../../utils/finance';
 
+import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function NewLedger() {
   const router = useRouter();
   const me = useMe();
@@ -56,7 +57,7 @@ export default function NewLedger() {
   return (
     <View style={s.screen}>
       <FinHeader title="Add Ledger" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <View style={s.radioRow}>
             <Radio label="Lend" active={direction === 'lend'} onPress={() => setDirection('lend')} />
@@ -100,7 +101,7 @@ export default function NewLedger() {
           </View>
           <View style={{ height: 30 }} />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

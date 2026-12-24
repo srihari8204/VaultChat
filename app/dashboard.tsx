@@ -1,5 +1,4 @@
 import { Ionicons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import { ActivityIndicator, Animated, Easing, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -11,6 +10,7 @@ import { getSecurityOverview, type SecurityOverview } from '../lib/security';
 import { E2EE_ENABLED } from '../constants/flags';
 
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 const NAV = [
   {id:'chats',icon:'💬',label:'Chats',route:'/(tabs)/chats'},
   {id:'shield',icon:'🛡️',label:'Shield',route:'/dashboard'},
@@ -48,6 +48,7 @@ function accountAge(iso: string | null): string {
 }
 
 function DashboardContent() {
+  const insets = useSafeAreaInsets();
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
@@ -96,7 +97,6 @@ function DashboardContent() {
 
   return (
     <View style={S.container}>
-      <LinearGradient colors={['#FFFFFF','#040F20','#060F24']} style={StyleSheet.absoluteFillObject}/>
       <View style={S.glowTop}/>
 
       <Animated.View style={[{flex:1},{ opacity:fadeAnim}]}>
@@ -168,7 +168,7 @@ function DashboardContent() {
         </ScrollView>
       </Animated.View>
 
-      <View style={S.navBar}>
+      <View style={[S.navBar, { bottom: 18 + insets.bottom }]}>
         {NAV.map(item=>(
           <TouchableOpacity key={item.id} onPress={()=>handleNav(item)} style={[S.navItem,activeTab===item.id&&S.navItemActive]}>
             <Text style={{fontSize:20,lineHeight:22}}>{item.icon}</Text>
@@ -196,11 +196,11 @@ export default function DashboardScreen() {
 }
 
 const makeStyles = (c: Palette) => StyleSheet.create({
-  container:{flex:1,backgroundColor:'#FFFFFF'},
+  container:{flex:1,backgroundColor:c.bg},
   glowTop:{position:'absolute',top:-40,alignSelf:'center',width:300,height:300,borderRadius:150,backgroundColor:'rgba(74,159,255,0.06)'},
   header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingTop:50,paddingBottom:14,gap:10},
-  title:{color:'#fff',fontSize:20,fontWeight:'900'},
-  backBtn:{width:36,height:36,borderRadius:18,backgroundColor:'rgba(10,22,40,0.8)',justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'rgba(255,255,255,0.06)'},
+  title:{color:c.text,fontSize:20,fontWeight:'900'},
+  backBtn:{width:36,height:36,borderRadius:18,backgroundColor:c.card,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:c.border},
   scanBtn:{backgroundColor:'rgba(74,159,255,0.1)',borderRadius:14,paddingHorizontal:14,paddingVertical:8,borderWidth:1,borderColor:'rgba(74,159,255,0.3)'},
   scoreArea:{alignItems:'center',paddingVertical:14},
   scoreRing:{width:148,height:148,borderRadius:74,borderWidth:2,borderColor:'rgba(74,159,255,0.2)',justifyContent:'center',alignItems:'center',overflow:'hidden',position:'relative'},
@@ -209,12 +209,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   radarRing:{position:'absolute',borderWidth:1,borderColor:'rgba(74,159,255,0.15)'},
   scoreCenter:{alignItems:'center',zIndex:2},
   scoreNum:{color:'#4A9FFF',fontSize:40,fontWeight:'900',lineHeight:42},
-  scoreLabel:{color:'rgba(255,255,255,0.3)',fontSize:8,letterSpacing:2,marginTop:2},
+  scoreLabel:{color:c.textFaint,fontSize:8,letterSpacing:2,marginTop:2},
   statsRow:{flexDirection:'row',paddingHorizontal:18,gap:8,marginBottom:14},
-  statCard:{flex:1,backgroundColor:'rgba(10,22,40,0.8)',borderRadius:14,padding:10,alignItems:'center',borderWidth:1,borderColor:'rgba(255,255,255,0.06)',gap:3},
-  moduleRow:{flexDirection:'row',alignItems:'center',backgroundColor:'rgba(10,22,40,0.8)',borderRadius:16,padding:12,marginBottom:8,borderWidth:1,borderColor:'rgba(255,255,255,0.06)',gap:12},
+  statCard:{flex:1,backgroundColor:c.card,borderRadius:14,padding:10,alignItems:'center',borderWidth:1,borderColor:c.border,gap:3},
+  moduleRow:{flexDirection:'row',alignItems:'center',backgroundColor:c.card,borderRadius:16,padding:12,marginBottom:8,borderWidth:1,borderColor:c.border,gap:12},
   modIcon:{width:44,height:44,borderRadius:22,justifyContent:'center',alignItems:'center',borderWidth:1},
-  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:'rgba(4,12,28,0.92)',borderRadius:28,borderWidth:1,borderColor:'rgba(74,159,255,0.12)',paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
+  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:c.card,borderRadius:28,borderWidth:1,borderColor:c.border,paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
   navItem:{alignItems:'center',gap:4,paddingVertical:6,paddingHorizontal:12,borderRadius:20,borderWidth:1,borderColor:'transparent'},
   navItemActive:{backgroundColor:'rgba(74,159,255,0.12)',borderColor:'rgba(74,159,255,0.25)'},
   navLabel:{fontSize:9,letterSpacing:0.5,fontWeight:'600'},

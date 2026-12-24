@@ -11,9 +11,11 @@ import { useMe } from '../../../components/finance/useMe';
 import { formatINR, PERIOD_LABEL } from '../../../utils/financeFormat';
 import { listLedger, deleteLedger, restoreLedger, type LedgerEntry } from '../../../db/ledger';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 type Filter = 'all' | 'lend' | 'borrow';
 
 export default function LedgerList() {
+  const insets = useSafeAreaInsets();
   const router = useRouter();
   const me = useMe();
   const [filter, setFilter] = useState<Filter>('all');
@@ -100,13 +102,13 @@ export default function LedgerList() {
         <View style={{ height: 90 }} />
       </ScrollView>
 
-      <TouchableOpacity style={s.fab} activeOpacity={0.9} onPress={() => router.push('/finance/ledger/new')}>
+      <TouchableOpacity style={[s.fab, { bottom: 20 + insets.bottom }]} activeOpacity={0.9} onPress={() => router.push('/finance/ledger/new')}>
         <Ionicons name="add" size={22} color="#fff" />
         <Text style={s.fabTxt}>Add New Ledger</Text>
       </TouchableOpacity>
 
       {pendingDelete && (
-        <Animated.View style={[s.snack, { opacity: snack, transform: [{ translateY: snack.interpolate({ inputRange: [0, 1], outputRange: [20, 0] }) }] }]}>
+        <Animated.View style={[s.snack, { bottom: 84 + insets.bottom }, { opacity: snack, transform: [{ translateY: snack.interpolate({ inputRange: [0, 1], outputRange: [20, 0] }) }] }]}>
           <Text style={s.snackTxt}>Ledger deleted</Text>
           <TouchableOpacity onPress={undo} hitSlop={8}><Text style={s.snackBtn}>UNDO</Text></TouchableOpacity>
         </Animated.View>

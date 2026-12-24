@@ -7,9 +7,9 @@
 // in AsyncStorage that nothing read or enforced — those are gone.
 
 import React, { useState, useEffect, useMemo } from 'react';
-import {
+import { StatusBar,
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  StatusBar, Platform, Alert, Switch, ActivityIndicator,
+  Platform, Alert, Switch, ActivityIndicator,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -63,7 +63,6 @@ export default function LastSeenPrivacyScreen() {
   return (
     <View style={s.root}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
 
       <View style={s.header}>
         <View style={[s.headerRow, { marginTop: TOP }]}>

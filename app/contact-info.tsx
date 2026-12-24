@@ -10,7 +10,7 @@
 import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, StatusBar, ScrollView, Dimensions, Alert, Image, ActivityIndicator, Linking, Switch,
+  View, Text, TouchableOpacity, StyleSheet, ScrollView, Dimensions, Alert, Image, ActivityIndicator, Linking, Switch,
 } from 'react-native';
 import { getShareViewing, setShareViewing } from '../lib/viewerPrefs';
 import LinkPreview from '../components/LinkPreview';
@@ -223,7 +223,6 @@ export default function ContactInfoScreen() {
 
   return (
     <View style={s.root}>
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
       <Stack.Screen options={{ headerShown: false }} />
 
       <ScrollView contentContainerStyle={{ paddingBottom: 60 }}>

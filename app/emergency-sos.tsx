@@ -237,7 +237,6 @@ export default function EmergencySOSScreen() {
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <LinearGradient colors={['#FFFFFF', '#0D0A18', '#FFFFFF']} style={StyleSheet.absoluteFill} />
 
       {/* Header */}
       <View style={styles.header}>
@@ -380,7 +379,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: Platform.OS === 'ios' ? 56 : 40, paddingHorizontal: 16, paddingBottom: 14 },
   backBtn: { width: 40, height: 40, borderRadius: 12, backgroundColor: 'rgba(74,159,255,0.08)', justifyContent: 'center', alignItems: 'center' },
   backArrow: { color: c.accent, fontSize: 20 },
-  headerTitle: { color: '#FFF', fontSize: 18, fontWeight: '700' },
+  headerTitle: { color: c.text, fontSize: 18, fontWeight: '700' },
   scroll: { flex: 1 },
   scrollContent: { paddingHorizontal: 16 },
 
@@ -391,12 +390,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   sosGradient: { flex: 1, justifyContent: 'center', alignItems: 'center', borderRadius: SOS_SIZE / 2, borderWidth: 4, borderColor: 'rgba(255,45,45,0.5)' },
   sosText: { color: '#FFF', fontSize: 48, fontWeight: '900', letterSpacing: 6 },
   testBtn: { marginTop: 20, paddingHorizontal: 24, paddingVertical: 10, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(251,191,36,0.3)', backgroundColor: 'rgba(251,191,36,0.08)' },
-  testBtnText: { color: '#FBBF24', fontSize: 14, fontWeight: '600' },
+  testBtnText: { color: '#D97706', fontSize: 14, fontWeight: '600' },
 
   // Countdown
   countdownContainer: { alignItems: 'center' },
   countdownLabel: { color: c.danger, fontSize: 18, fontWeight: '600', marginBottom: 10 },
-  countdownNumber: { color: '#FFF', fontSize: 72, fontWeight: '900' },
+  countdownNumber: { color: c.text, fontSize: 72, fontWeight: '900' },
   cancelBtn: { marginTop: 20, backgroundColor: 'rgba(255,60,110,0.15)', paddingHorizontal: 40, paddingVertical: 14, borderRadius: 12, borderWidth: 1, borderColor: c.danger },
   cancelBtnText: { color: c.danger, fontSize: 18, fontWeight: '800', letterSpacing: 2 },
 
@@ -405,30 +404,30 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   sendingText: { color: c.danger, fontSize: 16, fontWeight: '600', marginTop: 12 },
   sentContainer: { alignItems: 'center', marginVertical: 20 },
   sentCheck: { fontSize: 48, color: c.primary },
-  sentText: { color: '#FFF', fontSize: 22, fontWeight: '700', marginTop: 8 },
+  sentText: { color: c.text, fontSize: 22, fontWeight: '700', marginTop: 8 },
   sentSub: { color: c.textDim, fontSize: 14, marginTop: 4 },
   resetBtn: { marginTop: 20, backgroundColor: c.accent, paddingHorizontal: 40, paddingVertical: 10, borderRadius: 8 },
   resetBtnText: { color: '#FFF', fontSize: 15, fontWeight: '700' },
 
   // Shake
   shakeRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', backgroundColor: c.card, borderRadius: 14, padding: 16, marginBottom: 16, borderWidth: 1, borderColor: 'rgba(74,159,255,0.08)' },
-  shakeTitle: { color: '#FFF', fontSize: 15, fontWeight: '600' },
+  shakeTitle: { color: c.text, fontSize: 15, fontWeight: '600' },
   shakeSub: { color: c.textDim, fontSize: 12, marginTop: 2 },
-  toggleBtn: { paddingHorizontal: 18, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: 'rgba(255,255,255,0.15)' },
+  toggleBtn: { paddingHorizontal: 18, paddingVertical: 8, borderRadius: 8, borderWidth: 1, borderColor: c.border },
   toggleBtnActive: { borderColor: c.primary, backgroundColor: brandAlpha(0.15) },
   toggleText: { color: c.textDim, fontSize: 13, fontWeight: '700' },
   toggleTextActive: { color: c.primary },
 
   // Contacts
   section: { marginTop: 20 },
-  sectionTitle: { color: '#FFF', fontSize: 16, fontWeight: '700', marginBottom: 12 },
+  sectionTitle: { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 12 },
   contactRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: c.card, borderRadius: 12, padding: 14, marginBottom: 8, borderWidth: 1, borderColor: 'rgba(74,159,255,0.06)' },
   contactSelected: { borderColor: 'rgba(0,229,255,0.3)', backgroundColor: 'rgba(0,229,255,0.04)' },
-  contactCheck: { width: 24, height: 24, borderRadius: 12, borderWidth: 2, borderColor: 'rgba(255,255,255,0.15)', justifyContent: 'center', alignItems: 'center', marginRight: 12 },
+  contactCheck: { width: 24, height: 24, borderRadius: 12, borderWidth: 2, borderColor: c.border, justifyContent: 'center', alignItems: 'center', marginRight: 12 },
   contactCheckActive: { borderColor: c.accent, backgroundColor: 'rgba(0,229,255,0.2)' },
   checkMark: { color: c.accent, fontSize: 14, fontWeight: '700' },
   contactInfo: { flex: 1 },
-  contactName: { color: '#FFF', fontSize: 15, fontWeight: '600' },
+  contactName: { color: c.text, fontSize: 15, fontWeight: '600' },
   contactId: { color: c.textDim, fontSize: 12, marginTop: 2 },
   emptyCard: { alignItems: 'center', backgroundColor: c.card, borderRadius: 14, padding: 24, borderWidth: 1, borderColor: 'rgba(74,159,255,0.08)' },
   emptyText: { color: c.textDim, fontSize: 14, marginBottom: 14 },
@@ -440,7 +439,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   historyRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: c.card, borderRadius: 12, padding: 14, marginBottom: 8, borderWidth: 1, borderColor: 'rgba(74,159,255,0.06)' },
   historyDot: { width: 10, height: 10, borderRadius: 5, marginRight: 12 },
   historyInfo: { flex: 1 },
-  historyType: { color: '#FFF', fontSize: 14, fontWeight: '600' },
+  historyType: { color: c.text, fontSize: 14, fontWeight: '600' },
   historyTime: { color: c.textDim, fontSize: 12, marginTop: 2 },
   historyContacts: { color: c.textDim, fontSize: 12 },
 });

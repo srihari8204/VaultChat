@@ -15,7 +15,7 @@ import { BRAND_ACCENT } from '../constants/theme';
 import { Buffer } from 'buffer';
 
 import { Stack, useRouter } from 'expo-router';
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import * as ScreenCapture from 'expo-screen-capture';
 import * as SplashScreen from 'expo-splash-screen';
 import * as Sentry from '@sentry/react-native';
@@ -26,7 +26,7 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { useFonts, Sora_700Bold, Sora_800ExtraBold } from '@expo-google-fonts/sora';
 import { NunitoSans_400Regular, NunitoSans_600SemiBold, NunitoSans_700Bold } from '@expo-google-fonts/nunito-sans';
 import { FontReadyContext } from '../components/ui/Text';
-import { ThemeProvider } from '../lib/theme';
+import { ThemeProvider, useTheme } from '../lib/theme';
 import { AppLockGate } from '../components/auth/AppLockGate';
 import { onSessionLockChange } from '../lib/sessionLock';
 
@@ -73,6 +73,22 @@ if (SENTRY_DSN) {
     // own native bridge — no extra config needed.
     environment:        process.env.EXPO_PUBLIC_ENV || 'production',
   });
+}
+
+// Status-bar icons and the surface behind every screen follow the theme. Both
+// were fixed to the dark theme: white icons on a light background in light
+// mode, and a black flash between screens.
+function ThemedStatusBar() {
+  const { scheme } = useTheme();
+  return <StatusBar style={scheme === 'dark' ? 'light' : 'dark'} />;
+}
+function ThemedStack({ children }: { children: React.ReactNode }) {
+  const { colors } = useTheme();
+  return (
+    <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: colors.bg } }}>
+      {children}
+    </Stack>
+  );
 }
 
 function RootLayout() {
@@ -410,8 +426,8 @@ function RootLayout() {
     <ThemeProvider>
     <FontReadyContext.Provider value={fontsReady}>
     <GestureHandlerRootView style={{ flex: 1 }}>
-      <StatusBar style="light" />
-      <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: '#0A0A0F' } }}>
+      <ThemedStatusBar />
+      <ThemedStack>
 
         {/* Security — gesture disabled so user can't swipe back */}
         <Stack.Screen name="blocked" options={{ gestureEnabled: false }} />
@@ -526,7 +542,7 @@ function RootLayout() {
         {/* Mini Apps destinations */}
         <Stack.Screen name="encrypted-notes" />
         <Stack.Screen name="current-location" />
-      </Stack>
+      </ThemedStack>
       {/* App lock + session guard. Rendered AFTER the Stack so it sits above every
           screen, however that screen was reached (launch, notification, link). */}
       <AppLockGate />

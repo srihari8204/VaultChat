@@ -8,8 +8,7 @@
 
 import React, { useState, useEffect, useCallback , useMemo} from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, FlatList, Dimensions, StatusBar,
-  ActivityIndicator, Linking, Image, Modal,
+  View, Text, TouchableOpacity, StyleSheet, FlatList, Dimensions, ActivityIndicator, Linking, Image, Modal,
 } from 'react-native';
 import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
@@ -220,7 +219,6 @@ export default function MediaGalleryScreen() {
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" />
 
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>

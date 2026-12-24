@@ -2,7 +2,9 @@
 // Stores meetings in AsyncStorage under 'vc_meetings'
 // Supports: "tomorrow at 3pm", "next Monday 10am", "Friday 2:30pm", etc.
 
-import React, { useState, useEffect } from 'react';
+import { type Palette } from '../constants/theme';
+import { useTheme } from '../lib/theme';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, TextInput,
   Alert, ActivityIndicator, Keyboard,
@@ -14,18 +16,17 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 
 // ── Theme ────────────────────────────────────────────────────────
-const C = {
-  bg: '#FFFFFF',
-  card: '#F9FAFB',
-  cardBorder: '#1A2744',
-  accent: '#4A9FFF',
-  purple: '#7C3AED',
-  green: '#22C55E',
-  danger: '#FF3C6E',
-  text: '#FFFFFF',
-  textDim: '#8A9BBF',
-  inputBg: '#0D1B2A',
-};
+// Follows the app theme. The palette here was fixed: white text on a white
+// background, with dark input boxes.
+type Pal = { bg: string; card: string; cardBorder: string; accent: string; purple: string; green: string; danger: string; text: string; textDim: string; inputBg: string };
+const toPal = (c: Palette): Pal => ({
+  bg: c.bg, card: c.card, cardBorder: c.border, accent: c.primary, purple: c.purple,
+  green: c.success, danger: c.danger, text: c.text, textDim: c.textDim, inputBg: c.surfaceSolid,
+});
+function useLocalTheme() {
+  const { colors } = useTheme();
+  return useMemo(() => { const C = toPal(colors); return { C, s: makeS(C) }; }, [colors]);
+}
 
 const STORAGE_KEY = 'vc_meetings';
 
@@ -197,6 +198,7 @@ function MiniCalendar({ selected, onSelect }: {
   selected: Date | null;
   onSelect: (d: Date) => void;
 }) {
+  const { C, s } = useLocalTheme();
   const [viewDate, setViewDate] = useState(selected || new Date());
   const year = viewDate.getFullYear();
   const month = viewDate.getMonth();
@@ -290,6 +292,7 @@ function MiniCalendar({ selected, onSelect }: {
 
 // ── Time Picker Row ──────────────────────────────────────────────
 function TimePicker({ date, onChange }: { date: Date; onChange: (d: Date) => void }) {
+  const { C, s } = useLocalTheme();
   const hours = date.getHours();
   const mins = date.getMinutes();
 
@@ -356,6 +359,7 @@ const SUGGESTIONS = [
 // ── Main Screen ──────────────────────────────────────────────────
 export default function MeetingSchedulerScreen() {
   const router = useRouter();
+  const { C, s } = useLocalTheme();
 
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -677,7 +681,7 @@ export default function MeetingSchedulerScreen() {
 }
 
 // ── Styles ───────────────────────────────────────────────────────
-const s = StyleSheet.create({
+const makeS = (C: Pal) => StyleSheet.create({
   container: { flex: 1, backgroundColor: C.bg },
   scroll: { flex: 1 },
   scrollContent: { paddingBottom: 40 },

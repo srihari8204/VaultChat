@@ -29,8 +29,10 @@ import { WebView } from 'react-native-webview';
 const { width: SW, height: SH } = Dimensions.get('window');
 
 // ── Design tokens ────────────────────────────────────────────────
+// The viewer is dark in both themes (like the media viewer). `bg` had been
+// set to white while every text colour stayed white.
 const C = {
-  bg: '#FFFFFF',
+  bg: '#0A0A0F',
   bgPure: '#000000',
   primary: '#4A9FFF',
   secondary: '#7C3AED',

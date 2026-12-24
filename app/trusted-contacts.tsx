@@ -6,7 +6,7 @@
 import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useCallback , useMemo} from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, StatusBar, ActivityIndicator, TextInput,
+  View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, ActivityIndicator, TextInput,
 } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -84,7 +84,6 @@ export default function TrustedContactsScreen() {
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" />
 
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>

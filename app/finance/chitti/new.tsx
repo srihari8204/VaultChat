@@ -1,7 +1,7 @@
 // app/finance/chitti/new.tsx — Create a Chitti Paata group.
 
 import React, { useState } from 'react';
-import { View, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
 import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN } from '../../../constants/financeTheme';
@@ -10,6 +10,7 @@ import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertGroup, type ChittiStatus } from '../../../db/chitti';
 
+import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function NewChitti() {
   const router = useRouter();
   const me = useMe();
@@ -43,7 +44,7 @@ export default function NewChitti() {
   return (
     <View style={s.screen}>
       <FinHeader title="New Chitti Group" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <Label>Group Name</Label>
           <Field value={name} onChangeText={setName} placeholder="e.g. Sundar Group" />
@@ -79,7 +80,7 @@ export default function NewChitti() {
           </View>
           <View style={{ height: 30 }} />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }
