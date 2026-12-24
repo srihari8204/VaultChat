@@ -12,7 +12,17 @@ export function getRingingPeer(): string | null { return ringingPeer; }
 // consumed once the app is up so it can route/act on it.
 export type PendingCall = { action: 'answer' | 'decline'; data: any };
 let pendingCall: PendingCall | null = null;
-export function setPendingCall(p: PendingCall | null): void { pendingCall = p; }
+const pendingListeners = new Set<(p: PendingCall) => void>();
+export function setPendingCall(p: PendingCall | null): void {
+  pendingCall = p;
+  if (p) for (const l of [...pendingListeners]) { try { l(p); } catch {} }
+}
+/** Told when a notification action is recorded (same JS runtime as the app when
+ *  it is alive in the background), so it can be acted on without a relaunch. */
+export function onPendingCall(fn: (p: PendingCall) => void): () => void {
+  pendingListeners.add(fn);
+  return () => { pendingListeners.delete(fn); };
+}
 export function consumePendingCall(): PendingCall | null { const p = pendingCall; pendingCall = null; return p; }
 
 export default {};

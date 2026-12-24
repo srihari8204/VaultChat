@@ -19,7 +19,7 @@
 
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import InCallManager from 'react-native-incall-manager';
-import { setActiveCall, clearActiveCall, type ActiveCall } from '../lib/callState';
+import { setActiveCall, clearActiveCall, getActiveCall, type ActiveCall } from '../lib/callState';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { StatusBar, StyleSheet, Text, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -174,16 +174,22 @@ function VoiceCallLegacy() {
   const connectedAtRef  = useRef(0);
   const connectedRef    = useRef(false);
   const loggedRef       = useRef(false);
+  const endedRef        = useRef(false);   // endCall runs once per call
+  const backPendingRef  = useRef(false);   // ended while behind another call → pop on focus
+  const dropTimerRef    = useRef<any>(null);
 
   useEffect(() => { if (state === 'connected') connectedRef.current = true; }, [state]);
 
   // ── teardown ──────────────────────────────────────────────
-  const teardown = useCallback((notify = true) => {
+  // `keepAudio`: this call ended while ANOTHER call is the active one (call
+  // waiting) — the audio session and foreground service belong to that call now.
+  const teardown = useCallback((notify = true, keepAudio = false) => {
     offsRef.current.forEach(fn => { try { fn(); } catch {} });
     offsRef.current = [];
     if (ringTimerRef.current) { clearInterval(ringTimerRef.current); ringTimerRef.current = null; }
-    try { InCallManager.stop(); } catch {}
-    stopCallForeground();   // release the mic foreground service + wake lock
+    if (dropTimerRef.current) { clearTimeout(dropTimerRef.current); dropTimerRef.current = null; }
+    if (!keepAudio) { try { InCallManager.stop(); } catch {} }
+    if (!keepAudio) stopCallForeground();   // release the mic foreground service + wake lock
     try { localStreamRef.current?.getTracks().forEach((t: any) => t.stop()); } catch {}
     try { pcRef.current?.close(); } catch {}
     pcRef.current = null;
@@ -195,6 +201,10 @@ function VoiceCallLegacy() {
   }, [peerUid, chatId]);
 
   const endCall = useCallback((notify = true) => {
+    // Once only. Closing the peer connection fires a 'closed' state change, and
+    // the peer's hang-up can race our own — a second pass popped a second screen.
+    if (endedRef.current) return;
+    endedRef.current = true;
     // Log this call to the local history exactly once.
     if (!loggedRef.current && peerUid) {
       loggedRef.current = true;
@@ -209,8 +219,14 @@ function VoiceCallLegacy() {
       }
     }
     setState('ended');
-    teardown(notify);
-    setTimeout(() => router.back(), 200);
+    // Call waiting: if another call is active on top of this one (we are the
+    // held call), leave its audio alone and don't pop ITS screen — this screen
+    // is removed when it comes back into focus.
+    const other = getActiveCall();
+    const behind = !!other && other !== meRef.current;
+    teardown(notify, behind);
+    if (behind) backPendingRef.current = true;
+    else setTimeout(() => router.back(), 200);
   }, [teardown, router, peerUid, peerName, isIncoming]);
 
   // ── call-waiting / hold registration ───────────────────────
@@ -245,8 +261,10 @@ function VoiceCallLegacy() {
 
   // Regained focus after a call-waiting call ended → resume + re-assert active.
   useFocusEffect(useCallback(() => {
+    // The held call ended while the other call was on top → leave now.
+    if (backPendingRef.current) { backPendingRef.current = false; router.back(); return; }
     if (heldRef.current && meRef.current) { meRef.current.resume(); setActiveCall(meRef.current); }
-  }, []));
+  }, [router]));
 
   // Once connected: keep audio alive via the mic foreground service, and clear
   // the native incoming-call ring (so it isn't later turned into a missed call).
@@ -289,6 +307,8 @@ function VoiceCallLegacy() {
         const stream = await mediaDevices.getUserMedia({ audio: true, video: false });
         if (cancelled) { stream.getTracks().forEach((t: any) => t.stop()); return; }
         localStreamRef.current = stream;
+        // Mute pressed while the call was still setting up must hold.
+        try { stream.getAudioTracks().forEach((t: any) => { t.enabled = !mutedRef.current; }); } catch {}
 
         // 4. ICE config (cached TURN credentials — see lib/iceConfig). Falls
         //    back to STUN-only exactly as before if the request fails.
@@ -318,6 +338,8 @@ function VoiceCallLegacy() {
           console.warn('[call] ANSWER applied → setRemoteDescription');
           try { await pcRef.current.setRemoteDescription(new RTCSessionDescription(sdp)); }
           catch (e: any) { console.warn('[call] setRemoteDescription failed:', e?.message); return; }
+          markRemoteReady();
+          resendIce();   // the callee is listening now
           if (state !== 'connected') { setState('connected'); startTimer(); }
         };
         const onIce = async (data: any) => {
@@ -326,26 +348,73 @@ function VoiceCallLegacy() {
           if (!cand || !pcRef.current) return;
           try { await pcRef.current.addIceCandidate(new RTCIceCandidate(cand)); } catch {}
         };
+        // Candidates that arrive before the remote description (and, for the
+        // callee, before the call cipher exists) can't be applied yet — they
+        // were silently dropped. Hold the raw payloads and apply them after.
+        let remoteReady = false;
+        const heldRemoteIce: any[] = [];
+        const onIceGated = (data: any) => {
+          if (data?.from !== peerUid && data?.fromUid !== peerUid) return;
+          if (!remoteReady) { heldRemoteIce.push(data); return; }
+          onIce(data);
+        };
+        const markRemoteReady = () => {
+          remoteReady = true;
+          for (const d of heldRemoteIce.splice(0)) onIce(d);
+        };
+        // Our own candidates: not sent until the call cipher is set (they went
+        // out unsealed and unreadable to the peer), and kept so the caller can
+        // re-send them once the callee has actually answered — the callee has
+        // no listener for them while its phone is still ringing.
+        let cipherReady = false;
+        const heldLocalIce: any[] = [];
+        const sentIce: any[] = [];
+        const sendIce = (candidate: any) => {
+          const sealed = cipherRef.current.seal(candidate);
+          sentIce.push(sealed);
+          s.emit('webrtc_ice', { to: peerUid, from: meIdRef.current, candidate: sealed });
+        };
+        const markCipherReady = () => {
+          cipherReady = true;
+          for (const c of heldLocalIce.splice(0)) sendIce(c);
+        };
+        const resendIce = () => {
+          for (const sealed of sentIce) { try { s.emit('webrtc_ice', { to: peerUid, from: meIdRef.current, candidate: sealed }); } catch {} }
+        };
         const onEnd = (data: any) => {
           if (data?.from === peerUid || data?.fromUid === peerUid) endCall(false);
         };
         s.on('webrtc_answer', onAnswer);
-        s.on('webrtc_ice',    onIce);
+        s.on('webrtc_ice',    onIceGated);
         s.on('webrtc_end',    onEnd);
         offsRef.current.push(() => s.off('webrtc_answer', onAnswer));
-        offsRef.current.push(() => s.off('webrtc_ice',    onIce));
+        offsRef.current.push(() => s.off('webrtc_ice',    onIceGated));
         offsRef.current.push(() => s.off('webrtc_end',    onEnd));
 
         (pc as any).onicecandidate = (event: any) => {
           if (!event.candidate || !peerUid) return;
-          s.emit('webrtc_ice', { to: peerUid, from: meIdRef.current, candidate: cipherRef.current.seal(event.candidate) });
+          if (!cipherReady) { heldLocalIce.push(event.candidate); return; }
+          sendIce(event.candidate);
         };
 
         (pc as any).onconnectionstatechange = () => {
           const st = (pc as any).connectionState;
-          if (st === 'failed' || st === 'disconnected' || st === 'closed') {
-            endCall(true);
+          if (st === 'connected') {
+            if (dropTimerRef.current) { clearTimeout(dropTimerRef.current); dropTimerRef.current = null; }
+            if (!connectedRef.current) { setState('connected'); startTimer(); }
+            return;
           }
+          if (st === 'failed') { endCall(true); return; }
+          // 'disconnected' is usually a network blip (Wi-Fi ↔ mobile, a tunnel)
+          // that ICE recovers from by itself — ending the call on it dropped
+          // calls that would have come back. Give it time, then give up.
+          if (st === 'disconnected' && !dropTimerRef.current) {
+            dropTimerRef.current = setTimeout(() => {
+              dropTimerRef.current = null;
+              if ((pcRef.current as any)?.connectionState !== 'connected') endCall(true);
+            }, 15000);
+          }
+          // 'closed' is our own teardown — nothing to do.
         };
 
         // 7. Either accept the incoming offer, or create + send our own
@@ -354,10 +423,12 @@ function VoiceCallLegacy() {
           const parsedWire = JSON.parse(String(initialOffer));
           const { cipher, offer: offerObj } = await openCallOffer(peerUid, parsedWire);
           cipherRef.current = cipher;
+          markCipherReady();
           if (!offerObj?.type) {
             throw new Error('Secure call setup failed — ask the caller to try again');
           }
           await pc.setRemoteDescription(new RTCSessionDescription(offerObj));
+          markRemoteReady();
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
           // Resend the one-shot answer a few times — a single socket 'transport
@@ -372,13 +443,20 @@ function VoiceCallLegacy() {
             ansTries++; try { s.emit('webrtc_answer', answerWire); } catch {}
           }, 1500);
           offsRef.current.push(() => clearInterval(ansTimer));
-          setState('connecting');
+          // No setState('connecting') here: the remote track may already have
+          // marked the call connected, and this used to overwrite it — the
+          // callee then read "Connecting…" for the whole call.
+        } else if (isIncoming === 'true' || isIncoming === '1') {
+          // Answered, but no offer reached this screen. Never fall through to the
+          // caller branch: that dialled the caller back and neither side connected.
+          throw new Error('The call could not be connected. The caller may have hung up.');
         } else {
           const offer = await pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: false });
           await pc.setLocalDescription(offer);
           // F6: seal the signaling under a per-call key (ratchet-wrapped once).
           const sealed = await newCallCipher(peerUid, offer);
           if (sealed) cipherRef.current = sealed.cipher;
+          markCipherReady();
           const offerWire = sealed ? sealed.offerWire : offer;
           // Notify peer it's an incoming call (separate event so the
           // recipient can show a UI before answering, and so that the
@@ -401,7 +479,10 @@ function VoiceCallLegacy() {
           // never re-encrypt per tick). Stops on connect/teardown or after ~30s.
           let rings = 0;
           ringTimerRef.current = setInterval(() => {
-            if (connectedRef.current || rings >= 9) { clearInterval(ringTimerRef.current); ringTimerRef.current = null; return; }
+            if (connectedRef.current) { clearInterval(ringTimerRef.current); ringTimerRef.current = null; return; }
+            // Nobody answered in ~45 s → stop ringing and end the call (it used
+            // to sit on "Ringing…" forever with the callee no longer being rung).
+            if (rings >= 15) { clearInterval(ringTimerRef.current); ringTimerRef.current = null; endCall(true); return; }
             rings++;
             try { s.emit('call_incoming', ringPayload); s.emit('webrtc_offer', { to: peerUid, from: meIdRef.current, offer: offerWire }); } catch {}
           }, 3000);

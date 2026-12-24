@@ -36,7 +36,7 @@ import { notify as notifyMessage, setSelfId } from '../lib/messageNotifications'
 import { addPersistentListener, getSocket } from '../lib/socket';
 import { registerForCalls, getInitialCallIntent, drainDeclinedCall } from '../lib/CallService';
 import { getActiveCall } from '../lib/callState';
-import { getRingingPeer, setRingingPeer, consumePendingCall } from '../lib/ringTracker';
+import { getRingingPeer, setRingingPeer, consumePendingCall, onPendingCall } from '../lib/ringTracker';
 import { displayIncomingCall, cancelIncomingCall } from '../lib/callNotification';
 import '../lib/callBackground';   // registers notifee bg event + bg notification task
 import '../lib/family/background'; // registers the bg-location task — a headless OS
@@ -205,9 +205,27 @@ function RootLayout() {
         routeToIncoming({ chatId: data.chatId, peerUid: data.from, peerName: name, type, offer: data.offer ? JSON.stringify(data.offer) : '', group: !!data.group, groupName: data.groupName, waiting: !!active });
       } else {
         displayIncomingCall({ fromUid: data.from, callerName: name, callType: type, chatId: data.chatId });
+        // The in-app screen clears the ring tracker when it closes; a ring shown
+        // only as a notification has no screen to do that, so an unanswered one
+        // left this caller "already ringing" and every later call from them was
+        // ignored until the app restarted. Release it when the ring times out.
+        const from = data.from;
+        if (bgRingTimer) clearTimeout(bgRingTimer);
+        bgRingTimer = setTimeout(() => { bgRingTimer = null; if (getRingingPeer() === from) setRingingPeer(null); }, 46000);
       }
     };
+    let bgRingTimer: any = null;
     const cleanupCallListener = addPersistentListener('call_incoming', onIncoming);
+    // The caller hung up before we answered. With the in-app screen open, that
+    // screen handles it; for a ring shown only as a notification nobody did, so
+    // the notification kept ringing and the caller stayed blocked.
+    const cleanupCallEnd = addPersistentListener('webrtc_end', (data: any) => {
+      const from = data?.from ?? data?.fromUid;
+      if (!from || getRingingPeer() !== from || AppState.currentState === 'active') return;
+      if (bgRingTimer) { clearTimeout(bgRingTimer); bgRingTimer = null; }
+      setRingingPeer(null);
+      cancelIncomingCall();
+    });
 
     // E2EE Stage-2 auto-recovery: a peer that couldn't decrypt us asks us to
     // reset our session so our next message re-runs X3DH (persistent so it
@@ -325,6 +343,20 @@ function RootLayout() {
     const onCallNotification = (data: any, action: string) =>
       onNotifeeAnswerOrDecline(action === 'decline' ? 'decline' : 'answer', { ...data, type: 'call' });
 
+    // Answer / Decline pressed on the call notification while the app was alive
+    // in the background: the background handler can only record the choice. It
+    // was read once at launch and never again, so the app came forward with no
+    // call screen and the caller kept ringing. Act on it — Decline at once (the
+    // socket is live), Answer as soon as the app is in front.
+    const actOnPendingCall = () => {
+      const p = consumePendingCall();
+      if (!p) return;
+      if (bgRingTimer) { clearTimeout(bgRingTimer); bgRingTimer = null; }
+      onNotifeeAnswerOrDecline(p.action, p.data);
+    };
+    const offPendingCall = onPendingCall((p) => { if (p.action === 'decline' || AppState.currentState === 'active') actOnPendingCall(); });
+    const pendingCallSub = AppState.addEventListener('change', (st) => { if (st === 'active') actOnPendingCall(); });
+
     if (Platform.OS !== 'web') {
       cleanupListeners = attachTapHandler(
         (chatId) => { router.push({ pathname: '/chat', params: { id: chatId } } as any); },
@@ -339,6 +371,10 @@ function RootLayout() {
       deferred.cancel();   // don't run deferred boot work after unmount
       cleanupListeners();
       cleanupCallListener();
+      cleanupCallEnd();
+      offPendingCall();
+      pendingCallSub.remove();
+      if (bgRingTimer) clearTimeout(bgRingTimer);
       cleanupRekey();
       cleanupMsgNotif();
       offSessionChange();

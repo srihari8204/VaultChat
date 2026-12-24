@@ -6,8 +6,8 @@
 // answers the carried offer instead of creating a new one.
 
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useEffect, useRef } from 'react';
-import { StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useEffect, useRef, useState } from 'react';
+import { Alert, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { CALL } from '../constants/callTheme';
@@ -85,18 +85,42 @@ export default function IncomingCallScreen() {
     return () => { if (off) off(); };
   }, [peerUid, router]);
 
-  const accept = () => {
-    decidedRef.current = true;
+  const [answering, setAnswering] = useState(false);
+  const accept = async () => {
+    if (decidedRef.current || answering) return;
     stopRingtone();
-    if (isWaiting) holdActiveCall();   // put the call we're on now on hold
     if (isGroup) {
+      decidedRef.current = true;
+      if (isWaiting) holdActiveCall();
       router.replace({ pathname: '/group-call-active' as any, params: { chatId, video: type === 'video' ? '1' : '0', name: groupName || peerName } });
       return;
     }
+    // Opened from a notification, the offer may not have arrived yet (the caller
+    // re-sends it every 3 s). Answering without it made this phone place a call
+    // of its own back to the caller, and neither side connected — so wait for it.
+    let wire = offer || liveOfferRef.current;
+    if (!wire) {
+      setAnswering(true);
+      const until = Date.now() + 10000;
+      while (!wire && Date.now() < until && !decidedRef.current) {
+        await new Promise(r => setTimeout(r, 250));
+        wire = liveOfferRef.current;
+      }
+      setAnswering(false);
+      if (decidedRef.current) return;            // caller hung up while we waited
+      if (!wire) {
+        decidedRef.current = true;
+        Alert.alert('Call ended', 'The call could not be connected. The caller may have hung up.');
+        router.back();
+        return;
+      }
+    }
+    decidedRef.current = true;
+    if (isWaiting) holdActiveCall();   // put the call we're on now on hold
     const route = type === 'video' ? '/videocall' : '/voicecall';
     router.replace({
       pathname: route as any,
-      params: { chatId, peerUid, peerName, isIncoming: 'true', initialOffer: offer || liveOfferRef.current },
+      params: { chatId, peerUid, peerName, isIncoming: 'true', initialOffer: wire },
     });
   };
 
@@ -118,7 +142,7 @@ export default function IncomingCallScreen() {
       <StatusBar barStyle="light-content" />
 
       <View style={S.body}>
-        <Text style={S.label}>{isWaiting ? 'On another call' : type === 'video' ? 'Incoming video call' : 'Incoming voice call'}</Text>
+        <Text style={S.label}>{answering ? 'Connecting…' : isWaiting ? 'On another call' : type === 'video' ? 'Incoming video call' : 'Incoming voice call'}</Text>
         <View style={S.avatar}><Text style={S.avatarTxt}>{initial}</Text></View>
         <Text style={S.name}>{peerName || 'VaultChat user'}</Text>
         {isWaiting && <Text style={S.label}>{type === 'video' ? 'Video call' : 'Voice call'} waiting…</Text>}
