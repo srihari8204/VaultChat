@@ -9,6 +9,7 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { MpinInput } from '../components/auth/MpinInput';
 import { onboarding, verifyMpinRemote, onboardingError } from '../lib/onboarding';
+import { confirmAccountTakeover } from '../lib/accountData';
 
 export default function MpinEntry() {
   const { colors } = useTheme();
@@ -30,6 +31,8 @@ export default function MpinEntry() {
     if (busy || !userId) return;
     setBusy(true); setError(null);
     try {
+      // Another account's data is still on this phone → ask before it is erased.
+      if (!(await confirmAccountTakeover(userId))) { setMpin(''); return; }
       await verifyMpinRemote(userId, value);
       onboarding.reset();
       router.replace('/(tabs)/chats' as any);

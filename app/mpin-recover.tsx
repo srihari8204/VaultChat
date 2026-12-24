@@ -16,6 +16,7 @@ import { MpinInput } from '../components/auth/MpinInput';
 import {
   getRecoveryQuestions, verifyRecoveryAnswers, recoverMpin, onboarding, onboardingError,
 } from '../lib/onboarding';
+import { confirmAccountTakeover } from '../lib/accountData';
 
 export default function MpinRecover() {
   const { colors } = useTheme();
@@ -73,6 +74,7 @@ export default function MpinRecover() {
     if (v !== first) { setError('PINs don’t match.'); setConfirm(''); setFirst(''); setMpinPhase('set'); doShake(); return; }
     setBusy(true);
     try {
+      if (!(await confirmAccountTakeover(userId))) { setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm(''); return; }
       await recoverMpin(userId, ticket, v);
       onboarding.reset();
       router.replace('/(tabs)/chats' as any);

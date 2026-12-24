@@ -2,6 +2,7 @@
 // fingerprint / face) via expo-local-authentication. "Continue to Chats" logs in
 // (mpin/verify → JWT), optionally enrolls MFA, clears the onboarding store.
 
+import { confirmAccountTakeover } from '../lib/accountData';
 import { brandAlpha } from '../constants/theme';
 import { Stack, useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
@@ -28,6 +29,7 @@ export default function OnboardSuccess() {
     if (!userId || !mpin) { Alert.alert('Session expired', 'Please sign in again.'); router.replace('/onboard' as any); return; }
     setBusy(true);
     try {
+      if (!(await confirmAccountTakeover(userId))) { setBusy(false); return; }
       await verifyMpinRemote(userId, mpin);              // logs in → JWT stored
 
       // Upload the picked avatar now that we have a token (best-effort).

@@ -133,6 +133,40 @@ async function hasUnownedData(): Promise<boolean> {
   try { return !!(await SecureStore.getItemAsync('vc_e2ee_identity')); } catch { return false; }
 }
 
+/** True when signing in as `userId` would erase another account's data. */
+export async function wouldEraseOtherAccount(userId: string): Promise<boolean> {
+  if (!userId) return false;
+  let owner: string | null = null;
+  try { owner = await SecureStore.getItemAsync(OWNER_KEY); } catch {}
+  if (owner) return owner !== userId;
+  let cachedId: string | null = null;
+  try { cachedId = (await require('./api').getCachedUser())?.id ?? null; } catch {}
+  if (cachedId === userId) return false;
+  return hasUnownedData();
+}
+
+/**
+ * Ask before a sign-in that will erase another account's data from this
+ * device. Notes, vault files and ledgers exist only here, so the erase is
+ * permanent — the person signing in must agree first. Resolves true when there
+ * is nothing to erase or the user agreed.
+ */
+export async function confirmAccountTakeover(userId: string): Promise<boolean> {
+  if (!(await wouldEraseOtherAccount(userId))) return true;
+  const { Alert } = require('react-native');
+  return new Promise<boolean>((resolve) => {
+    Alert.alert(
+      'Erase the other account from this phone?',
+      'This phone still holds another VaultChat account\'s data. Signing in here permanently erases that account\'s chats, notes, vault files and finance records from this phone. They cannot be recovered.',
+      [
+        { text: 'Cancel', style: 'cancel', onPress: () => resolve(false) },
+        { text: 'Erase and sign in', style: 'destructive', onPress: () => resolve(true) },
+      ],
+      { cancelable: true, onDismiss: () => resolve(false) },
+    );
+  });
+}
+
 /**
  * Call on every successful sign-in, BEFORE storing the new session. Erases the
  * previous account's data when a different user is taking over the device.
