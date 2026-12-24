@@ -7,6 +7,7 @@
 // fills the same role the spec's useOnboardingStore would.)
 
 import { markUnlocked } from './sessionLock';
+import { claimDeviceFor } from './accountData';
 import { GoogleSignin, statusCodes } from '@react-native-google-signin/google-signin';
 import * as FileSystem from 'expo-file-system/legacy';
 import { gcm } from '@noble/ciphers/aes.js';
@@ -117,6 +118,9 @@ export async function verifyMpinRemote(userId: string, mpin: string): Promise<vo
   const r = await api<{ accessToken: string; refreshToken: string }>('/auth/mpin/verify', {
     method: 'POST', json: { userId, mpin }, auth: false,
   });
+  // MPIN accepted. If this device still holds ANOTHER account's data, erase it
+  // before this session starts (see lib/accountData).
+  await claimDeviceFor(userId);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser({ id: userId });
   markUnlocked();   // the user just proved the MPIN — don't ask again on entry
@@ -164,6 +168,7 @@ export async function recoverMpin(userId: string, recoveryTicket: string, mpin: 
   const r = await api<{ accessToken: string; refreshToken: string }>('/auth/mpin/recover', {
     method: 'POST', json: { userId, recoveryTicket, mpin }, auth: false,
   });
+  await claimDeviceFor(userId);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser({ id: userId });
   markUnlocked();

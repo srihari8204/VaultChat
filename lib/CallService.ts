@@ -20,6 +20,22 @@ import { SERVER_URL } from '../constants/server';
 const VaultCalls: any = NativeModules.VaultCalls ?? null;
 const has = () => Platform.OS === 'android' && !!VaultCalls;
 
+/** Stop call wake-ups for this device (sign-out). Needs a valid session. */
+export async function unregisterForCalls(): Promise<void> {
+  if (!has()) return;
+  try {
+    const token = await VaultCalls.getFcmToken();
+    // The server stores the call token as a device row keyed "fcm:<first 40>".
+    if (token) await api('/user/devices', { method: 'DELETE', json: { pushToken: 'fcm:' + String(token).slice(0, 40) } });
+  } catch {}
+}
+
+/** Drop the access token the native call service holds (sign-out / expiry). */
+export function forgetCallContext(): void {
+  if (!has()) return;
+  try { VaultCalls.setApiContext(SERVER_URL, ''); } catch {}
+}
+
 /** Register this device for call wake-ups. Call after sign-in + on app start. */
 export async function registerForCalls(): Promise<void> {
   if (!has()) return;

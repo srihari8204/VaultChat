@@ -28,6 +28,7 @@ import { NunitoSans_400Regular, NunitoSans_600SemiBold, NunitoSans_700Bold } fro
 import { FontReadyContext } from '../components/ui/Text';
 import { ThemeProvider } from '../lib/theme';
 import { AppLockGate } from '../components/auth/AppLockGate';
+import { onSessionLockChange } from '../lib/sessionLock';
 
 import { runSecurityCheck } from '../services/securityService';
 import { attachTapHandler } from '../lib/push';
@@ -253,7 +254,16 @@ function RootLayout() {
     // inbound message. Global + persistent so it fires while the app is
     // backgrounded-but-alive (foreground-service connection). notify() self-gates
     // (skips push-capable devices, foregrounded app, own echo, duplicates).
-    import('./(constants)/authService').then(m => m.getCurrentUserAsync().then((u: any) => setSelfId(u?.id ?? null))).catch(() => {});
+    // Who am I — re-read on every sign-in / sign-out, not just once at mount
+    // (after an account switch the own-message filter kept the old id).
+    const refreshSelf = () => {
+      import('./(constants)/authService').then(m => m.getCurrentUserAsync().then((u: any) => {
+        setSelfId(u?.id ?? null);
+        if (u?.id) import('../lib/accountData').then(a => a.adoptCurrentOwner(u.id)).catch(() => {});
+      })).catch(() => {});
+    };
+    refreshSelf();
+    const offSessionChange = onSessionLockChange(refreshSelf);
     const cleanupMsgNotif = addPersistentListener('new_message', (m: any) => {
       notifyMessage(m).catch(() => {});
       // VaultBeam auto-download (flag-gated; no-op when off / not a vaultbeam msg).
@@ -331,6 +341,7 @@ function RootLayout() {
       cleanupCallListener();
       cleanupRekey();
       cleanupMsgNotif();
+      offSessionChange();
       notifeeFg();
     };
   }, [router]);

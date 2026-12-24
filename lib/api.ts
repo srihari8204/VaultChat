@@ -228,6 +228,9 @@ async function endSessionAndBounce(): Promise<void> {
     await clearTokens();
     await setCachedUser(null);
     lockSession();   // drop unlock + chat grants; the root gate re-reads the session
+    // The session died on its own (refresh failed): nothing may keep acting for
+    // it — background location, alarms, scheduled notifications, the socket.
+    try { await require('./accountData').quiesceAccount(); } catch {}
     try {
       // expo-router's imperative router is safe outside React components.
       // Drop the whole stack first: replace() alone swaps only the top screen

@@ -312,6 +312,11 @@ export async function isSetupComplete(): Promise<boolean> {
 // Both confirmation dialogs (profile "Sign out", settings "Delete account") say
 // that on-device chats and media are removed, so this is not a surprise.
 export async function logoutUser() {
+  // While the session is still valid: stop the server pushing to this device.
+  try { await require('../../lib/accountData').unregisterDevicePush(); } catch {}
+  // Stop everything acting for this account (background location, alarms,
+  // scheduled notifications, socket, in-memory keys).
+  try { await require('../../lib/accountData').quiesceAccount(); } catch {}
   try { await signOutGoogle(); } catch {}
   try {
     const refreshToken = await SecureStore.getItemAsync('vc_refresh_token');

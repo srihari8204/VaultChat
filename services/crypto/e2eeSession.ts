@@ -96,6 +96,8 @@ export interface E2EESession {
   hasSession(peerId: string): Promise<boolean>;
   /** Drop the local session so the next message re-initiates X3DH ("reset secure session"). */
   resetSession(peerId: string): Promise<void>;
+  /** Forget the identity cached in memory (sign-out / account switch). */
+  forgetMemory(): void;
 }
 
 export function createE2EESession(deps: { store: KVStore; transport: KeyBundleTransport }): E2EESession {
@@ -327,5 +329,7 @@ export function createE2EESession(deps: { store: KVStore; transport: KeyBundleTr
     await store.del(sessionKey(peerId));
   }
 
-  return { ensurePublished, encryptForPeer, decryptFromPeer, isEnvelope, hasSession, resetSession };
+  function forgetMemory(): void { _identity = null; _identityPromise = null; }
+
+  return { ensurePublished, encryptForPeer, decryptFromPeer, isEnvelope, hasSession, resetSession, forgetMemory };
 }

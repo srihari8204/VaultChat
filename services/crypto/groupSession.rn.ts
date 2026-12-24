@@ -12,20 +12,16 @@
  * RN-only (SecureStore + lib/api + pairwise session) → not Node-testable; the
  * crypto it composes is proven in senderKey.selftest.ts.
  */
-import * as SecureStore from 'expo-secure-store';
 import { api, getCachedUser } from '../../lib/api';
 import { chunkedKV } from './e2eeStorage';
-import { e2eeEncrypt, e2eeDecrypt, e2eeCachePlaintext, e2eeGetCached } from './e2eeSession.rn';
+import { e2eeEncrypt, e2eeDecrypt, e2eeCachePlaintext, e2eeGetCached, e2eeSecureKV } from './e2eeSession.rn';
 import {
   createSenderKey, distributionMessage, processDistribution, groupEncrypt, groupDecrypt,
   type OwnSenderKey, type PeerSenderKey, type SenderKeyDistribution,
 } from './index'; // the facade — picks TS or Rust per EXPO_PUBLIC_CRYPTO_BACKEND
 
-const kv = chunkedKV({
-  get: (k) => SecureStore.getItemAsync(k),
-  set: (k, v) => SecureStore.setItemAsync(k, v),
-  del: (k) => SecureStore.deleteItemAsync(k).then(() => undefined),
-});
+// Same account-generation namespace as the pairwise store (see keyNamespace.ts).
+const kv = chunkedKV(e2eeSecureKV);
 
 const OWN     = (chatId: string) => `vc_gsk_own_${chatId}`;
 const PEER    = (chatId: string, senderId: string) => `vc_gsk_peer_${chatId}_${senderId}`;
