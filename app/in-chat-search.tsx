@@ -15,6 +15,7 @@ import {
   View, Text, TextInput, TouchableOpacity, StyleSheet,
   FlatList, StatusBar, ActivityIndicator,
 } from 'react-native';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
@@ -116,6 +117,10 @@ export default function InChatSearchScreen() {
   );
 
   const hasQuery = query.trim().length > 0;
+
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(chatId);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
 
   return (
     <View style={s.root}>

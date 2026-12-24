@@ -27,6 +27,7 @@ import { useFonts, Sora_700Bold, Sora_800ExtraBold } from '@expo-google-fonts/so
 import { NunitoSans_400Regular, NunitoSans_600SemiBold, NunitoSans_700Bold } from '@expo-google-fonts/nunito-sans';
 import { FontReadyContext } from '../components/ui/Text';
 import { ThemeProvider } from '../lib/theme';
+import { AppLockGate } from '../components/auth/AppLockGate';
 
 import { runSecurityCheck } from '../services/securityService';
 import { attachTapHandler } from '../lib/push';
@@ -477,6 +478,9 @@ function RootLayout() {
         <Stack.Screen name="encrypted-notes" />
         <Stack.Screen name="current-location" />
       </Stack>
+      {/* App lock + session guard. Rendered AFTER the Stack so it sits above every
+          screen, however that screen was reached (launch, notification, link). */}
+      <AppLockGate />
     </GestureHandlerRootView>
     </FontReadyContext.Provider>
     </ThemeProvider>

@@ -312,7 +312,6 @@ export async function isSetupComplete(): Promise<boolean> {
 // Both confirmation dialogs (profile "Sign out", settings "Delete account") say
 // that on-device chats and media are removed, so this is not a surprise.
 export async function logoutUser() {
-  lockSession();
   try { await signOutGoogle(); } catch {}
   try {
     const refreshToken = await SecureStore.getItemAsync('vc_refresh_token');
@@ -350,6 +349,10 @@ export async function logoutUser() {
     const scoped = keys.filter(k => k.startsWith('vc_mk_') || k.startsWith('vc_cache_') || k === 'vc_revoked_media');
     if (scoped.length) await AsyncStorage.multiRemove(scoped);
   } catch {}
+  // Last, once the tokens are gone: drops the unlock + chat grants and tells the
+  // root gate to re-read the session (→ signed out → onboarding). Doing this
+  // first flashed the lock screen over the sign-out.
+  lockSession();
 }
 
 // ✅ Required by expo-router to suppress "no default export" route warning

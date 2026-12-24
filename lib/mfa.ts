@@ -7,6 +7,7 @@ import * as Crypto from 'expo-crypto';
 import * as LocalAuthentication from 'expo-local-authentication';
 import * as SecureStore from 'expo-secure-store';
 import { configureMfa } from './onboarding';
+import { markUnlocked } from './sessionLock';
 
 export const MFA_TOKEN_KEY = 'vc.mfa.token';
 
@@ -27,6 +28,7 @@ export async function enableMfa(): Promise<boolean> {
   if (!r.success) return false;
   const bytes = await Crypto.getRandomBytesAsync(32);
   const token = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+  markUnlocked();   // just authenticated — turning the lock on must not lock the user out mid-screen
   await SecureStore.setItemAsync(MFA_TOKEN_KEY, token);
   await configureMfa(true);
   return true;

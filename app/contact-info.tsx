@@ -14,6 +14,7 @@ import {
 } from 'react-native';
 import { getShareViewing, setShareViewing } from '../lib/viewerPrefs';
 import LinkPreview from '../components/LinkPreview';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
@@ -215,6 +216,10 @@ export default function ContactInfoScreen() {
       <Text style={[s.actionLabel, { color: active ? colors.primary : colors.textDim }]}>{label}</Text>
     </TouchableOpacity>
   );
+
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(chatId);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
 
   return (
     <View style={s.root}>

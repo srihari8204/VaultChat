@@ -6,6 +6,7 @@
 // and answers never touch disk. (The app has no Zustand; this module singleton
 // fills the same role the spec's useOnboardingStore would.)
 
+import { markUnlocked } from './sessionLock';
 import { GoogleSignin, statusCodes } from '@react-native-google-signin/google-signin';
 import * as FileSystem from 'expo-file-system/legacy';
 import { gcm } from '@noble/ciphers/aes.js';
@@ -118,6 +119,7 @@ export async function verifyMpinRemote(userId: string, mpin: string): Promise<vo
   });
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser({ id: userId });
+  markUnlocked();   // the user just proved the MPIN — don't ask again on entry
 }
 
 export async function configureMfa(enabled: boolean): Promise<void> {
@@ -164,6 +166,7 @@ export async function recoverMpin(userId: string, recoveryTicket: string, mpin: 
   });
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser({ id: userId });
+  markUnlocked();
 }
 
 export { msg as onboardingError };

@@ -5,6 +5,7 @@
 // The cached user profile lives there too so the app can render an
 // authenticated shell on cold start before the first /user/profile call.
 
+import { lockSession } from './sessionLock';
 import * as Sentry from '@sentry/react-native';
 import { router } from 'expo-router';
 import * as SecureStore from 'expo-secure-store';
@@ -226,8 +227,12 @@ async function endSessionAndBounce(): Promise<void> {
   sessionEndingPromise = (async () => {
     await clearTokens();
     await setCachedUser(null);
+    lockSession();   // drop unlock + chat grants; the root gate re-reads the session
     try {
       // expo-router's imperative router is safe outside React components.
+      // Drop the whole stack first: replace() alone swaps only the top screen
+      // and left the signed-in tabs underneath, one Back press away.
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
       router.replace('/onboard' as any);
     } catch (err) {
       console.warn('[api] could not redirect after session end:', (err as any)?.message);

@@ -9,6 +9,7 @@
 //
 // PIN session is screen-scoped: leaving the screen requires re-entering.
 
+import { grantChatAccess } from '../lib/sessionLock';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
@@ -178,6 +179,7 @@ function HiddenList({ router }: { router: any }) {
   }, [load]);
 
   const onOpen = useCallback((id: string) => {
+    grantChatAccess(id);   // PIN already passed on this screen — don't ask again in the chat
     router.push({ pathname: '/chat', params: { id } } as any);
   }, [router]);
 

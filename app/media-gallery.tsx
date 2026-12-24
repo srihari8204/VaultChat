@@ -11,6 +11,7 @@ import {
   View, Text, TouchableOpacity, StyleSheet, FlatList, Dimensions, StatusBar,
   ActivityIndicator, Linking, Image, Modal,
 } from 'react-native';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
@@ -211,6 +212,10 @@ export default function MediaGalleryScreen() {
     { id: 'files', label: 'Files', count: files.length },
     { id: 'links', label: 'Links', count: links.length },
   ];
+
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(cid);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
 
   return (
     <View style={s.container}>

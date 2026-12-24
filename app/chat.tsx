@@ -125,6 +125,7 @@ import {
   type ChatSummary,
   type Message,
   type ReactionSummary,
+  verifyPin as verifyAccountPin,
 } from '../lib/chatService';
 import { markReadDurable, markDeliveredDurable } from '../lib/receipts';
 import { type MediaType } from '../lib/sendMedia';
@@ -139,6 +140,7 @@ import { ProgressRing } from '../components/ProgressRing';
 import { getMedia, copyToCache } from '../lib/mediaStore';
 import { thumbDataUri } from '../lib/thumbnails';
 import { getHiddenMessageIds, hideMessageLocally } from '../lib/hiddenMessages';
+import { grantChatAccess, hasChatAccess, revokeChatAccess } from '../lib/sessionLock';
 import {
   cancel as queueCancel,
   enqueueText,
@@ -1359,7 +1361,7 @@ export default function ChatScreen() {
           const next = !chat.hidden;
           try {
             await setHidden(chatId, next);
-            if (next) router.replace('/(tabs)/chats' as any);
+            if (next) { revokeChatAccess(chatId); router.replace('/(tabs)/chats' as any); }
             else setChat(prev => prev ? { ...prev, hidden: next } : prev);
           } catch (e: any) { Alert.alert('Could not update', e?.message ?? 'Try again'); }
         },
@@ -1973,6 +1975,9 @@ export default function ChatScreen() {
   // focus so backgrounding + returning re-locks.
   const [lockInfo, setLockInfo] = useState<LockedChat | null>(null);
   const [lockOpen, setLockOpen] = useState(true);
+  // Until the first lock lookup finishes the chat stays covered — it used to
+  // start open, so a locked chat flashed its messages (and marked them read).
+  const [lockChecked, setLockChecked] = useState(false);
   const [lockPin, setLockPin] = useState('');
   const [lockErr, setLockErr] = useState(false);
   useFocusEffect(useCallback(() => {
@@ -1982,20 +1987,48 @@ export default function ChatScreen() {
       if (cancel) return;
       setLockInfo(lock);
       setLockPin(''); setLockErr(false);
-      if (!lock) { setLockOpen(true); return; }
-      setLockOpen(false);
+      if (!lock) { setLockOpen(true); setLockChecked(true); return; }
+      // Already unlocked while this chat has been open (e.g. coming back from
+      // its media gallery) → don't ask again.
+      if (hasChatAccess(chatId)) { setLockOpen(true); setLockChecked(true); return; }
+      setLockOpen(false); setLockChecked(true);
       if (lock.lockMethod === 'biometric' || lock.lockMethod === 'both') {
         const ok = await verifyBiometric('Unlock chat');
-        if (!cancel && ok) setLockOpen(true);
+        if (!cancel && ok) { grantChatAccess(chatId); setLockOpen(true); }
       }
     })();
     return () => { cancel = true; };
   }, [chatId]));
 
   const submitLockPin = useCallback(() => {
-    if (lockInfo && verifyPin(lockInfo, lockPin)) { setLockOpen(true); setLockErr(false); setLockPin(''); }
+    if (lockInfo && verifyPin(lockInfo, lockPin)) { grantChatAccess(chatId); setLockOpen(true); setLockErr(false); setLockPin(''); }
     else setLockErr(true);
-  }, [lockInfo, lockPin]);
+  }, [lockInfo, lockPin, chatId]);
+
+  // Unlock grants last only while this chat is open.
+  useEffect(() => () => { revokeChatAccess(chatId); }, [chatId]);
+
+  // ── Hidden-chat gate ────────────────────────────────────────
+  // A hidden chat is meant to open only through the PIN-gated Hidden Chats
+  // screen, but a notification, search hit, bookmark or forward target opened
+  // it directly. Anything that reaches a hidden chat without that PIN gets the
+  // same PIN prompt here.
+  const [hiddenOk, setHiddenOk] = useState(() => hasChatAccess(chatId));
+  const [hiddenPin, setHiddenPin] = useState('');
+  const [hiddenErr, setHiddenErr] = useState<string | null>(null);
+  const [hiddenBusy, setHiddenBusy] = useState(false);
+  useEffect(() => { setHiddenOk(hasChatAccess(chatId)); setHiddenPin(''); setHiddenErr(null); }, [chatId]);
+  const hiddenGate = !!chat?.hidden && !hiddenOk;
+  const submitHiddenPin = useCallback(async () => {
+    if (hiddenBusy || !/^\d{4,8}$/.test(hiddenPin)) { setHiddenErr('Enter your PIN'); return; }
+    setHiddenBusy(true); setHiddenErr(null);
+    try {
+      if (await verifyAccountPin(hiddenPin)) { grantChatAccess(chatId); setHiddenOk(true); setHiddenPin(''); }
+      else { setHiddenPin(''); setHiddenErr('Incorrect PIN'); }
+    } catch (e: any) {
+      setHiddenErr(e?.message ?? 'Could not check the PIN. Try again.');
+    } finally { setHiddenBusy(false); }
+  }, [hiddenBusy, hiddenPin, chatId]);
 
   const title = useMemo(() => {
     if (!chat) return '…';
@@ -2972,6 +3005,38 @@ export default function ChatScreen() {
         </Pressable>
       </Modal>
 
+      {/* Covered until the lock state is known */}
+      {!lockChecked && <View style={S.lockGate} />}
+
+      {/* Hidden chat reached without the Hidden Chats PIN */}
+      {lockChecked && hiddenGate && (
+        <View style={S.lockGate}>
+          <Ionicons name="eye-off" size={56} color={colors.primary} />
+          <Text style={S.lockGateTitle}>Hidden chat</Text>
+          <Text style={S.lockGateSub}>Enter your app PIN to open it</Text>
+          <View style={{ width: '100%', maxWidth: 280, marginTop: 18 }}>
+            <TextInput
+              style={S.lockGateInput}
+              value={hiddenPin}
+              onChangeText={(t) => { setHiddenPin(t.replace(/\D/g, '')); setHiddenErr(null); }}
+              keyboardType="number-pad"
+              secureTextEntry
+              maxLength={8}
+              placeholder="Enter PIN"
+              placeholderTextColor={colors.textFaint}
+              onSubmitEditing={submitHiddenPin}
+            />
+            {!!hiddenErr && <Text style={S.lockGateErr}>{hiddenErr}</Text>}
+            <TouchableOpacity style={[S.lockGateBtn, { marginTop: 12 }]} onPress={submitHiddenPin} disabled={hiddenBusy}>
+              <Text style={S.lockGateBtnTxt}>{hiddenBusy ? 'Checking…' : 'Unlock'}</Text>
+            </TouchableOpacity>
+          </View>
+          <TouchableOpacity style={{ marginTop: 20 }} onPress={() => router.replace('/(tabs)/chats' as any)}>
+            <Text style={S.lockGateBack}>Back to chats</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
       {/* Per-chat lock gate — covers the chat until the user authenticates */}
       {!lockOpen && lockInfo && (
         <View style={S.lockGate}>
@@ -2982,7 +3047,7 @@ export default function ChatScreen() {
           {(lockInfo.lockMethod === 'biometric' || lockInfo.lockMethod === 'both') && (
             <TouchableOpacity
               style={S.lockGateBtn}
-              onPress={async () => { if (await verifyBiometric('Unlock chat')) setLockOpen(true); }}
+              onPress={async () => { if (await verifyBiometric('Unlock chat')) { grantChatAccess(chatId); setLockOpen(true); } }}
             >
               <Ionicons name="finger-print" size={18} color="#fff" />
               <Text style={S.lockGateBtnTxt}>Use biometrics</Text>

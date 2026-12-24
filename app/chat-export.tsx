@@ -8,6 +8,7 @@ import React, { useState , useMemo} from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, StatusBar, Alert, ActivityIndicator, Share,
 } from 'react-native';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -143,6 +144,10 @@ export default function ChatExportScreen() {
     const filePath = await writeFile('html', html);
     await shareFile(filePath, 'text/html', 'VaultChat export');
   });
+
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(chatId);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
 
   return (
     <View style={s.container}>

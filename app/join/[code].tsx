@@ -10,7 +10,7 @@
 // On success we land in the chat; if the group needs admin approval we tell the
 // user their request was sent.
 
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity, StatusBar } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -19,6 +19,7 @@ import { useTheme } from '../../lib/theme';
 import { joinViaInvite } from '../../lib/chatService';
 
 type Phase =
+  | { kind: 'confirm' }
   | { kind: 'joining' }
   | { kind: 'pending' }
   | { kind: 'error'; message: string };
@@ -28,7 +29,9 @@ export default function JoinScreen() {
   const s = useS();
   const router = useRouter();
   const { code } = useLocalSearchParams<{ code: string }>();
-  const [phase, setPhase] = useState<Phase>({ kind: 'joining' });
+  // Start on a confirmation: opening a link must never join a group by itself
+  // (anyone can send one, and joining shows your name to the group).
+  const [phase, setPhase] = useState<Phase>({ kind: 'confirm' });
 
   const redeem = useCallback(async () => {
     const clean = String(code ?? '').trim();
@@ -45,8 +48,6 @@ export default function JoinScreen() {
     }
   }, [code, router]);
 
-  useEffect(() => { redeem(); }, [redeem]);
-
   const goHome = () => router.replace('/(tabs)/chats' as any);
 
   return (
@@ -54,6 +55,20 @@ export default function JoinScreen() {
       <Stack.Screen options={{ headerShown: false }} />
       <StatusBar barStyle="light-content" />
       <View style={s.body}>
+        {phase.kind === 'confirm' && (
+          <>
+            <Ionicons name="people-outline" size={56} color={colors.primary} />
+            <Text style={s.title}>Join this group?</Text>
+            <Text style={s.sub}>You opened a group invite link. If you join, the members will see your name and profile photo.</Text>
+            <TouchableOpacity style={[s.cta, { backgroundColor: colors.primary }]} onPress={redeem} activeOpacity={0.85}>
+              <Text style={s.ctaTxt}>Join group</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={s.ghost} onPress={goHome} activeOpacity={0.7}>
+              <Text style={s.ghostTxt}>Not now</Text>
+            </TouchableOpacity>
+          </>
+        )}
+
         {phase.kind === 'joining' && (
           <>
             <ActivityIndicator size="large" color={colors.primary} />
