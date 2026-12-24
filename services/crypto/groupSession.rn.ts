@@ -130,9 +130,13 @@ export async function groupEncryptMessage(chatId: string, plaintext: string): Pr
  */
 export async function groupDecryptMessage(
   chatId: string, senderId: string, messageId: number, wire: string,
+  opts: { fresh?: boolean } = {},
 ): Promise<string> {
-  const cached = await e2eeGetCached(chatId, messageId);
-  if (cached !== null) return cached;
+  // `fresh` = a new ciphertext for an existing id (an edit): bypass the cache.
+  if (!opts.fresh) {
+    const cached = await e2eeGetCached(chatId, messageId);
+    if (cached !== null) return cached;
+  }
   const cipher = JSON.parse(wire.slice(PREFIX.length));
   let rec = await loadPeer(chatId, senderId);
   if (!rec) { await ingest(chatId); rec = await loadPeer(chatId, senderId); }

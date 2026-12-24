@@ -5,7 +5,7 @@
 import { Platform } from 'react-native';
 import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system/legacy';
-import { api, getAccessToken } from './api';
+import { api, getAccessToken, getCachedUser } from './api';
 import { unwrapPreview } from './linkPreview';
 import perf from './perf';
 import { SERVER_URL } from '../constants/server';
@@ -258,9 +258,17 @@ export async function decryptFromChat(
   senderId: string,
   ciphertext: string | null,
   messageId?: number,
+  editedAt?: string | null,
 ): Promise<string> {
   if (ciphertext == null) return '';
   if (!E2EE_ENABLED) return ciphertext;
+  // An EDIT replaces the ciphertext under the same id, but the plaintext cache
+  // is keyed by id — so without this the reader gets the pre-edit text forever.
+  // Decrypt the new ciphertext once per edit revision.
+  if (editedAt && messageId && messageId > 0) {
+    const edited = await decryptEditedOnce(chatId, senderId, ciphertext, messageId, editedAt);
+    if (edited !== null) return edited;
+  }
   // Group chats (W5): a group envelope (GSK1:) is decrypted via the sender-key
   // session; anything else is pre-E2EE / plaintext history and passes through.
   if (_chatPeer.get(chatId)?.type === 'group') {
@@ -305,6 +313,55 @@ export async function decryptFromChat(
     }
     return '🔒 unable to decrypt';
   }
+}
+
+/** Decrypt the new ciphertext of an edited message the first time this edit
+ *  revision is seen. Returns null when the normal (cache-first) path applies. */
+const _editInFlight = new Map<string, Promise<string | null>>();
+function decryptEditedOnce(
+  chatId: string, senderId: string, ciphertext: string, messageId: number, editedAt: string,
+): Promise<string | null> {
+  // hydrate + the bubble can ask for the same revision at once; a ratchet
+  // message decrypts only once, so share one attempt.
+  const k = `${chatId}:${messageId}:${editedAt}`;
+  let p = _editInFlight.get(k);
+  if (!p) {
+    p = decryptEditedOnceInner(chatId, senderId, ciphertext, messageId, editedAt)
+      .finally(() => { _editInFlight.delete(k); });
+    _editInFlight.set(k, p);
+  }
+  return p;
+}
+async function decryptEditedOnceInner(
+  chatId: string, senderId: string, ciphertext: string, messageId: number, editedAt: string,
+): Promise<string | null> {
+  try {
+    // Never run our OWN ciphertext through the ratchet (it can't decrypt, and a
+    // message carrying an X3DH header would try to bootstrap a session from it).
+    // Our own edits render from the plaintext cache that editMessage updates.
+    if (!senderId) return null;
+    const selfId = (await getCachedUser().catch(() => null))?.id ?? null;
+    if (!selfId || senderId === selfId) return null;
+    const e2ee = await import('../services/crypto/e2eeSession.rn');
+    const isGroup = _chatPeer.get(chatId)?.type === 'group';
+    const g = isGroup && GROUP_E2EE ? await import('../services/crypto/groupSession.rn') : null;
+    if (isGroup ? !(g && g.isGroupEnvelope(ciphertext)) : !e2ee.isEnvelope(ciphertext)) return null;
+    if ((await e2ee.e2eeGetEditRev(chatId, messageId)) === editedAt) return null;   // already applied
+    const prev = await e2ee.e2eeGetCached(chatId, messageId).catch(() => null);
+    let out: string | null = null;
+    try {
+      out = g
+        ? await g.groupDecryptMessage(chatId, senderId, messageId, ciphertext, { fresh: true })
+        : await e2ee.e2eeDecrypt(chatId, directPeerOf(chatId) ?? senderId, messageId, ciphertext, { fresh: true });
+    } catch {
+      // Own edit (can't self-decrypt), a replay of an already-consumed ratchet
+      // message, or a legacy row whose cache already holds the edited text:
+      // keep what we have. Deliberately NOT counted toward session auto-recovery.
+      out = prev !== null && prev !== e2ee.E2EE_UNDECRYPTABLE ? prev : null;
+    }
+    await e2ee.e2eeSetEditRev(chatId, messageId, editedAt);   // one attempt per revision
+    return out;
+  } catch { return null; }
 }
 
 // Per-peer consecutive permanent-decrypt-failure counter → silent session
@@ -389,9 +446,11 @@ export async function hydrateMessages(
       if (c && c.startsWith('\u0000')) out[i] = finish(m, c);   // wrapped plaintext straggler
       continue;
     }
-    const cached = knownPlain?.get(m.id);
+    // knownPlain is the pre-edit text for a row edited since it was cached, so
+    // edited rows always go through decryptFromChat (which is revision-aware).
+    const cached = m.editedAt ? null : knownPlain?.get(m.id);
     if (cached != null && !looksEncrypted(cached)) { out[i] = finish(m, cached); continue; }
-    const plain = await decryptFromChat(chatId, (m as any).senderId ?? '', c, m.id);
+    const plain = await decryptFromChat(chatId, (m as any).senderId ?? '', c, m.id, m.editedAt);
     if (plain && !looksEncrypted(plain) && plain !== '🔒 unable to decrypt') {
       out[i] = finish(m, plain);
     }
@@ -609,7 +668,19 @@ export async function getMessages(chatId: string, opts: { before?: number; limit
   if (opts.before) params.push(`before=${opts.before}`);
   if (opts.limit) params.push(`limit=${opts.limit}`);
   const qs = params.length ? `?${params.join('&')}` : '';
-  return api<Message[]>(`/chats/${encodeURIComponent(chatId)}/messages${qs}`);
+  return normalizeMessageIds(await api<Message[]>(`/chats/${encodeURIComponent(chatId)}/messages${qs}`));
+}
+
+/** The server serialises BIGINT ids as STRINGS on GET (history, delta), while
+ *  the rest of the client — the local cache, reply/poll lookups, socket edit and
+ *  delete matching — requires NUMBERS. Normalise at the boundary. */
+export function normalizeMessageIds<T extends { id?: any; replyToId?: any }>(rows: T[] | null | undefined): T[] {
+  if (!Array.isArray(rows)) return [];
+  for (const m of rows) {
+    if (m.id != null) { const n = Number(m.id); if (Number.isFinite(n)) m.id = n; }
+    if (m.replyToId != null) { const n = Number(m.replyToId); if (Number.isFinite(n)) m.replyToId = n; }
+  }
+  return rows;
 }
 
 export async function sendMessage(
@@ -689,7 +760,13 @@ export async function editMessage(chatId: string, msgId: number, plaintext: stri
   if (msg && msg.id != null) (msg as any).id = Number(msg.id);
   // Cache the edited plaintext so the sender can read their own edited message
   // (the server now holds ciphertext we can't self-decrypt).
-  if (content !== plaintext) await cacheOwnPlaintext(chatId, msgId, plaintext);
+  if (content !== plaintext) {
+    await cacheOwnPlaintext(chatId, msgId, plaintext);
+    // Mark this revision as applied so our own echo doesn't try to re-decrypt.
+    if (msg?.editedAt) {
+      try { await (await import('../services/crypto/e2eeSession.rn')).e2eeSetEditRev(chatId, msgId, msg.editedAt); } catch {}
+    }
+  }
   return msg;
 }
 

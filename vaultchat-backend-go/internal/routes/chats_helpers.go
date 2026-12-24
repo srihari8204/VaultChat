@@ -311,7 +311,10 @@ func chatsMessagePost(w http.ResponseWriter, r *http.Request) {
 			httpx.Err(w, 400, "content (sticker id) required")
 			return
 		}
-		if len([]rune(contentRaw)) > 64 {
+		// With E2EE the content is an encrypted ENVELOPE, not the bare sticker
+		// id, so the old 64-rune cap rejected every sticker. Bound the envelope
+		// instead; the client validates the id itself.
+		if len([]rune(contentRaw)) > 4096 {
 			httpx.Err(w, 400, "sticker id too long")
 			return
 		}
@@ -329,8 +332,11 @@ func chatsMessagePost(w http.ResponseWriter, r *http.Request) {
 			httpx.Err(w, 400, "content (poll question) required")
 			return
 		}
-		if len([]rune(contentRaw)) > 200 {
-			httpx.Err(w, 400, "poll question too long (max 200)")
+		// Same as stickers: this is the encrypted envelope of the question, which
+		// is several times longer than the text. The 200-character rule is
+		// enforced by the client on the plaintext.
+		if len([]rune(contentRaw)) > 4096 {
+			httpx.Err(w, 400, "poll question too long")
 			return
 		}
 		opts, ok := meta["options"].([]any)
@@ -787,6 +793,7 @@ func chatsDelivered(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		emitx.ChatEvent(chatID, "message_delivered", map[string]any{
+			"chatId":                 chatID, // clients filter on this: a member can share several chats with the viewer
 			"userId":                 user.ID,
 			"lastDeliveredMessageId": fmt.Sprintf("%d", updated),
 		})
@@ -841,6 +848,7 @@ func chatsRead(w http.ResponseWriter, r *http.Request) {
 			receiptsMutual != nil && !*receiptsMutual
 		if !suppressReceipt {
 			emitx.ChatEvent(chatID, "message_read", map[string]any{
+				"chatId":            chatID,
 				"userId":            user.ID,
 				"lastReadMessageId": fmt.Sprintf("%d", lastRead),
 			})

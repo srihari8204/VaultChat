@@ -138,6 +138,7 @@ import { shouldAutoDownloadNow } from '../lib/mediaPrefs';
 import { ProgressRing } from '../components/ProgressRing';
 import { getMedia, copyToCache } from '../lib/mediaStore';
 import { thumbDataUri } from '../lib/thumbnails';
+import { getHiddenMessageIds, hideMessageLocally } from '../lib/hiddenMessages';
 import {
   cancel as queueCancel,
   enqueueText,
@@ -221,6 +222,18 @@ export default function ChatScreen() {
   useEffect(() => { preloadViewedOnce(); preloadRevoked(); }, []);
 
   const [meId,      setMeId]      = useState<string | null>(null);
+  // Long-lived socket/queue handlers are created once per chat, before meId has
+  // loaded — they read the current value through this ref, never the closure.
+  const meIdRef = useRef<string | null>(null);
+  meIdRef.current = meId;
+  // "Delete for me" ids for this chat (local-only hide list).
+  const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    let alive = true;
+    setHiddenIds(new Set());
+    if (chatId) getHiddenMessageIds(chatId).then(s => { if (alive) setHiddenIds(s); });
+    return () => { alive = false; };
+  }, [chatId]);
   const [chat,      setChat]      = useState<ChatDetail | null>(null);
   const [messages,  setMessages]  = useState<DisplayMessage[]>([]);
   // Guaranteed-unique render list: dedupe by the SAME key the FlatList uses
@@ -232,13 +245,14 @@ export default function ChatScreen() {
     const out: DisplayMessage[] = [];
     for (const m of messages) {
       if (m.type === 'reaction') continue;   // F4: reference messages, never timeline bubbles
+      if (m.id > 0 && hiddenIds.has(m.id)) continue;   // "Delete for me"
       const k = m._tempId ?? String(m.id);
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(m);
     }
     return out;
-  }, [messages]);
+  }, [messages, hiddenIds]);
   const [loading,   setLoading]   = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore,   setHasMore]   = useState(true);
@@ -351,6 +365,8 @@ export default function ChatScreen() {
 
   const listRef = useRef<FlatList>(null);
   const messagesRef = useRef<DisplayMessage[]>([]);
+  const hiddenIdsRef = useRef<Set<number>>(new Set());
+  hiddenIdsRef.current = hiddenIds;
   const [flashId, setFlashId] = useState<number | null>(null);
   // Scroll-to-bottom FAB (WhatsApp "↓ N new"): shown when scrolled up.
   const [showScrollDown, setShowScrollDown] = useState(false);
@@ -467,6 +483,7 @@ export default function ChatScreen() {
         const me = await getCurrentUserAsync().catch(() => null);
         const myId = me?.id ?? null;
         setMeId(myId);
+        meIdRef.current = myId;
 
         // 2. Chat header (name / peer / members) from the local cache → the
         //    header renders offline instead of blank.
@@ -532,11 +549,21 @@ export default function ChatScreen() {
   // ── Queue events: replace pending bubble with real, or mark failed ──
   useEffect(() => {
     if (!chatId) return;
-    const offSent = onQueue('sent', ({ tempId, chatId: cid, real }) => {
+    const toPlainRow = async (cid: string, m: Message): Promise<Message> => {
+      if (m.id != null) (m as any).id = Number(m.id);
+      if (!looksEncrypted(m.content)) return m;
+      try { return (await hydrateMessages(cid, [m]))[0] ?? m; } catch { return m; }
+    };
+    const offSent = onQueue('sent', async ({ tempId, chatId: cid, real: rawReal }) => {
       if (cid !== chatId) return;
       // delete/edit ops apply optimistically by id and carry no pending bubble —
       // a delete resolves with real=null; nothing to swap or cache here.
-      if (!real) return;
+      if (!rawReal) return;
+      // The server row holds CIPHERTEXT. Swap in the plaintext (from the own-send
+      // plaintext cache) so state and the local cache never hold an envelope —
+      // otherwise our own reaction stops parsing, and Forward / Reply / Copy on a
+      // just-sent message use the raw envelope.
+      const real = await toPlainRow(cid, rawReal);
       setMessages(prev => {
         // If real already arrived via Socket.IO, just drop the temp.
         if (prev.some(x => x.id === real.id)) {
@@ -555,8 +582,9 @@ export default function ChatScreen() {
     });
     // Media outbox: same swap/fail, but keep localUri so the sender's own bubble
     // keeps rendering their local file (no re-download) after the swap.
-    const offMSent = onMediaOutbox('sent', ({ tempId, chatId: cid, real }) => {
+    const offMSent = onMediaOutbox('sent', async ({ tempId, chatId: cid, real: rawReal }) => {
       if (cid !== chatId) return;
+      const real = await toPlainRow(cid, rawReal);
       setMessages(prev => {
         if (prev.some(x => x.id === real.id)) return prev.filter(x => x._tempId !== tempId);
         const localUri = prev.find(x => x._tempId === tempId)?.meta?.localUri;
@@ -594,7 +622,7 @@ export default function ChatScreen() {
           // row and both collide on the same React key.
           if (m.id != null) (m as any).id = Number(m.id);
           // Auto-acknowledge delivery + tone immediately (don't wait on decrypt).
-          if (m.senderId !== meId) {
+          if (m.senderId !== meIdRef.current) {
             markDeliveredDurable(chatId, m.id).catch(() => {});
             playReceived();   // in-app "received" tone (respects sound prefs)
           }
@@ -605,32 +633,63 @@ export default function ChatScreen() {
             setMessages(prev => prev.some(x => x.id === fin.id) ? prev : [fin, ...prev]);
             applyMessage(chatId, fin).catch(() => {}); // persist plaintext to local cache
             // Bump the "↓ N new" counter when a message lands while scrolled up.
-            if (!atBottomRef.current && fin.senderId !== meId) setNewSinceUp(n => n + 1);
+            if (!atBottomRef.current && fin.senderId !== meIdRef.current) setNewSinceUp(n => n + 1);
           })();
         };
-        const onMemberDelivered = (e: { userId: string; lastDeliveredMessageId: number }) => {
-          if (!e?.userId) return;
+        // Receipts reach every chat a member shares with us (they are delivered to
+        // the user's own room too), so filter by chat: a read in chat A must not
+        // tick messages in chat B. Ids arrive as strings — rows hold numbers.
+        // Pointers only ever move forward.
+        const onMemberDelivered = (e: { chatId?: string; userId: string; lastDeliveredMessageId: number }) => {
+          if (!e?.userId || (e.chatId && e.chatId !== chatId)) return;
+          const v = Number(e.lastDeliveredMessageId);
+          if (!Number.isFinite(v)) return;
           setChat(prev => prev ? {
             ...prev,
             members: prev.members.map(mem => mem.userId === e.userId
-              ? { ...mem, lastDeliveredMessageId: e.lastDeliveredMessageId }
+              ? { ...mem, lastDeliveredMessageId: Math.max(v, Number(mem.lastDeliveredMessageId) || 0) }
               : mem),
           } : prev);
         };
-        const onMemberRead = (e: { userId: string; lastReadMessageId: number }) => {
-          if (!e?.userId) return;
+        const onMemberRead = (e: { chatId?: string; userId: string; lastReadMessageId: number }) => {
+          if (!e?.userId || (e.chatId && e.chatId !== chatId)) return;
+          const v = Number(e.lastReadMessageId);
+          if (!Number.isFinite(v)) return;
           setChat(prev => prev ? {
             ...prev,
             members: prev.members.map(mem => mem.userId === e.userId
-              ? { ...mem, lastReadMessageId: e.lastReadMessageId }
+              ? { ...mem, lastReadMessageId: Math.max(v, Number(mem.lastReadMessageId) || 0) }
               : mem),
           } : prev);
         };
         const onEdit = (e: { id: number; content: string; editedAt: string }) => {
           const eid = Number(e.id); // socket delivers id as string; rows hold numbers
-          setMessages(prev => prev.map(x =>
-            x.id === eid ? { ...x, content: e.content, editedAt: e.editedAt } : x
-          ));
+          const row = messagesRef.current.find(x => x.id === eid);
+          // Our own edit: the optimistic row already holds the new plaintext and
+          // we can't decrypt our own ciphertext — only stamp it as edited.
+          if (row && row.senderId === meIdRef.current) {
+            setMessages(prev => prev.map(x => x.id === eid ? { ...x, editedAt: e.editedAt } : x));
+            return;
+          }
+          if (!looksEncrypted(e.content)) {
+            setMessages(prev => prev.map(x =>
+              x.id === eid ? { ...x, content: e.content, editedAt: e.editedAt } : x));
+            return;
+          }
+          // The event carries the NEW ciphertext. Decrypt it (edit-aware: this
+          // bypasses the by-id plaintext cache that still holds the old text),
+          // then show + persist the plaintext.
+          (async () => {
+            const stub = { ...(row ?? {}), id: eid, chatId, senderId: row?.senderId ?? '', content: e.content, editedAt: e.editedAt } as Message;
+            const fin = (await hydrateMessages(chatId, [stub]))[0] ?? stub;
+            if (looksEncrypted(fin.content)) {      // undecryptable — keep old text, mark edited
+              setMessages(prev => prev.map(x => x.id === eid ? { ...x, editedAt: e.editedAt } : x));
+              return;
+            }
+            setMessages(prev => prev.map(x =>
+              x.id === eid ? { ...x, content: fin.content, meta: fin.meta ?? x.meta, editedAt: e.editedAt } : x));
+            if (row) cacheMessages(chatId, [{ ...row, content: fin.content, meta: fin.meta ?? row.meta, editedAt: e.editedAt } as Message]).catch(() => {});
+          })();
         };
         const onDelete = (e: { id: number; deletedAt: string }) => {
           const eid = Number(e.id); // socket delivers id as string; rows hold numbers
@@ -639,7 +698,7 @@ export default function ChatScreen() {
           ));
         };
         const onTypingStart = (e: { uid: string; chatId?: string }) => {
-          if (!e?.uid || e.uid === meId || (e.chatId && e.chatId !== chatId)) return;
+          if (!e?.uid || e.uid === meIdRef.current || (e.chatId && e.chatId !== chatId)) return;
           setTypingUids(prev => {
             if (prev.has(e.uid)) return prev;
             const next = new Set(prev); next.add(e.uid); return next;
@@ -668,7 +727,7 @@ export default function ChatScreen() {
         const onScreenshotCaptured = (e: { chatId: string; capturedBy: string; capturedAt: string }) => {
           // Server already filters to chat members — but ignore the
           // echo of our own capture and any cross-chat noise.
-          if (!e || e.chatId !== chatId || e.capturedBy === meId) return;
+          if (!e || e.chatId !== chatId || e.capturedBy === meIdRef.current) return;
           setScreenshotBanner({ by: e.capturedBy, at: e.capturedAt });
         };
         // Poll-vote live updates. Server emits one event per (user, option)
@@ -676,13 +735,26 @@ export default function ChatScreen() {
         // poll_unvoted (old option) immediately followed by one poll_voted
         // (new option). Each handler patches counts + the caller's `mine`
         // set in place — no refetch needed.
+        // Our own votes are applied optimistically by the poll bubble, so the
+        // echo must not count again. The server may also deliver one event twice
+        // (chat room + user room) — drop an identical event seen moments ago.
+        const pollSeen = new Map<string, number>();
+        const pollEventIsNew = (kind: 'v' | 'u', e: { chatId?: string; messageId: number; userId: string; optionIndex: number }) => {
+          if (e.chatId && e.chatId !== chatId) return false;
+          if (e.userId === meIdRef.current) return false;
+          const k = `${kind}:${e.messageId}:${e.userId}:${e.optionIndex}`;
+          const now = Date.now();
+          const last = pollSeen.get(k) ?? 0;
+          pollSeen.set(k, now);
+          return now - last > 1500;
+        };
         const onPollVoted = (e: { messageId: number; userId: string; optionIndex: number }) => {
-          if (!e?.messageId) return;
-          setPollVotes(prev => bumpPollVote(prev, e.messageId, e.optionIndex, +1, e.userId === meId));
+          if (!e?.messageId || !pollEventIsNew('v', e)) return;
+          setPollVotes(prev => bumpPollVote(prev, Number(e.messageId), e.optionIndex, +1, false));
         };
         const onPollUnvoted = (e: { messageId: number; userId: string; optionIndex: number }) => {
-          if (!e?.messageId) return;
-          setPollVotes(prev => bumpPollVote(prev, e.messageId, e.optionIndex, -1, e.userId === meId));
+          if (!e?.messageId || !pollEventIsNew('u', e)) return;
+          setPollVotes(prev => bumpPollVote(prev, Number(e.messageId), e.optionIndex, -1, false));
         };
 
         // VaultView remote revoke. The sender destroyed the media server-side;
@@ -699,7 +771,7 @@ export default function ChatScreen() {
         };
 
         const onLiveLocation = (e: any) => {
-          if (!e?.userId || e.userId === meId) return;
+          if (!e?.userId || e.userId === meIdRef.current) return;
           if (e.blob) {
             // E2E path: decrypt the relayed blob with the per-session key the peer
             // delivered in the initial 'location' message. No key yet → ignore
@@ -856,7 +928,7 @@ export default function ChatScreen() {
     }
     if (typingIdleTimer.current) clearTimeout(typingIdleTimer.current);
     typingIdleTimer.current = setTimeout(stopTypingIfActive, TYPING_IDLE_MS);
-  }, [chatId, meId, stopTypingIfActive]);
+  }, [chatId, meId, stopTypingIfActive, chat?.type]);
 
   // Insert a picked @mention: replace the trailing "@query" with "@Name ".
   const pickMention = useCallback((mem: ChatMember) => {
@@ -1002,7 +1074,8 @@ export default function ChatScreen() {
     if (isMine && msg.id > 0 && !msg.deletedAt) {
       acts.push({ key: 'info', label: 'Info', icon: 'information-circle-outline', onPress: () => setInfoMsg(msg) });
     }
-    if (isMine && !msg.deletedAt) {
+    // Edit is for text only: on media the content is the key envelope, not text.
+    if (isMine && !msg.deletedAt && msg.type === 'text' && msg.id > 0 && !looksEncrypted(plain)) {
       acts.push({ key: 'edit', label: 'Edit', icon: 'create-outline', onPress: () => { setEditingId(msg.id); setInput(plain); } });
     }
     // VaultCheck — authenticity verification on received photos/video. Offered
@@ -1064,8 +1137,19 @@ export default function ChatScreen() {
       acts.push({ key: 'delete', label: 'Delete', icon: 'trash-outline', danger: true, onPress: () => {
           const opts: any[] = [{
             text: 'Delete for me', style: 'destructive', onPress: async () => {
+              // Optimistic / failed rows have no server id — just drop the bubble
+              // (and its queue entry). Real rows go on the local hide list, which
+              // survives the next server sync (the cache row alone does not).
+              const tempId = (msg as DisplayMessage)._tempId;
+              if (tempId) {
+                queueCancel(tempId).catch(() => {});
+                cancelMedia(tempId).catch(() => {});
+                setMessages(prev => prev.filter(x => x._tempId !== tempId));
+                return;
+              }
+              try { await hideMessageLocally(chatId, msg.id); } catch {}
               try { await markCachedDeleted(chatId, msg.id); } catch {}
-              setMessages(prev => prev.filter(x => x.id !== msg.id));
+              setHiddenIds(prev => { const n = new Set(prev); n.add(msg.id); return n; });
             },
           }];
           // Delete-for-everyone window (WhatsApp: 2d12h). Server enforces the
@@ -1849,7 +1933,14 @@ export default function ChatScreen() {
       idx = next.findIndex(m => m.id === targetId);
     }
     if (idx < 0) return;
-    const at = idx;
+    // The FlatList renders the filtered list (no reaction rows, no hidden rows),
+    // so the scroll index is the position there, not in `messages`.
+    let at = 0;
+    for (let i = 0; i < idx; i++) {
+      const m = messagesRef.current[i];
+      if (m.type === 'reaction' || (m.id > 0 && hiddenIdsRef.current.has(m.id))) continue;
+      at++;
+    }
     requestAnimationFrame(() => {
       try { listRef.current?.scrollToIndex({ index: at, animated: true, viewPosition: 0.5 }); } catch {}
     });
@@ -2255,7 +2346,7 @@ export default function ChatScreen() {
         renderItem={({ item, index }) => {
           // Inverted list: the older message is at index+1. Show a date chip
           // above the first (oldest) message of each calendar day.
-          const older = messages[index + 1];
+          const older = renderMessages[index + 1];
           const showDate = !older || !isSameCalendarDay(item.createdAt, older.createdAt);
           // Group with the older message when it's the same sender, same day, and
           // within 5 minutes (suppresses the repeated sender tag + tightens spacing).

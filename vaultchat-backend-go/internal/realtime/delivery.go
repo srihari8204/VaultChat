@@ -111,12 +111,23 @@ func (h *Hub) FanOutToChat(ctx context.Context, chatID, event string, payload an
 	}
 	filtered := senderID != "" || ghostCol != ""
 
-	if !filtered {
-		h.io.To(socket.Room("chat:"+chatID)).Emit(event, payload)
-	}
-
 	// Members of this chat (Redis-cached, 30s TTL — P2.2).
 	memberIDs, err := chatMemberIDs(ctx, chatID)
+
+	if !filtered {
+		// ONE emit to the union of the chat room and every member's user room.
+		// Two separate emits delivered the event twice to any member who had the
+		// chat open (they sit in both rooms) — poll votes counted double.
+		rooms := []string{"chat:" + chatID}
+		if err != nil {
+			log.Printf("[fanOutToChat] %v", err)
+		}
+		for _, uid := range memberIDs {
+			rooms = append(rooms, "user:"+uid)
+		}
+		h.EmitToRooms(rooms, event, payload)
+		return
+	}
 	if err != nil {
 		log.Printf("[fanOutToChat] %v", err)
 		return
