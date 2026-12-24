@@ -1,3 +1,4 @@
+import { getLiveShare, onLiveShareChange, startLiveShare, stopLiveShare } from '../lib/liveShareSession';
 import { Ionicons } from '@expo/vector-icons';
 // app/location.tsx — Location sharing (real, full-stack).
 //
@@ -60,6 +61,8 @@ export default function LocationScreen() {
   const [selDuration, setSelDuration] = useState(0);
   const [live, setLive] = useState(false);
   const [timeLeft, setTimeLeft] = useState(0);
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   const watchRef = useRef<Location.LocationSubscription | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -89,9 +92,24 @@ export default function LocationScreen() {
         setLoading(false);
       }
     })();
-    return () => stopLive();
+    // Leaving this screen does NOT stop a live share — it runs in
+    // lib/liveShareSession until its time is up or the user presses Stop.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Mirror the running share (if any) for this chat: state + countdown.
+  useEffect(() => {
+    const sync = () => {
+      const cur = getLiveShare();
+      const mine = !!cur && cur.chatId === chatId;
+      setLive(mine);
+      setTimeLeft(mine ? Math.max(0, Math.round((cur!.until - Date.now()) / 1000)) : 0);
+    };
+    sync();
+    const off = onLiveShareChange(sync);
+    const t = setInterval(sync, 1000);
+    return () => { off(); clearInterval(t); };
+  }, [chatId]);
 
   const sendCurrent = useCallback(async () => {
     if (!loc) { Alert.alert('Please wait', 'Still getting your location…'); return; }
@@ -110,17 +128,16 @@ export default function LocationScreen() {
     }
   }, [loc, chatId, address, router]);
 
-  const stopLive = useCallback(() => {
-    if (watchRef.current) { watchRef.current.remove(); watchRef.current = null; }
-    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
-    if (chatId) emit('live_location_stop', { chatId }).catch(() => {});
-    setLive(false);
-    setTimeLeft(0);
-  }, [chatId]);
+  const stopLive = useCallback(() => { stopLiveShare(); }, []);
 
   const startLive = useCallback(async () => {
     if (!loc) { Alert.alert('Please wait', 'Still getting your location…'); return; }
     if (!chatId) { Alert.alert('No chat', 'Open this from a chat to share live location.'); return; }
+    const other = getLiveShare();
+    if (other && other.chatId !== chatId) {
+      Alert.alert('Already sharing', 'You are sharing your live location in another chat. Stop that share first.');
+      return;
+    }
     const dur = DURATIONS[selDuration];
     const until = Date.now() + dur.seconds * 1000;
 
@@ -137,37 +154,16 @@ export default function LocationScreen() {
       return;
     }
 
-    setLive(true);
-    setTimeLeft(dur.seconds);
-
-    // Encrypt each position with the session key and relay the opaque blob.
-    const pushUpdate = (latitude: number, longitude: number) => {
-      const blob = encryptPosition(liveKey, { lat: latitude, lng: longitude, address });
-      if (blob) emit('live_location_update', { chatId, blob, until }).catch(() => {});
-    };
-    pushUpdate(loc.coords.latitude, loc.coords.longitude);
-
     try {
-      watchRef.current = await Location.watchPositionAsync(
-        { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 10 },
-        (newPos) => {
-          setLoc(newPos);
-          pushUpdate(newPos.coords.latitude, newPos.coords.longitude);
-        },
-      );
+      await startLiveShare({
+        chatId, key: liveKey, until, address,
+        first: { lat: loc.coords.latitude, lng: loc.coords.longitude },
+        onPosition: (p) => { if (mountedRef.current) setLoc(p); },
+      });
     } catch (e: any) {
       Alert.alert('Could not start', e?.message ?? 'Try again');
-      stopLive();
-      return;
     }
-
-    timerRef.current = setInterval(() => {
-      setTimeLeft((t) => {
-        if (t <= 1) { stopLive(); return 0; }
-        return t - 1;
-      });
-    }, 1000);
-  }, [loc, chatId, selDuration, address, stopLive]);
+  }, [loc, chatId, selDuration, address]);
 
   if (permDenied) {
     return (
@@ -231,7 +227,7 @@ export default function LocationScreen() {
               <View style={S.liveDot} />
               <Text style={S.liveTitle}>Sharing live with {chatName}</Text>
             </View>
-            <Text style={S.liveSub}>{fmtClock(timeLeft)} remaining · updates as you move</Text>
+            <Text style={S.liveSub}>{fmtClock(timeLeft)} remaining · keeps sharing after you leave this screen</Text>
             <TouchableOpacity style={[S.primaryBtn, { backgroundColor: colors.danger, marginTop: 12 }]} onPress={stopLive}>
               <Text style={S.primaryBtnText}>Stop sharing</Text>
             </TouchableOpacity>

@@ -198,14 +198,21 @@ export default function EmergencySOSScreen() {
   const triggerSOS = async (isTest: boolean) => {
     setSending(true);
     try {
-      // Get location (best-effort; SOS still sends without it)
-      const { status } = await Location.requestForegroundPermissionsAsync();
+      // Location is best-effort and must never hold the SOS back. A denied
+      // permission, GPS switched off or a slow fix used to throw (or hang) here
+      // and the alert was never sent. Take a recent fix if there is one, give a
+      // fresh one a few seconds, and send without coordinates otherwise.
       let lat: number | null = null, lng: number | null = null;
-      if (status === 'granted') {
-        const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-        lat = loc.coords.latitude;
-        lng = loc.coords.longitude;
-      }
+      try {
+        const { status } = await Location.requestForegroundPermissionsAsync();
+        if (status === 'granted') {
+          const fresh = Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }).catch(() => null);
+          const timeout = new Promise<null>(r => setTimeout(() => r(null), 6000));
+          const loc = (await Promise.race([fresh, timeout]))
+            ?? (await Location.getLastKnownPositionAsync().catch(() => null));
+          if (loc?.coords) { lat = loc.coords.latitude; lng = loc.coords.longitude; }
+        }
+      } catch { /* send without location */ }
 
       // Dispatch via backend — pushes to the selected trusted contacts.
       await sendSOS(lat, lng, isTest, selectedContacts);

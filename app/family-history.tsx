@@ -89,7 +89,7 @@ export default function FamilyHistoryScreen() {
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <Stack.Screen options={{ title: userId ? `${who}'s history` : 'Location History', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: userId ? `${who}'s history` : 'Location History', headerTitleAlign: 'center' }} />
 
       {/* range tabs */}
       <View style={[st.tabs, { borderColor: colors.border }]}>

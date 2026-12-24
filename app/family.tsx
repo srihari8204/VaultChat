@@ -33,7 +33,7 @@ import {
 } from '../lib/family/escalationService';
 import { MISSES_BEFORE_EMERGENCY } from '../lib/family/escalation';
 import { type CircleMember, type MemberPresence, STALE_MS } from '../lib/family/types';
-import { sendMessage, getMessages, decryptFromChat } from '../lib/chatService';
+import { sendMessage, getMessages, decryptFromChat, ensureChatKnown } from '../lib/chatService';
 import { getCurrentUserAsync } from './(constants)/authService';
 import { navigateTo } from '../lib/nav/openNavigation';
 import { haversine } from '../lib/nav/geo';
@@ -88,6 +88,7 @@ export default function FamilySpaceScreen() {
   const bgAsked = useRef(false);       // only nag once per mount about always-on location
   const unread = useUnreadCount(active?.id ?? null);
 
+  const shareRef = useRef(false);   // the saved "Share my location" switch, readable from effects
   useEffect(() => { loadAlerts(); }, []);
 
   // identity + circle list
@@ -97,8 +98,12 @@ export default function FamilySpaceScreen() {
     const cs = await listCircles();
     setCircles(cs);
     if (!cs.length) { router.replace('/family-setup' as any); return; }
+    // Read the saved switch BEFORE the circle becomes active: presence starts
+    // as soon as it does, and it used to start with sharing off every time.
+    const saved = (await getSettings()).sharing;
+    shareRef.current = saved;
+    setShare(saved);
     setActive((prev) => prev ?? cs[0]);
-    setShare((await getSettings()).sharing);
     setLoading(false);
   })(); }, []);
 
@@ -125,7 +130,7 @@ export default function FamilySpaceScreen() {
     setPresences({});
     (async () => {
       try {
-        await startPresence({ circleIds: [active.id], myId: me.id, myName: me.name, share, onSelf: (p) => setPresences((prev) => ({ ...prev, [p.userId]: p })) });
+        await startPresence({ circleIds: [active.id], myId: me.id, myName: me.name, share: shareRef.current, onSelf: (p) => setPresences((prev) => ({ ...prev, [p.userId]: p })) });
         const u = await subscribeCircle(active.id, me.id, (e: PresenceEvent) => {
           if (cancelled) return;
           setPresences((prev) => { const n = { ...prev }; if (e.presence) n[e.userId] = e.presence; else delete n[e.userId]; return n; });
@@ -140,8 +145,10 @@ export default function FamilySpaceScreen() {
     return () => { cancelled = true; unsub?.(); stopPresence(); stopEscalationTicker(); };
   }, [active?.id, me?.id]);
 
-  // stop broadcasting when the screen loses focus (map still resumes on return)
-  useFocusEffect(React.useCallback(() => () => { stopPresence(); }, []));
+  // Presence is NOT stopped when this screen merely loses focus. It used to be,
+  // and nothing restarted it: opening a member, Safe Zones or Alerts and coming
+  // back left the switch reading ON with nothing being shared. It stops when
+  // Family Space is left (the effect above) or the switch is turned off.
 
   // Refresh on focus — /family-add and /family-setup both mutate state this
   // screen already has in memory, and neither changes active.id, so nothing
@@ -167,6 +174,7 @@ export default function FamilySpaceScreen() {
     let dead = false;
     (async () => {
       try {
+        await ensureChatKnown(active.id);
         const msgs = await getMessages(active.id, { limit: 30 });
         const out: Highlight[] = [];
         for (const m of msgs) {
@@ -185,6 +193,7 @@ export default function FamilySpaceScreen() {
   }, [active?.id, bump]);
 
   const toggleShare = async (v: boolean) => {
+    shareRef.current = v;
     setShare(v);
     await setSettings({ sharing: v });
     try { await setSharing(v); } catch {}
@@ -375,8 +384,8 @@ export default function FamilySpaceScreen() {
     Alert.alert('Leave circle?', `You will stop sharing and seeing locations in "${active.name}".`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Leave', style: 'destructive', onPress: async () => {
-        await leaveCircle(active.id, me.id);
-        await afterCircleGone();
+        try { await leaveCircle(active.id, me.id); await afterCircleGone(); }
+        catch (e: any) { Alert.alert('Could not leave', e?.message ?? 'Check your connection and try again. You are still in this circle.'); }
       } },
     ]);
   };
@@ -455,7 +464,7 @@ export default function FamilySpaceScreen() {
 
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Family Space', headerTitleAlign: 'center',
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Family Space', headerTitleAlign: 'center',
         headerRight: () => (
           <View style={{ flexDirection: 'row' }}>
             <TouchableOpacity onPress={openAdd} style={{ paddingHorizontal: 6 }}><Ionicons name="person-add" size={20} color={colors.primary} /></TouchableOpacity>

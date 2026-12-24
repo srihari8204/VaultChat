@@ -137,6 +137,13 @@ const _chatPeer = new Map<string, { type: 'direct' | 'group'; peerId: string | n
 function rememberChatPeer(c: { id: string; type: 'direct' | 'group'; peerUserId?: string | null }): void {
   _chatPeer.set(c.id, { type: c.type, peerId: c.peerUserId ?? null });
 }
+/** Make sure a chat's type is known before decrypting from it. Screens that
+ *  read a chat without having listed chats first (Family Space) otherwise had
+ *  group messages treated as one-to-one ciphertext, which never opens. */
+export async function ensureChatKnown(chatId: string): Promise<void> {
+  if (_chatPeer.has(chatId)) return;
+  try { await getChat(chatId); } catch {}
+}
 function directPeerOf(chatId: string): string | null {
   const e = _chatPeer.get(chatId);
   return e && e.type === 'direct' ? e.peerId : null;

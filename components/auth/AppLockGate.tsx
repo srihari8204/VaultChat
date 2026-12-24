@@ -20,7 +20,7 @@ import { getAccessToken, getCachedUser } from '../../lib/api';
 import { getActiveCall } from '../../lib/callState';
 import { isMfaEnabled, promptBiometricUnlock } from '../../lib/mfa';
 import { verifyMpinRemote, onboardingError } from '../../lib/onboarding';
-import { isUnlocked, lockSession, markUnlocked, onSessionLockChange } from '../../lib/sessionLock';
+import { enterDecoy, isDecoy, isUnlocked, lockSession, markUnlocked, onSessionLockChange } from '../../lib/sessionLock';
 import { MpinInput } from './MpinInput';
 
 /** Re-lock after this long in the background. */
@@ -36,7 +36,10 @@ const isPublicRoute = (p: string) =>
 const isCallRoute = (p: string) =>
   p === '/incoming-call' || p === '/voicecall' || p === '/videocall' || p === '/group-call-active';
 
-type Session = 'checking' | 'out' | 'locked' | 'open';
+/** The only screens reachable after the duress PIN. */
+const isDecoyRoute = (p: string) => p === '/decoy-chats' || p === '/decoy-chat';
+
+type Session = 'checking' | 'out' | 'locked' | 'decoy' | 'open';
 
 export function AppLockGate() {
   const pathname = usePathname() || '/';
@@ -49,7 +52,7 @@ export function AppLockGate() {
     let next: Session = 'out';
     try {
       const [token, mfaOn] = await Promise.all([getAccessToken(), isMfaEnabled()]);
-      next = !token ? 'out' : (mfaOn && !isUnlocked()) ? 'locked' : 'open';
+      next = !token ? 'out' : isDecoy() ? 'decoy' : (mfaOn && !isUnlocked()) ? 'locked' : 'open';
     } catch { next = 'out'; }
     setSession(next);
   }, []);
@@ -67,6 +70,9 @@ export function AppLockGate() {
       if (s !== 'active') return;
       const away = leftAt == null ? 0 : Date.now() - leftAt;
       leftAt = null;
+      // Decoy mode ends the moment the app is left: coming back asks for a real
+      // unlock. It has no other exit, by design.
+      if (isDecoy()) { lockSession(); return; }
       if (away < RELOCK_AFTER_MS || !isUnlocked() || getActiveCall() || isCallRoute(pathRef.current)) return;
       lockSession();
       // Drop the stack: screens (and any dialogs they had open) must not stay
@@ -88,6 +94,25 @@ export function AppLockGate() {
     if (session !== 'checking') SplashScreen.hideAsync().catch(() => {});
   }, [session]);
 
+  // Duress PIN: only the decoy account is reachable. Any other screen — whatever
+  // was open underneath, or anything navigated to — is replaced by it.
+  const wasDecoy = useRef(false);
+  useEffect(() => {
+    if (session === 'decoy') {
+      wasDecoy.current = true;
+      if (isDecoyRoute(pathname) || isCallRoute(pathname)) return;
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
+      router.replace('/decoy-chats' as any);
+    } else if (session === 'open' && wasDecoy.current) {
+      // A real unlock after decoy mode: leave the decoy screens behind.
+      wasDecoy.current = false;
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
+      router.replace('/(tabs)/chats' as any);
+    } else if (session === 'out') {
+      wasDecoy.current = false;
+    }
+  }, [session, pathname, router]);
+
   const showLock = session === 'locked' && !isPublicRoute(pathname) && !isCallRoute(pathname);
 
   // Android Back must not navigate the screens underneath the lock.
@@ -100,6 +125,10 @@ export function AppLockGate() {
   // Session not read yet (first moments after launch): keep protected screens
   // covered rather than let them paint before the lock decision is made.
   if (session === 'checking' && !isPublicRoute(pathname) && !isCallRoute(pathname)) {
+    return <View style={[StyleSheet.absoluteFill, { backgroundColor: '#0A0A0F' }]} />;
+  }
+  // Decoy mode on a real screen (the instant before the redirect lands): cover it.
+  if (session === 'decoy' && !isDecoyRoute(pathname) && !isCallRoute(pathname)) {
     return <View style={[StyleSheet.absoluteFill, { backgroundColor: '#0A0A0F' }]} />;
   }
   if (!showLock) return null;
@@ -142,6 +171,17 @@ function AppLockView({ onUnlock }: { onUnlock: () => void }) {
     try {
       const userId = (await getCachedUser().catch(() => null))?.id;
       if (!userId) { setError('Session error — sign in again.'); return; }
+      // Duress PIN (set up under Duress PIN in settings): open the decoy account
+      // and leave the real one locked. Checked on the device, before the server
+      // is asked, so it neither counts as a wrong MPIN nor depends on a network.
+      try {
+        const duress = await require('../../services/security/duressVault').unlockWithPin(value);
+        if (duress?.kind === 'decoy') {
+          try { await require('../../lib/ghostProtocol').seedDecoyAccount(); } catch {}
+          enterDecoy();
+          return;
+        }
+      } catch {}
       await verifyMpinRemote(userId, value);
       onUnlock();
     } catch (e: any) {

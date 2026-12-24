@@ -4,7 +4,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { BRAND_ACCENT } from '../constants/theme';
-import React, { useCallback, useState , useMemo} from 'react';
+import React, { useCallback, useState , useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, FlatList,
   StatusBar, TextInput, SafeAreaView,
@@ -29,6 +29,9 @@ export default function DecoyChatList() {
   const s = useS();
   const router = useRouter();
   const [search, setSearch] = useState('');
+  // The header's search icon focuses this list's own search box. It used to open
+  // the real search screen — real chats and contacts — from the decoy account.
+  const searchRef = useRef<TextInput>(null);
   const [filter, setFilter] = useState('all');
   const [chats, setChats] = useState<DecoyChat[]>([]);
 
@@ -84,7 +87,7 @@ export default function DecoyChatList() {
       <View style={s.header}>
         <Text style={s.title}>VaultChat</Text>
         <View style={s.headerRight}>
-          <TouchableOpacity onPress={() => router.push('/search' as any)}>
+          <TouchableOpacity onPress={() => searchRef.current?.focus()}>
             <Ionicons name="search" size={20} color="#4A9FFF" />
           </TouchableOpacity>
           <TouchableOpacity style={{ marginLeft: 16 }}>
@@ -108,6 +111,7 @@ export default function DecoyChatList() {
       {/* Search */}
       <View style={s.searchBar}>
         <TextInput
+          ref={searchRef}
           style={s.searchInput}
           placeholder="Search chats..."
           placeholderTextColor="#9CA3AF"

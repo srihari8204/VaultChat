@@ -13,7 +13,7 @@
 import * as Location from 'expo-location';
 import { emit, getSocket, joinChatRoom, leaveChatRoom } from '../socket';
 import { newLiveKey, sealJSON, openJSON, putLiveKey, getLiveKey, clearLiveKey } from '../liveLocationCrypto';
-import { sendMessage, getMessages, decryptFromChat, type Message } from '../chatService';
+import { sendMessage, getMessages, decryptFromChat, ensureChatKnown, type Message } from '../chatService';
 import { type Geofence } from './geofence';
 import { getPlaces, getSettings, getIngested, addIngested } from './store';
 import { readBattery } from './battery';
@@ -74,7 +74,23 @@ async function deliverKeys() {
   }
 }
 
+// The watcher only fires on movement (distanceInterval), so someone sitting
+// still stopped publishing and was shown as "stale" to the family after 90 s
+// while sharing was on. Re-publish the last fix on a timer when nothing moved.
+let lastLoc: Location.LocationObject | null = null;
+let heartbeat: ReturnType<typeof setInterval> | null = null;
+function startHeartbeat(): void {
+  stopHeartbeat();
+  heartbeat = setInterval(() => {
+    if (!watcher || !sharing || !lastLoc) return;
+    if (Date.now() - lastPublishAt < 60_000) return;   // the parked publish interval; stale is 90 s
+    onFix({ ...lastLoc, coords: { ...lastLoc.coords, speed: 0 }, timestamp: Date.now() }).catch(() => {});
+  }, 20_000);
+}
+function stopHeartbeat(): void { if (heartbeat) { clearInterval(heartbeat); heartbeat = null; } }
+
 async function onFix(loc: Location.LocationObject) {
+  lastLoc = loc;
   const pos: LatLng = { lat: loc.coords.latitude, lng: loc.coords.longitude };
   const spd = loc.coords.speed != null && loc.coords.speed >= 0 ? loc.coords.speed : undefined;
   const ts = loc.timestamp || Date.now();
@@ -112,6 +128,11 @@ export interface StartPresenceOpts { circleIds: string[]; myId: string; myName?:
 
 /** Start watching my location for the family map. Broadcasts to circles only if `share`. */
 export async function startPresence(o: StartPresenceOpts): Promise<void> {
+  // Coming back to the screen while still sharing to the same circles keeps the
+  // key they already hold — a new key each time posted a fresh location message
+  // into the circle chat on every visit.
+  const keep = o.share && sharing && myKey && o.circleIds.length === circleIds.length && o.circleIds.every(c => circleIds.includes(c))
+    ? myKey : null;
   await stopPresence();
   const perm = await Location.requestForegroundPermissionsAsync();
   if (perm.status !== 'granted') throw new Error('Location permission is required for Family Circle.');
@@ -122,11 +143,13 @@ export async function startPresence(o: StartPresenceOpts): Promise<void> {
   lastPublishAt = 0;
   baseIntervalMs = (await getSettings().catch(() => DEFAULT_FAMILY_SETTINGS)).intervalMs;
   for (const cid of circleIds) places.set(cid, await getPlaces(cid));
-  if (sharing) { myKey = newLiveKey(); await deliverKeys(); await handOffToBackground(); }
+  if (sharing && keep && myKey === keep) { await handOffToBackground(); }
+  else if (sharing) { myKey = newLiveKey(); await deliverKeys(); await handOffToBackground(); }
   watcher = await Location.watchPositionAsync(
     { accuracy: Location.Accuracy.Balanced, timeInterval: 8000, distanceInterval: 15 },
     onFix,
   );
+  startHeartbeat();
 }
 
 /**
@@ -172,6 +195,8 @@ export async function stopPresence(): Promise<void> {
   try { watcher?.remove(); } catch {}
   watcher = null;
   selfCb = null;
+  stopHeartbeat();
+  lastLoc = null;
 
   if (sharing && await isBackgroundRunning()) {
     await updateBackgroundKey(myKey);   // hand the live key over and let it run
@@ -191,9 +216,36 @@ export async function reloadPlaces(circleId: string): Promise<void> {
 // ── receive others' positions for one circle ──
 export interface PresenceEvent { userId: string; presence: MemberPresence | null } // null = stopped
 
-function lkFromMessage(m: Message): string | null {
-  if (m?.type !== 'location' || !m.content) return null;
-  try { const c = JSON.parse(m.content); return (c.live && typeof c.lk === 'string') ? c.lk : null; } catch { return null; }
+function lkFromText(text: string): string | null {
+  try { const c = JSON.parse(text); return (c.live && typeof c.lk === 'string') ? c.lk : null; } catch { return null; }
+}
+/**
+ * The live key rides inside an END-TO-END ENCRYPTED 'location' message. This
+ * used to JSON.parse the ciphertext itself, which never yields a key — so no
+ * other member's position could ever be opened and the map stayed empty.
+ * Decrypt first; plain (pre-E2EE) content still parses directly.
+ */
+async function lkFromMessage(circleId: string, m: Message): Promise<string | null> {
+  if (m?.type !== 'location' || !m.content || m.deletedAt) return null;
+  const direct = lkFromText(m.content);
+  if (direct) return direct;
+  try { return lkFromText(await decryptFromChat(circleId, m.senderId, m.content, m.id)); } catch { return null; }
+}
+
+// One ingestion pass per circle at a time: the Family screen and the app-wide
+// watcher can both be asked to ingest the same messages, and two passes reading
+// the "already ingested" list before either wrote it raised every alert twice.
+const ingestChains = new Map<string, Promise<void>>();
+/** Fetch a circle's recent messages and turn other members' events into alerts. */
+export function ingestCircle(circleId: string, meId: string, msgs?: Message[]): Promise<void> {
+  const run = async () => {
+    await ensureChatKnown(circleId);
+    const list = msgs ?? await getMessages(circleId, { limit: 60 });
+    await ingestFamilyEvents(circleId, meId, list);
+  };
+  const next = (ingestChains.get(circleId) ?? Promise.resolve()).then(run, run);
+  ingestChains.set(circleId, next.catch(() => {}));
+  return next;
 }
 
 /**
@@ -274,10 +326,18 @@ export async function subscribeCircle(circleId: string, meId: string, onEvent: (
   const captureFromHistory = async () => {
     if (refreshing) return; refreshing = true;
     try {
+      await ensureChatKnown(circleId);
       const msgs = await getMessages(circleId, { limit: 60 });
-      for (const m of msgs) { const lk = lkFromMessage(m); if (lk && m.senderId) putLiveKey(circleId, String(m.senderId), lk); }
+      // History is newest-first or oldest-first depending on the caller; a
+      // member's NEWEST key must win, so apply them in time order.
+      const locs = msgs.filter(m => m?.type === 'location' && m.senderId && String(m.senderId) !== String(meId))
+        .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      for (const m of locs) {
+        const lk = await lkFromMessage(circleId, m);
+        if (lk) putLiveKey(circleId, String(m.senderId), lk);
+      }
       // Same fetch feeds the family-alert ingestion — never fail key capture over it.
-      await ingestFamilyEvents(circleId, meId, msgs).catch(() => {});
+      await ingestCircle(circleId, meId, msgs).catch(() => {});
     } catch {} finally { refreshing = false; }
   };
   await captureFromHistory();

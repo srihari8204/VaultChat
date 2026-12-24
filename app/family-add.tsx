@@ -146,7 +146,7 @@ export default function FamilyAddScreen() {
 
   return (
     <View style={s.screen}>
-      <Stack.Screen options={{ title: 'Add family', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Add family', headerTitleAlign: 'center' }} />
 
       <View style={s.search}>
         <Ionicons name="search" size={17} color={colors.textDim} />

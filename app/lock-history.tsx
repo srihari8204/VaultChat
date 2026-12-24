@@ -135,7 +135,7 @@ export default function LockHistoryScreen() {
 
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Lock History', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Lock History', headerTitleAlign: 'center' }} />
       <FlatList
         data={sessions}
         keyExtractor={(s) => String(s.id)}

@@ -128,7 +128,7 @@ export default function NavigateScreen() {
 
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Navigate', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Navigate', headerTitleAlign: 'center' }} />
 
       {/* Live banner while navigating */}
       <NavBanner />

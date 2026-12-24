@@ -57,6 +57,8 @@ export default function LocationSharingScreen() {
   const socketRef = useRef<any>(null);
   const untilRef = useRef<number | undefined>(undefined);
 
+  const chatIdRef = useRef(chatId);
+  chatIdRef.current = chatId;
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -73,7 +75,16 @@ export default function LocationSharingScreen() {
         }
       } catch { if (mounted) setAddress(`${loc.coords.latitude.toFixed(5)}, ${loc.coords.longitude.toFixed(5)}`); }
     })();
-    return () => { mounted = false; watchRef.current?.remove(); };
+    return () => {
+      mounted = false;
+      // Leaving the screen ends this share. Tell the peer too — the watcher was
+      // removed silently and their chat kept showing "sharing live" for good.
+      if (watchRef.current) {
+        watchRef.current.remove();
+        watchRef.current = null;
+        if (chatIdRef.current) { try { socketRef.current?.emit('live_location_stop', { chatId: chatIdRef.current }); } catch {} }
+      }
+    };
   }, []);
 
   const cleanup = useCallback(() => {

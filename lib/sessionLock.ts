@@ -14,12 +14,20 @@ let unlocked = false;
 const listeners = new Set<Listener>();
 const emit = () => { for (const l of [...listeners]) { try { l(); } catch {} } };
 
-export function markUnlocked(): void { if (!unlocked) { unlocked = true; emit(); } }
+// Decoy mode: the duress PIN was entered at the lock. The session is NOT
+// unlocked — the gate shows only the decoy account and keeps every real screen
+// out of reach until a real unlock.
+let decoy = false;
+
+export function markUnlocked(): void { if (!unlocked || decoy) { unlocked = true; decoy = false; emit(); } }
 export function lockSession(): void {
   chatGrants.clear();
   if (unlocked) { unlocked = false; }
+  decoy = false;
   emit();
 }
+export function enterDecoy(): void { chatGrants.clear(); unlocked = false; decoy = true; emit(); }
+export function isDecoy(): boolean { return decoy; }
 export function isUnlocked(): boolean { return unlocked; }
 /** Notified on lock, unlock and sign-in/out (so the gate re-reads the session). */
 export function onSessionLockChange(fn: Listener): () => void {

@@ -242,7 +242,7 @@ function MemoryShieldScreenContent() {
           <LinearGradient colors={['#1a0000', '#2d0606']} style={{ borderRadius: 24, padding: 24, borderWidth: 2, borderColor: '#EF4444' }}>
             <Text style={{ fontSize: 50, textAlign: 'center', marginBottom: 12 }}>☢️</Text>
             <Text style={{ color: '#EF4444', fontSize: 20, fontWeight: '900', textAlign: 'center', marginBottom: 4 }}>MEMORYSHIELD TRIGGER</Text>
-            <Text style={{ color: '#FCA5A5', fontSize: 13, textAlign: 'center', marginBottom: 20, lineHeight: 20 }}>This will permanently destroy ALL your VaultChat data. THIS CANNOT BE UNDONE.</Text>
+            <Text style={{ color: '#FCA5A5', fontSize: 13, textAlign: 'center', marginBottom: 20, lineHeight: 20 }}>This erases VaultChat from this phone and signs you out: chats, media, vault, notes, ledgers and encryption keys. Messages you have already received cannot be recovered, even if you sign in again. THIS CANNOT BE UNDONE.</Text>
             {!countingDown ? (
               <View>
                 <Text style={{ color: '#3D5A7A', fontSize: 11, letterSpacing: 1, marginBottom: 8 }}>TYPE DESTROY TO CONFIRM</Text>

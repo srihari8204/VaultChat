@@ -168,7 +168,7 @@ export default function LocationLockScreen() {
     const alarming = lock.alarmPhase === 'alarming';
     return (
       <View style={[st.screen, { backgroundColor: colors.bg }]}>
-        <Stack.Screen options={{ title: 'Location Locked', headerTitleAlign: 'center' }} />
+        <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Location Locked', headerTitleAlign: 'center' }} />
 
         {(alarming || lock.alarmPhase === 'grace') && (
           <TouchableOpacity
@@ -252,7 +252,7 @@ export default function LocationLockScreen() {
   // ═══ SETUP ═══
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Location Lock', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Location Lock', headerTitleAlign: 'center' }} />
       <ScrollView contentContainerStyle={st.setup} keyboardShouldPersistTaps="handled">
         <Text style={[st.h, { color: colors.text }]}>Lock point</Text>
         <View style={[st.row, { gap: 8 }]}>

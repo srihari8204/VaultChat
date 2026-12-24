@@ -278,6 +278,8 @@ function RootLayout() {
       import('./(constants)/authService').then(m => m.getCurrentUserAsync().then((u: any) => {
         setSelfId(u?.id ?? null);
         if (u?.id) import('../lib/accountData').then(a => a.adoptCurrentOwner(u.id)).catch(() => {});
+        // Family alerts for the whole session, not only while Family Space is open.
+        import('../lib/family/watch').then(w => u?.id ? w.startFamilyWatch(String(u.id)) : w.stopFamilyWatch()).catch(() => {});
       })).catch(() => {});
     };
     refreshSelf();

@@ -51,6 +51,8 @@ const quiet = async (fn: () => any) => { try { await fn(); } catch {} };
 export async function quiesceAccount(): Promise<void> {
   // Location: family sharing and the location lock run as OS background tasks
   // and kept publishing / alarming after sign-out.
+  await quiet(() => require('./family/watch').stopFamilyWatch());
+  await quiet(() => require('./liveShareSession').stopLiveShare());
   await quiet(() => require('./family/presence').stopPresence());
   await quiet(() => require('./family/background').stopBackgroundPresence());
   await quiet(() => require('./family/escalationService').stopEscalationTicker());

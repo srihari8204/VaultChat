@@ -48,7 +48,7 @@ export default function LockSettingsScreen() {
 
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Alarm & Alert Settings', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Alarm & Alert Settings', headerTitleAlign: 'center' }} />
       <ScrollView contentContainerStyle={st.body}>
         <Text style={[st.h, { color: colors.text }]}>Channels</Text>
         <Row icon="volume-high" label="Loud siren" keyName="siren" />

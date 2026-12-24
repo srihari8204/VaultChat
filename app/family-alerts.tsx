@@ -90,7 +90,7 @@ export default function FamilyAlertsScreen() {
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
       <Stack.Screen options={{
-        title: 'Alerts', headerTitleAlign: 'center',
+        headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Alerts', headerTitleAlign: 'center',
         headerRight: () => (
           <TouchableOpacity onPress={confirmClear} style={{ paddingHorizontal: 8 }}>
             <Ionicons name="trash-outline" size={19} color={colors.textDim} />
