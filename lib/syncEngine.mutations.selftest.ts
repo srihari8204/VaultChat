@@ -126,7 +126,42 @@ async function accountSwitchScenario(switchDuring: 'fetch' | 'decrypt') {
   assert.equal(delivered, 0, 'old sync page must not acknowledge as the new user');
 }
 
+// A photo its sender took back while this phone was offline: the copy here goes,
+// the words sent with it stay, and nothing else is touched.
+async function revokedScenario() {
+  const wiped: string[] = [];
+  let stored: any[] = [];
+  let sent = false;
+  const at = '2026-01-01T00:00:01.000Z';
+  const stubs = {
+    getAccessToken: async () => 'test-owner', tokenSubject: (token: string) => token,
+    api: async () => {
+      const mutations = sent ? [] : [
+        { id: 1, chatId: 'c', content: 'cipher', editedAt: at, meta: { attachmentId: 'a1', revoked: true } },
+        { id: 2, chatId: 'c', content: 'edited', editedAt: at, meta: { attachmentId: 'a2' } },
+        { id: 3, chatId: 'c', content: 'cipher', editedAt: at, meta: { attachmentId: 'a3', revoked: true } },
+      ];
+      sent = true;
+      return { messages: [], mutations, more: false, nextSince: 9, nextMutationCursor: `${at}|3` };
+    },
+    getGlobalSyncCursor: async () => 9, getMeta: async () => `${at}|0`, setMeta: async () => {},
+    getCachedMessagesByIds: async () => [{ id: 1, content: 'words' }, { id: 2, content: 'old' }],   // 3 was never opened
+    cacheMessages: async (_chat: string, rows: any[]) => { stored = stored.concat(rows); },
+    hydrateMessages: async (_chat: string, rows: any[]) => rows,
+    wipeRevokedMedia: async (id: string) => { wiped.push(id); },
+    normalizeMsgIds: () => {}, metric: () => {}, looksEncrypted: (c: string) => c === 'cipher',
+  };
+  const exports: { catchUp?: () => Promise<number> } = {};
+  runInNewContext(compiled, { exports, require: () => stubs, console, URL, Date, Map, Set, Promise });
+  await exports.catchUp!();
+  assert.deepEqual(wiped, ['a1', 'a3'], 'only the files taken back are erased');
+  const content = Object.fromEntries(stored.map(m => [m.id, m.content]));
+  assert.deepEqual({ ...content }, { 1: null, 2: 'edited', 3: 'cipher' }, 'null keeps the stored words; an edit still lands');
+  assert.equal(stored.find(m => m.id === 1).meta.revoked, true);
+}
+
 async function main() {
+  await revokedScenario();
   await accountSwitchScenario('fetch');
   await accountSwitchScenario('decrypt');
   const capped = await scenario(11000);

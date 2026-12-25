@@ -23,7 +23,7 @@ import { getCachedMessagesByIds } from '../lib/localDb';
 import { unwrapEnvelope } from '../lib/msgEnvelope';
 import { unionWithLocalHistoryAsc } from '../lib/messageHistory';
 import { getCurrentUserAsync } from './(constants)/authService';
-import { getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
+import { chatPinWaitText, getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
 import { AuroraBackground } from '../components/ui';
 import { KeyboardSafe } from '../components/ui/KeyboardSafe';
 import { friendlyError } from '../lib/friendlyError';
@@ -184,20 +184,20 @@ export default function ChatExportScreen() {
   // plus a confirm.
   const [pinPrompt, setPinPrompt] = useState<LockedChat | null>(null);
   const [pin, setPin] = useState('');
-  const [pinErr, setPinErr] = useState(false);
+  const [pinErr, setPinErr] = useState('');
   const pinResolve = useRef<((ok: boolean) => void) | null>(null);
 
   const askPin = (lock: LockedChat) => new Promise<boolean>(resolve => {
     pinResolve.current = resolve;
-    setPin(''); setPinErr(false); setPinPrompt(lock);
+    setPin(''); setPinErr(''); setPinPrompt(lock);
   });
   const closePin = (ok: boolean) => {
-    setPinPrompt(null); setPin(''); setPinErr(false);
+    setPinPrompt(null); setPin(''); setPinErr('');
     pinResolve.current?.(ok); pinResolve.current = null;
   };
   const submitPin = () => {
     if (pinPrompt && verifyPin(pinPrompt, pin)) closePin(true);
-    else setPinErr(true);
+    else setPinErr(chatPinWaitText(pinPrompt?.chatId ?? '') || 'Incorrect PIN.');
   };
 
   const confirm = (title: string, message: string) => new Promise<boolean>(resolve => {
@@ -400,9 +400,9 @@ export default function ChatExportScreen() {
             <Text style={s.pinTitle}>Chat locked</Text>
             <Text style={s.pinDesc}>Enter this chat&apos;s PIN to export it.</Text>
             <TextInput
-              style={[s.pinInput, pinErr && { borderColor: colors.danger }]}
+              style={[s.pinInput, !!pinErr && { borderColor: colors.danger }]}
               value={pin}
-              onChangeText={(t) => { setPin(t); setPinErr(false); }}
+              onChangeText={(t) => { setPin(t); setPinErr(''); }}
               keyboardType="number-pad"
               secureTextEntry
               maxLength={12}
@@ -410,7 +410,7 @@ export default function ChatExportScreen() {
               accessibilityLabel="Chat lock PIN"
               onSubmitEditing={submitPin}
             />
-            {pinErr && <Text style={{ color: colors.danger, fontSize: 11, marginBottom: 8 }}>Incorrect PIN.</Text>}
+            {!!pinErr && <Text style={{ color: colors.danger, fontSize: 11, marginBottom: 8 }}>{pinErr}</Text>}
             <View style={{ flexDirection: 'row', gap: 10 }}>
               <TouchableOpacity style={s.pinCancel} onPress={() => closePin(false)} accessibilityRole="button">
                 <Text style={{ color: colors.textDim, fontWeight: '700' }}>Cancel</Text>

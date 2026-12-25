@@ -64,6 +64,12 @@ async function applyByChat(rows: (Message & { chatId: string })[], owner: string
     // are hydrated exactly as before, so nothing is skipped that has a chance
     // of becoming readable.
     let todo = list;
+    // Files their sender took back while this phone was away: the media_revoked
+    // event never reached it, and a copy saved here is not fetched again.
+    for (const m of list) {
+      const att = m.meta?.revoked && !m.deletedAt ? m.meta.attachmentId : null;
+      if (att) await import('./protectedMedia').then((p) => p.wipeRevokedMedia(String(att))).catch(() => {});
+    }
     try {
       const ids = list.map(m => m.id).filter(id => typeof id === 'number' && id > 0);
       if (ids.length) {
@@ -78,7 +84,10 @@ async function applyByChat(rows: (Message & { chatId: string })[], owner: string
         // still in the search index and still in the chat-list preview.
         // Re-hydrating these is cheap: they are a handful of rows, not history.
         if (readable.size) {
-          todo = list.filter(m => !readable.has(m.id) || m.editedAt || m.deletedAt);
+          todo = list.filter(m => !readable.has(m.id) || m.editedAt || m.deletedAt)
+            // Taking a file back does not change the words sent with it, and they
+            // are already open here: null keeps the stored text (cacheMessages).
+            .map(m => (m.meta?.revoked && !m.deletedAt && readable.has(m.id) ? { ...m, content: null } : m));
           // Rows the server re-sent that this device had already decrypted.
           metric('delta.duplicates', list.length - todo.length);
         }

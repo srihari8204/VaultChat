@@ -1757,7 +1757,7 @@ function MessageBubble({
               <Text> · <Ionicons name={src.icon} size={11} color={src.tint} /></Text>
             ) : null;
           })()}
-          {msg.editedAt ? ' · edited' : ''}
+          {msg.editedAt && !isRevokedMedia ? ' · edited' : ''}
           {msg._state === 'failed'  ? ' · failed (tap to retry)' : ''}
           {/* Sender-side send progress. Text (not just the ring) so a document
               or voice bubble — where an overlay ring would be cramped — still

@@ -43,7 +43,7 @@ const EXEMPT: Record<string, string> = {
   'app/permissions.tsx':
     'the dedicated permissions screen — it renders per-permission state as its own UI',
   'app/emergency-sos.tsx':
-    'SOS must send WITHOUT a fix rather than stop for a dialog; sosFix() falls back and the screen shows an amber no-location warning',
+    'SOS must send WITHOUT a fix rather than stop for a dialog; sosPosition() falls back and the screen shows an amber no-location warning',
   'app/notifications.tsx':
     'same SOS path — sends with lat/lng null rather than blocking on a prompt',
   'app/location-lock.tsx':

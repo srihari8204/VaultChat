@@ -47,7 +47,7 @@ function check(name: string, ok: boolean, detail?: string) {
  * total, not a per-file allowance, because a total is the thing that has to reach
  * zero before RTL can ship.
  */
-const BUDGET = 166;
+const BUDGET = 164;
 
 /**
  * Cases where a PHYSICAL side is genuinely correct and converting would be wrong.

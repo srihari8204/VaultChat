@@ -355,7 +355,8 @@ export async function purgeAccountData() {
   let knownPeers: string[] = [];
   let knownGroups: { chatId: string; memberIds: string[] }[] = [];
   try {
-    const chats: any[] = await require('../../lib/localDb').getCachedChats();
+    // includeHidden: a hidden chat's keys must not outlive the account either.
+    const chats: any[] = await require('../../lib/localDb').getCachedChats({ includeHidden: true });
     const ids = new Set<string>();
     for (const c of chats ?? []) {
       if (typeof c?.peerUserId === 'string' && c.peerUserId) ids.add(c.peerUserId);

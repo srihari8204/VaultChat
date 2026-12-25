@@ -1058,24 +1058,31 @@ func uploadsRevoke(w http.ResponseWriter, r *http.Request) {
 
 	// Tell every chat that references this attachment, so recipients wipe now
 	// rather than at next fetch.
+	//
+	// The event below only reaches a phone that is connected, and one that had
+	// already saved the file never fetches it again, so it kept its copy for good.
+	// Marking the message puts the revoke on the same sync edits travel by
+	// (edited_at is its cursor), and that phone hears of it when it comes back.
+	// SysPool: a forwarded copy can sit in a chat the owner is not in.
 	type ref struct{ chatID, messageID string }
 	refs := []ref{}
-	_ = db.WithUser(ctx, user.ID, func(tx pgx.Tx) error {
-		rows, e := tx.Query(ctx,
-			`SELECT DISTINCT m.chat_id, m.id FROM messages m
-			  WHERE m.meta->>'attachmentId' = $1`, id)
-		if e != nil {
-			return e
-		}
-		defer rows.Close()
+	rows, err := db.SysPool.Query(ctx,
+		`UPDATE messages SET meta = meta || '{"revoked":true}'::jsonb, edited_at = NOW()
+		  WHERE meta->>'attachmentId' = $1 AND deleted_at IS NULL
+		  RETURNING chat_id, id::text`, id)
+	if err == nil {
 		for rows.Next() {
 			var rf ref
 			if rows.Scan(&rf.chatID, &rf.messageID) == nil {
 				refs = append(refs, rf)
 			}
 		}
-		return rows.Err()
-	})
+		rows.Close()
+		err = rows.Err()
+	}
+	if err != nil {
+		log.Printf("[uploads/revoke] marking the messages of %s: %v", id, err)
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	for _, rf := range refs {
 		emitx.ChatEvent(rf.chatID, "media_revoked", map[string]any{

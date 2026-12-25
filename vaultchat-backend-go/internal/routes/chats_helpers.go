@@ -2597,22 +2597,38 @@ func chatsPollVote(w http.ResponseWriter, r *http.Request) {
 	}
 	allowMultiple := metaMap != nil && chatsTruthy(metaMap["allowMultiple"])
 
-	q := `WITH cleared AS (
-	       DELETE FROM poll_votes
-	        WHERE message_id = $1 AND user_id = $2 AND option_index <> $3
-	     )
-	     INSERT INTO poll_votes (message_id, user_id, option_index)
-	     VALUES ($1, $2, $3)
-	     ON CONFLICT DO NOTHING`
-	if allowMultiple {
-		q = `INSERT INTO poll_votes (message_id, user_id, option_index)
-		     VALUES ($1, $2, $3)
-		     ON CONFLICT DO NOTHING`
-	}
-	if err := chatsExecU(ctx, user.ID, q, msgID, user.ID, optionIndex); err != nil {
+	// In a single-answer poll a vote replaces the previous one, and the members
+	// looking at the poll must hear of both halves: told only of the new vote,
+	// they counted this person twice until they reopened the chat.
+	var moved []int64
+	err = db.WithUser(ctx, user.ID, func(tx pgx.Tx) error {
+		if !allowMultiple {
+			rows, e := tx.Query(ctx,
+				`DELETE FROM poll_votes
+				  WHERE message_id = $1 AND user_id = $2 AND option_index <> $3
+				  RETURNING option_index`, msgID, user.ID, optionIndex)
+			if e != nil {
+				return e
+			}
+			if moved, e = pgx.CollectRows(rows, pgx.RowTo[int64]); e != nil {
+				return e
+			}
+		}
+		_, e := tx.Exec(ctx,
+			`INSERT INTO poll_votes (message_id, user_id, option_index)
+			 VALUES ($1, $2, $3)
+			 ON CONFLICT DO NOTHING`, msgID, user.ID, optionIndex)
+		return e
+	})
+	if err != nil {
 		log.Printf("[poll vote POST] %v", err)
 		httpx.Err(w, 500, "Failed to vote")
 		return
+	}
+	for _, old := range moved {
+		emitx.ChatEvent(chatID, "poll_unvoted", map[string]any{
+			"chatId": chatID, "messageId": msgID, "userId": user.ID, "optionIndex": old,
+		})
 	}
 	emitx.ChatEvent(chatID, "poll_voted", map[string]any{
 		"chatId": chatID, "messageId": msgID, "userId": user.ID, "optionIndex": optionIndex,

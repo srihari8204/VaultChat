@@ -115,6 +115,14 @@ export async function loadAlerts(): Promise<FamilyAlert[]> {
   return alerts;
 }
 
+/** Sign-out: the next account must not see this one's alerts. The stored copy is
+ *  sealed with a key the sign-out destroys; this is the copy in memory. */
+export function resetAlerts(): void {
+  alerts = [];
+  loaded = false;
+  emit();
+}
+
 /** Dedupe key — the same crossing re-evaluated must not stack up. */
 const dedupeKey = (a: Pick<FamilyAlert, 'circleId' | 'kind' | 'actorId' | 'text'>) =>
   `${a.circleId}|${a.kind}|${a.actorId}|${a.text}`;

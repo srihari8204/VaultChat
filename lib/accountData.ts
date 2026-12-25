@@ -52,6 +52,7 @@ export async function quiesceAccount(): Promise<void> {
     })),
     quietly(() => require('./family/escalationService').stopEscalationTicker()),
     quietly(() => require('./family/watch').stopFamilyWatch()),
+    quietly(() => require('./family/alerts').resetAlerts()),
     quietly(async () => {
       await require('./lock/lockService').unlockLock();
       await require('./lock/lockStore').clearActiveLock();   // or it re-arms at the next start
