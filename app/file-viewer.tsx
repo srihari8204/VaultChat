@@ -2,6 +2,7 @@
 // View ANY file without leaving the app: images, videos, PDFs, Office docs,
 // code/text files, audio — all rendered inline with premium UI.
 
+import { friendlyError } from '../lib/friendlyError';
 import { Ionicons } from '@expo/vector-icons';
 import { BRAND_ACCENT } from '../constants/theme';
 import React, { useEffect, useRef, useState } from 'react';
@@ -224,7 +225,7 @@ export default function FileViewerScreen() {
         if (fileType === 'audio') await loadAudioInEffect();
         setLoading(false);
       } catch (e: any) {
-        setError(e.message || 'Failed to load file');
+        setError(friendlyError(e, 'Failed to load file'));
         setLoading(false);
       }
     };
@@ -250,7 +251,7 @@ export default function FileViewerScreen() {
       if (fileType === 'audio') await loadAudio();
       setLoading(false);
     } catch (e: any) {
-      setError(e.message || 'Failed to load file');
+      setError(friendlyError(e, 'Failed to load file'));
       setLoading(false);
     }
   };

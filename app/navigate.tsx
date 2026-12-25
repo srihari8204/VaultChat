@@ -4,7 +4,7 @@
 // destination, and a moving "you" dot. Real flow against self-hosted Valhalla.
 
 import React, { useState, useEffect } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Platform } from 'react-native';
+import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Platform, Linking } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { geocodeSearch, type GeoHit } from '../lib/nav/geocode';
 import { Ionicons } from '@expo/vector-icons';
@@ -20,6 +20,15 @@ import NavMap from '../components/nav/NavMap';
 import { type NavProfile } from '../lib/nav/hapticLanguage';
 import { type DisplayMode } from '../lib/nav/hapticPlayer';
 import { type LatLng } from '../lib/nav/geo';
+import { friendlyError } from '../lib/friendlyError';
+
+// A GPS fix can take forever (indoors, GPS off): give a fresh one 10 s, then
+// settle for the last known position. null = no position at all.
+async function currentPosition(accuracy: Location.Accuracy): Promise<Location.LocationObject | null> {
+  const fresh = Location.getCurrentPositionAsync({ accuracy }).catch(() => null);
+  const timeout = new Promise<null>(r => setTimeout(() => r(null), 10000));
+  return (await Promise.race([fresh, timeout])) ?? (await Location.getLastKnownPositionAsync().catch(() => null));
+}
 
 const PROFILES: { key: NavProfile; label: string }[] = [
   { key: 'standard', label: 'Standard' }, { key: 'strong', label: 'Strong' },
@@ -56,10 +65,9 @@ export default function NavigateScreen() {
     let cancel = false;
     (async () => {
       let pos: LatLng | null = null;
-      try {
-        const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        pos = { lat: cur.coords.latitude, lng: cur.coords.longitude };
-      } catch { /* no permission/fix yet — still show the destination pin */ }
+      // No permission/fix yet (null) — still show the destination pin.
+      const cur = await currentPosition(Location.Accuracy.Balanced);
+      if (cur) pos = { lat: cur.coords.latitude, lng: cur.coords.longitude };
       let shape: LatLng[] = [];
       if (pos) { try { shape = (await fetchRoute(pos, dest.coords, s.costing)).shape; } catch { /* route preview optional */ } }
       if (!cancel) setPreview({ shape, pos, dest: dest.coords, heading: 0 });
@@ -113,9 +121,30 @@ export default function NavigateScreen() {
     if (!dest) return;
     setStarting(true);
     try {
-      await startNavigation({ to: dest.coords, profile: s.profile, mode: s.mode, timing: s.timing, costing: s.costing, custom: s.custom });
+      // startNavigation() waits for a GPS fix with no time limit, which left this
+      // button spinning for good. Get the starting point here, bounded, and hand it over.
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.status !== 'granted') {
+        Alert.alert('Location permission needed', 'Allow location access for VaultChat to start navigation, then try again.', [
+          { text: 'Not now', style: 'cancel' },
+          { text: 'Open settings', onPress: () => { Linking.openSettings(); } },
+        ]);
+        return;
+      }
+      const cur = await currentPosition(Location.Accuracy.High);
+      if (!cur) {
+        Alert.alert("Couldn't get your location", 'Check that GPS / Location is turned on, then try again.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Try again', onPress: () => { start(); } },
+        ]);
+        return;
+      }
+      await startNavigation({
+        to: dest.coords, from: { lat: cur.coords.latitude, lng: cur.coords.longitude },
+        profile: s.profile, mode: s.mode, timing: s.timing, costing: s.costing, custom: s.custom,
+      });
     } catch (e: any) {
-      Alert.alert('Could not start', e?.message ?? 'Check location permission and that the routing engine is up.');
+      Alert.alert('Could not start', friendlyError(e, "Couldn't start navigation. Check your connection and try again."));
     } finally { setStarting(false); }
   };
 

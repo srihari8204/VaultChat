@@ -61,12 +61,17 @@ async function findBackupFile(token: string): Promise<{ id: string; modifiedTime
   return j.files?.[0] ?? null;
 }
 
-export async function driveBackupMeta(): Promise<{ exists: boolean; modifiedTime?: string; size?: number }> {
+export async function driveBackupMeta(): Promise<{ exists: boolean; modifiedTime?: string; size?: number; unknown?: boolean }> {
+  let token: string;
+  try { token = await getDriveToken(false); } catch { return { exists: false }; }   // Drive not connected
   try {
-    const token = await getDriveToken(false);
     const f = await findBackupFile(token);
     return f ? { exists: true, modifiedTime: f.modifiedTime, size: Number(f.size) || 0 } : { exists: false };
-  } catch { return { exists: false }; }
+  } catch {
+    // Connected, but the lookup failed (offline…). That is not "no backup":
+    // `unknown` lets the screen say it could not check instead of "Never".
+    return { exists: false, unknown: true };
+  }
 }
 
 /** Upload (or replace) the encrypted backup blob in the user's Drive appData. */

@@ -10,7 +10,8 @@ const KEY = 'vc_call_log_v1';
 const MAX = 300;
 
 export type CallKind = 'audio' | 'video';
-export type CallDirection = 'incoming' | 'outgoing' | 'missed';
+// 'declined' = you rejected it yourself; 'missed' = it rang out or the caller gave up.
+export type CallDirection = 'incoming' | 'outgoing' | 'missed' | 'declined';
 
 export interface CallLogEntry {
   id: string;

@@ -11,6 +11,7 @@
 // hard: the person you most want in your circle is almost always already in
 // your chat list.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View, Text, TextInput, FlatList, TouchableOpacity, StyleSheet,
@@ -69,7 +70,7 @@ export default function FamilyAddScreen() {
         }
         setPeople(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
       } catch (e: any) {
-        if (live) setError(e?.message ?? 'Failed to load contacts');
+        if (live) setError(friendlyError(e, 'Failed to load contacts'));
       } finally {
         if (live) setLoading(false);
       }
@@ -98,7 +99,7 @@ export default function FamilyAddScreen() {
       await addChatMembers(String(circleId), Array.from(selected));
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not add', e?.message ?? 'Try again.');
+      Alert.alert('Could not add', friendlyError(e, 'Try again.'));
     } finally {
       setBusy(false);
     }
@@ -112,7 +113,7 @@ export default function FamilyAddScreen() {
         message: `Join my Family Space "${circleName || 'Family'}" on VaultChat.\nCode: ${code}`,
       });
     } catch (e: any) {
-      Alert.alert('Invite', e?.message ?? 'Could not create an invite.');
+      Alert.alert('Invite', friendlyError(e, 'Could not create an invite.'));
     }
   };
 

@@ -6,7 +6,7 @@
 // earlier version stored richer-looking 3-way "everyone/contacts/nobody" radios
 // in AsyncStorage that nothing read or enforced — those are gone.
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { StatusBar,
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
   Platform, Alert, Switch, ActivityIndicator,
@@ -16,6 +16,8 @@ import { useTheme } from '../lib/theme';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { getSettings, updateSettings, type UserSettings } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 const TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 44;
 
@@ -37,13 +39,23 @@ export default function LastSeenPrivacyScreen() {
   const router = useRouter();
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [busy, setBusy] = useState<keyof UserSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
 
-  useEffect(() => {
-    (async () => {
-      try { setSettings(await getSettings()); }
-      catch { Alert.alert('Could not load', 'Failed to load privacy settings.'); }
-    })();
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const fresh = await getSettings();
+      if (alive.current) { setSettings(fresh); setLoadErr(null); }
+    } catch (e) {
+      if (alive.current) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) setLoading(false);
+    }
   }, []);
+  useEffect(() => { load(); }, [load]);
 
   const toggle = async (key: keyof UserSettings, value: boolean) => {
     if (!settings) return;
@@ -54,7 +66,7 @@ export default function LastSeenPrivacyScreen() {
       await updateSettings({ [key]: value } as Partial<UserSettings>);
     } catch (e: any) {
       setSettings(prev);                            // rollback on failure
-      Alert.alert('Could not save', e?.message ?? 'Try again');
+      Alert.alert('Could not save', friendlyError(e, "Couldn't save that setting."));
     } finally {
       setBusy(null);
     }
@@ -75,9 +87,14 @@ export default function LastSeenPrivacyScreen() {
       </View>
 
       {!settings ? (
-        <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
-          <ActivityIndicator color={colors.primary} size="large" />
-        </View>
+        // Still loading the first time → spinner; the load failed → say so, with a retry.
+        loading && !loadErr ? (
+          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+            <ActivityIndicator color={colors.primary} size="large" />
+          </View>
+        ) : (
+          <LoadError style={{ flex: 1 }} error={loadErr} fallback="Couldn't load your privacy settings." onRetry={load} retrying={loading} />
+        )
       ) : (
         <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent} showsVerticalScrollIndicator={false}>
           <View style={s.infoCard}>

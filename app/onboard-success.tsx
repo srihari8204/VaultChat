@@ -37,7 +37,12 @@ export default function OnboardSuccess() {
       if (localPic) { try { await uploadAndSetProfilePhoto(localPic); } catch { /* non-blocking */ } }
 
       if (mfaOn) {
-        const enabled = await enableMfa();
+        // enableMfa now throws when the server can't be told. The account is
+        // already created and signed in — a failed optional step must not
+        // strand the user on this screen.
+        let enabled = false;
+        try { enabled = await enableMfa(); }
+        catch { Alert.alert("Couldn't turn on device lock", 'You can enable this later in Settings.'); enabled = true; }
         if (!enabled && !hasDeviceSecurity) {
           Alert.alert('No device security found', 'You can enable this later in Settings.');
         }

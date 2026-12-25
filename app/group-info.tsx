@@ -18,6 +18,8 @@ import {
   Alert,
   FlatList,
   Image,
+  Modal,
+  Pressable,
   ScrollView,
   StyleSheet,
   Switch,
@@ -27,6 +29,9 @@ import {
   View,
 } from 'react-native';
 import { getShareViewing, setShareViewing } from '../lib/viewerPrefs';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -52,15 +57,20 @@ function useS() {
 export default function GroupInfoScreen() {
   const { colors } = useTheme();
   const S = useS();
-  const { id } = useLocalSearchParams<{ id: string }>();
+  // Callers pass the group as `id`; some older links used `chatId`. Take either.
+  const params = useLocalSearchParams<{ id?: string; chatId?: string }>();
   const router = useRouter();
-  const chatId = (id ?? '').toString();
+  const chatId = (params.id ?? params.chatId ?? '').toString();
 
   const [chat, setChat]   = useState<ChatDetail | null>(null);
   const [meId, setMeId]   = useState<string | null>(null);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
 
   const [loading,   setLoading]   = useState(true);
+  const [loadErr,   setLoadErr]   = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [addOpen,   setAddOpen]   = useState(false);
+  const [addDraft,  setAddDraft]  = useState('');
+  const [adding,    setAdding]    = useState(false);
   const [renaming,  setRenaming]  = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [photoBusy, setPhotoBusy] = useState(false);
@@ -79,6 +89,7 @@ export default function GroupInfoScreen() {
     const cacheKey = 'group-info:' + chatId;
     let painted = false;
     try {
+      if (!chatId) throw new Error("This group couldn't be opened.");
       // Local-first: paint the last-known group detail instantly, then refresh.
       const cached = chatId ? await readCache<ChatDetail>(cacheKey) : null;
       if (cached) {
@@ -97,10 +108,11 @@ export default function GroupInfoScreen() {
       setMeId(me?.id ?? null);
       setAuthHeader(tok ? `Bearer ${tok}` : null);
       setNameDraft(c.name ?? '');
+      setLoadErr(null);
       if (chatId) writeCache<ChatDetail>(cacheKey, c);
     } catch (e: any) {
       // Keep painted cache on error; only surface failure when nothing is shown.
-      if (!painted) Alert.alert('Could not load group', e?.message ?? 'Try again');
+      if (!painted) setLoadErr(e ?? true);
     } finally {
       if (!painted) setLoading(false);
     }
@@ -129,7 +141,7 @@ export default function GroupInfoScreen() {
       await updateChat(chat.id, { name: n });
       patchChat(prev => ({ ...prev, name: n }));
     } catch (e: any) {
-      Alert.alert('Rename failed', e?.message ?? 'Try again');
+      Alert.alert('Rename failed', friendlyError(e, "Couldn't rename the group."));
     } finally {
       setRenaming(false);
     }
@@ -141,7 +153,7 @@ export default function GroupInfoScreen() {
     try {
       await updateChat(chat.id, { description: d });
       patchChat(prev => ({ ...prev, description: d || null }));
-    } catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Could not save', friendlyError(e, "Couldn't save the description.")); }
     finally { setEditingDesc(false); }
   }, [chat, isAdmin, descDraft]);
 
@@ -167,7 +179,7 @@ export default function GroupInfoScreen() {
       await updateChat(chat.id, { photoURL: up.id });
       patchChat(prev => ({ ...prev, photoURL: up.id }));
     } catch (e: any) {
-      Alert.alert('Photo upload failed', e?.message ?? 'Try again');
+      Alert.alert('Photo upload failed', friendlyError(e, "Couldn't update the group photo."));
     } finally {
       setPhotoBusy(false);
     }
@@ -188,7 +200,7 @@ export default function GroupInfoScreen() {
                 members: prev.members.map(x => x.userId === m.userId ? { ...x, leftAt: new Date().toISOString() } : x),
               }));
             } catch (e: any) {
-              Alert.alert('Remove failed', e?.message ?? 'Try again');
+              Alert.alert('Remove failed', friendlyError(e, "Couldn't remove this member."));
             }
           }
         },
@@ -205,47 +217,52 @@ export default function GroupInfoScreen() {
             await removeChatMember(chat.id, meId);
             router.replace('/(tabs)/chats' as any);
           } catch (e: any) {
-            Alert.alert('Leave failed', e?.message ?? 'Try again');
+            Alert.alert('Leave failed', friendlyError(e, "Couldn't leave the group."));
           }
         }
       },
     ]);
   }, [chat, meId, router]);
 
-  // Add by user id — iOS-only Alert.prompt for a quick path, with a
-  // Contacts-screen fallback for Android. Adding-from-contacts is the
-  // intended primary flow.
+  // Add by user id. This is an in-screen dialog rather than Alert.prompt, which
+  // exists only on iOS (on Android the button used to do nothing at all).
   const onAddMember = useCallback(() => {
     if (!chat || !isAdmin) return;
-    if (typeof Alert.prompt === 'function') {
-      Alert.prompt(
-        'Add member',
-        'Paste the user id (from Profile → User ID), or pick from Contacts.',
-        [
-          { text: 'Cancel', style: 'cancel' },
-          { text: 'Contacts', onPress: () => router.push('/contacts' as any) },
-          {
-            text: 'Add', onPress: async (uid?: string) => {
-              const id = (uid || '').trim();
-              if (!id) return;
-              try {
-                await addChatMembers(chat.id, [id]);
-                await load();
-              } catch (e: any) {
-                Alert.alert('Add failed', e?.message ?? 'Try again');
-              }
-            },
-          },
-        ],
-        'plain-text',
-      );
-    } else {
-      router.push('/contacts' as any);
-    }
-  }, [chat, isAdmin, load, router]);
+    setAddDraft('');
+    setAddOpen(true);
+  }, [chat, isAdmin]);
 
-  if (loading || !chat) {
+  const onSubmitAddMember = useCallback(async () => {
+    const uid = addDraft.trim();
+    if (!chat || !uid || adding) return;
+    setAdding(true);
+    try {
+      await addChatMembers(chat.id, [uid]);
+      setAddOpen(false);
+      await load();
+    } catch (e: any) {
+      Alert.alert('Add failed', friendlyError(e, "Couldn't add that member. Check the user id and try again."));
+    } finally {
+      setAdding(false);
+    }
+  }, [chat, addDraft, adding, load]);
+
+  if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
+  }
+  if (!chat) {
+    // The load failed and nothing is cached — say so instead of spinning forever.
+    return (
+      <View style={S.screen}>
+        <View style={S.header}>
+          <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={S.titleBar}>Group info</Text>
+        </View>
+        <LoadError style={{ flex: 1 }} error={loadErr} fallback="Couldn't load this group." onRetry={load} />
+      </View>
+    );
   }
 
   const activeMembers = chat.members.filter(m => !m.leftAt);
@@ -381,7 +398,7 @@ export default function GroupInfoScreen() {
           <Ionicons name="eye-outline" size={22} color={colors.text} style={S.navIcon} />
           <View style={{ flex: 1 }}>
             <Text style={S.navTitle}>Share my viewing status</Text>
-            <Text style={S.navSub}>Let members see when you're viewing this chat now</Text>
+            <Text style={S.navSub}>Let members see when you&apos;re viewing this chat now</Text>
           </View>
           <Switch
             value={shareViewing}
@@ -460,6 +477,44 @@ export default function GroupInfoScreen() {
       <TouchableOpacity style={S.leaveBtn} onPress={onLeave} activeOpacity={0.85}>
         <Text style={S.leaveTxt}>Leave group</Text>
       </TouchableOpacity>
+
+      {/* Add member — works on both platforms; Back / backdrop closes it. */}
+      <Modal visible={addOpen} transparent animationType="fade" statusBarTranslucent onRequestClose={() => setAddOpen(false)}>
+        <KeyboardAvoid style={S.addBackdrop}>
+          <Pressable style={StyleSheet.absoluteFill} onPress={() => setAddOpen(false)} accessibilityLabel="Close" />
+          <View style={S.addCard}>
+            <Text style={S.addTitle}>Add member</Text>
+            <Text style={S.addSub}>Paste the user id (from Profile → User ID), or pick from Contacts.</Text>
+            <TextInput
+              style={S.addInput}
+              value={addDraft}
+              onChangeText={setAddDraft}
+              placeholder="User ID"
+              placeholderTextColor={colors.textDim}
+              autoFocus
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="done"
+              onSubmitEditing={onSubmitAddMember}
+            />
+            <View style={S.addBtns}>
+              <TouchableOpacity onPress={() => setAddOpen(false)} hitSlop={8} disabled={adding}>
+                <Text style={[S.addBtnLink, { color: colors.textDim }]}>Cancel</Text>
+              </TouchableOpacity>
+              <TouchableOpacity onPress={() => { setAddOpen(false); router.push('/contacts' as any); }} hitSlop={8} disabled={adding}>
+                <Text style={S.addBtnLink}>Contacts</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                onPress={onSubmitAddMember}
+                disabled={adding || !addDraft.trim()}
+                style={[S.saveBtn, (adding || !addDraft.trim()) && { opacity: 0.5 }]}
+              >
+                {adding ? <ActivityIndicator size="small" color="#fff" /> : <Text style={S.saveBtnTxt}>Add</Text>}
+              </TouchableOpacity>
+            </View>
+          </View>
+        </KeyboardAvoid>
+      </Modal>
     </ScrollView>
   );
 }
@@ -538,6 +593,15 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   addBtn:        { flexDirection: 'row', gap: 8, marginHorizontal: 16, marginTop: 8, padding: 12, borderRadius: 12, backgroundColor: c.card, borderWidth: 1, borderColor: c.border, alignItems: 'center', justifyContent: 'center' },
   addBtnTxt:     { color: c.primary, fontWeight: '700' },
+
+  // Add-member dialog
+  addBackdrop:   { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0,0,0,0.55)' },
+  addCard:       { backgroundColor: c.surfaceSolid, borderRadius: 16, padding: 18, gap: 10, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
+  addTitle:      { color: c.text, fontSize: 17, fontWeight: '700' },
+  addSub:        { color: c.textDim, fontSize: 13, lineHeight: 18 },
+  addInput:      { color: c.text, backgroundColor: c.surface, borderRadius: 10, borderWidth: 1, borderColor: c.border, paddingHorizontal: 12, paddingVertical: 10, fontSize: 15 },
+  addBtns:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 18, marginTop: 6 },
+  addBtnLink:    { color: c.primary, fontWeight: '700', fontSize: 14 },
 
   section:       { paddingHorizontal: 16, marginTop: 16 },
   label:         { color: c.textDim, fontSize: 11, fontWeight: '700', letterSpacing: 1.2, marginBottom: 8 },

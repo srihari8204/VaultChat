@@ -14,6 +14,10 @@ import { useRouter, Stack } from 'expo-router';
 import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
+import {
+  DAY_SHORT, MONTH_NAMES, MONTH_SHORT,
+  formatDateTime, whenFromText, whenFromPicker,
+} from '../lib/meetingParse';
 
 // ── Theme ────────────────────────────────────────────────────────
 // Follows the app theme. The palette here was fixed: white text on a white
@@ -30,155 +34,7 @@ function useLocalTheme() {
 
 const STORAGE_KEY = 'vc_meetings';
 
-// ── Day / Month names ────────────────────────────────────────────
-const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-const DAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-const MONTH_NAMES = [
-  'January', 'February', 'March', 'April', 'May', 'June',
-  'July', 'August', 'September', 'October', 'November', 'December',
-];
-const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-// ── Natural Language Date Parser ─────────────────────────────────
-function parseNaturalDate(input: string): Date | null {
-  if (!input || !input.trim()) return null;
-  const raw = input.trim().toLowerCase();
-  const now = new Date();
-  let result: Date | null = null;
-
-  // Helper: set time on a date from "3pm", "10am", "2:30pm", "14:00"
-  function applyTime(date: Date, timeStr: string): Date {
-    const d = new Date(date);
-    // Match "3pm", "3:30pm", "10am", "14:00", "2:30 pm"
-    const m = timeStr.match(/(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
-    if (m) {
-      let hours = parseInt(m[1], 10);
-      const mins = m[2] ? parseInt(m[2], 10) : 0;
-      const period = m[3]?.toLowerCase();
-      if (period === 'pm' && hours < 12) hours += 12;
-      if (period === 'am' && hours === 12) hours = 0;
-      d.setHours(hours, mins, 0, 0);
-    }
-    return d;
-  }
-
-  // Extract time portion from the string
-  const timeMatch = raw.match(/(?:at\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm)?)/i);
-  const timeStr = timeMatch ? timeMatch[1] : null;
-
-  // "today"
-  if (/\btoday\b/.test(raw)) {
-    result = new Date(now);
-    if (timeStr) result = applyTime(result, timeStr);
-    else result.setHours(now.getHours() + 1, 0, 0, 0);
-    return result;
-  }
-
-  // "tonight"
-  if (/\btonight\b/.test(raw)) {
-    result = new Date(now);
-    result.setHours(20, 0, 0, 0);
-    if (timeStr) result = applyTime(result, timeStr);
-    return result;
-  }
-
-  // "tomorrow"
-  if (/\btomorrow\b/.test(raw)) {
-    result = new Date(now);
-    result.setDate(result.getDate() + 1);
-    if (timeStr) result = applyTime(result, timeStr);
-    else result.setHours(10, 0, 0, 0);
-    return result;
-  }
-
-  // "day after tomorrow"
-  if (/\bday after tomorrow\b/.test(raw)) {
-    result = new Date(now);
-    result.setDate(result.getDate() + 2);
-    if (timeStr) result = applyTime(result, timeStr);
-    else result.setHours(10, 0, 0, 0);
-    return result;
-  }
-
-  // "in X hours/minutes/days"
-  const inMatch = raw.match(/\bin\s+(\d+)\s+(hour|hr|minute|min|day)s?\b/i);
-  if (inMatch) {
-    const amount = parseInt(inMatch[1], 10);
-    const unit = inMatch[2].toLowerCase();
-    result = new Date(now);
-    if (unit.startsWith('hour') || unit.startsWith('hr')) {
-      result.setHours(result.getHours() + amount);
-    } else if (unit.startsWith('min')) {
-      result.setMinutes(result.getMinutes() + amount);
-    } else if (unit.startsWith('day')) {
-      result.setDate(result.getDate() + amount);
-      if (timeStr) result = applyTime(result, timeStr);
-      else result.setHours(10, 0, 0, 0);
-    }
-    return result;
-  }
-
-  // "next <day>" or just "<day>"
-  const dayPattern = /(?:(?:next|this)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)/i;
-  const dayMatch = raw.match(dayPattern);
-  if (dayMatch) {
-    const targetDay = DAY_NAMES.findIndex(
-      d => d.toLowerCase() === dayMatch[1].toLowerCase()
-    );
-    result = new Date(now);
-    const currentDay = result.getDay();
-    let daysAhead = targetDay - currentDay;
-    // If "next" is explicitly stated, or if the day is today/past, go to next week
-    if (daysAhead <= 0 || /\bnext\b/.test(raw)) {
-      if (daysAhead <= 0) daysAhead += 7;
-      if (/\bnext\b/.test(raw) && daysAhead < 7) daysAhead += 7;
-      // Correct: if "next" and daysAhead was already 7+, don't double-add
-      if (/\bnext\b/.test(raw) && daysAhead > 13) daysAhead -= 7;
-    }
-    result.setDate(result.getDate() + daysAhead);
-    if (timeStr) result = applyTime(result, timeStr);
-    else result.setHours(10, 0, 0, 0);
-    return result;
-  }
-
-  // "March 20", "Jan 5 at 2pm", "December 25 3:30pm"
-  const monthPattern = new RegExp(
-    `(${MONTH_NAMES.join('|')}|${MONTH_SHORT.join('|')})\\s+(\\d{1,2})(?:st|nd|rd|th)?`, 'i'
-  );
-  const monthMatch = raw.match(monthPattern);
-  if (monthMatch) {
-    const monthIdx = [...MONTH_NAMES, ...MONTH_SHORT].findIndex(
-      m => m.toLowerCase() === monthMatch[1].toLowerCase()
-    ) % 12;
-    const day = parseInt(monthMatch[2], 10);
-    result = new Date(now.getFullYear(), monthIdx, day);
-    if (result < now) result.setFullYear(result.getFullYear() + 1);
-    if (timeStr) result = applyTime(result, timeStr);
-    else result.setHours(10, 0, 0, 0);
-    return result;
-  }
-
-  // Fallback: try native Date.parse
-  const parsed = new Date(raw);
-  if (!isNaN(parsed.getTime())) return parsed;
-
-  return null;
-}
-
 // ── Format helpers ───────────────────────────────────────────────
-function formatDateTime(d: Date): string {
-  const day = DAY_SHORT[d.getDay()];
-  const month = MONTH_SHORT[d.getMonth()];
-  const date = d.getDate();
-  let hours = d.getHours();
-  const mins = d.getMinutes().toString().padStart(2, '0');
-  const ampm = hours >= 12 ? 'PM' : 'AM';
-  if (hours > 12) hours -= 12;
-  if (hours === 0) hours = 12;
-  return `${day}, ${month} ${date} at ${hours}:${mins} ${ampm}`;
-}
-
 function formatRelative(d: Date): string {
   const now = new Date();
   const diffMs = d.getTime() - now.getTime();
@@ -373,15 +229,20 @@ export default function MeetingSchedulerScreen() {
   // Load meetings on mount
   useEffect(() => { loadMeetings(); }, []);
 
-  // Re-parse whenever dateInput changes
-  useEffect(() => {
-    if (dateInput.trim()) {
-      const d = parseNaturalDate(dateInput);
-      setParsedDate(d);
-    } else {
-      setParsedDate(null);
-    }
-  }, [dateInput]);
+  // The "When?" field. Text the user types (or a suggestion chip) is parsed; a
+  // date picked in the calendar / time picker is stored exactly as picked and
+  // the box only shows its label. An effect used to re-parse the box on every
+  // change, so a picked "Dec 28 at 10:00 AM" was read back as Dec 29, 4:00 AM.
+  const onDateTyped = (text: string) => {
+    const when = whenFromText(text);
+    setDateInput(when.text);
+    setParsedDate(when.date);
+  };
+  const onDatePicked = (d: Date) => {
+    const when = whenFromPicker(d);
+    setDateInput(when.text);
+    setParsedDate(when.date);
+  };
 
   const loadMeetings = async () => {
     setLoading(true);
@@ -469,12 +330,6 @@ export default function MeetingSchedulerScreen() {
     );
   };
 
-  const applySuggestion = (text: string) => {
-    setDateInput(text);
-    const d = parseNaturalDate(text);
-    setParsedDate(d);
-  };
-
   // ── Render ───────────────────────────────────────────────────
   return (
     <View style={s.container}>
@@ -529,7 +384,7 @@ export default function MeetingSchedulerScreen() {
               placeholder={`Try "tomorrow at 3pm" or "next Friday 10am"`}
               placeholderTextColor={C.textDim}
               value={dateInput}
-              onChangeText={setDateInput}
+              onChangeText={onDateTyped}
             />
             <TouchableOpacity
               style={s.calendarToggle}
@@ -549,7 +404,7 @@ export default function MeetingSchedulerScreen() {
               <TouchableOpacity
                 key={sug}
                 style={[s.chip, dateInput === sug && s.chipActive]}
-                onPress={() => applySuggestion(sug)}
+                onPress={() => onDateTyped(sug)}
               >
                 <Text style={[s.chipText, dateInput === sug && s.chipTextActive]}>{sug}</Text>
               </TouchableOpacity>
@@ -579,21 +434,9 @@ export default function MeetingSchedulerScreen() {
         {/* ── Calendar Picker ─────────────────────────────── */}
         {showCalendar && (
           <View style={s.section}>
-            <MiniCalendar
-              selected={parsedDate}
-              onSelect={(d) => {
-                setParsedDate(d);
-                setDateInput(formatDateTime(d));
-              }}
-            />
+            <MiniCalendar selected={parsedDate} onSelect={onDatePicked} />
             {parsedDate && (
-              <TimePicker
-                date={parsedDate}
-                onChange={(d) => {
-                  setParsedDate(d);
-                  setDateInput(formatDateTime(d));
-                }}
-              />
+              <TimePicker date={parsedDate} onChange={onDatePicked} />
             )}
           </View>
         )}

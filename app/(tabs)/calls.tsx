@@ -41,7 +41,7 @@ function fmtDuration(sec: number): string {
   return m ? `${m}:${String(s).padStart(2, '0')}` : `${s}s`;
 }
 
-const dirLabel = (d: CallLogEntry['direction']) => d === 'missed' ? 'Missed' : d === 'incoming' ? 'Incoming' : 'Outgoing';
+const dirLabel = (d: CallLogEntry['direction']) => d === 'missed' ? 'Missed' : d === 'declined' ? 'Declined' : d === 'incoming' ? 'Incoming' : 'Outgoing';
 
 type CallGroup = {
   key: string;
@@ -167,7 +167,7 @@ export default function CallsScreen() {
   const DirArrow = ({ d, size = 15 }: { d: CallLogEntry['direction']; size?: number }) => (
     <Ionicons
       name="arrow-up-outline" size={size}
-      color={d === 'missed' ? colors.danger : colors.online}
+      color={d === 'missed' ? colors.danger : d === 'declined' ? colors.textDim : colors.online}
       style={{ transform: [{ rotate: d === 'outgoing' ? '45deg' : '-135deg' }] }}
     />
   );

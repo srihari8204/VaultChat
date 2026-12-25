@@ -1,7 +1,7 @@
 // app/finance/ledger/update.tsx — Manual amount update (no gateway).
 // User enters what they received; remaining auto-computes but stays editable.
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { FIN } from '../../../constants/financeTheme';
@@ -9,6 +9,7 @@ import { FinHeader, Label, Field, Btn, Card, RowLine } from '../../../components
 import { formatINR, fmtDateTime, num } from '../../../utils/financeFormat';
 import { getLedger, addLedgerUpdate, type LedgerEntry } from '../../../db/ledger';
 import { round2 } from '../../../utils/interest';
+import { friendlyError } from '../../../lib/friendlyError';
 
 import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function UpdateAmount() {
@@ -19,6 +20,8 @@ export default function UpdateAmount() {
   const [remaining, setRemaining] = useState('');
   const [note, setNote] = useState('');
   const [touchedRemaining, setTouchedRemaining] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
 
   const load = useCallback(() => { if (id) getLedger(id).then(setE); }, [id]);
   useEffect(load, [load]);
@@ -34,13 +37,18 @@ export default function UpdateAmount() {
   if (!e) return <View style={s.screen}><FinHeader title="Update Amount" /></View>;
 
   const onSave = async () => {
+    if (saving.current) return;
     const rec = num(received), rem = num(remaining);
     if (!(rec > 0)) return Alert.alert('Received', 'Enter the amount received (greater than 0).');
     if (!(rem >= 0)) return Alert.alert('Remaining', 'Enter a valid remaining amount.');
+    saving.current = true; setBusy(true);
     try {
       await addLedgerUpdate(e.id, rec, rem, note.trim() || null);
-      router.back();
-    } catch (err: any) { Alert.alert('Could not save', err?.message ?? 'Try again'); }
+      router.back();   // stays locked: the screen is closing, a late tap must not record it again
+    } catch (err) {
+      saving.current = false; setBusy(false);
+      Alert.alert('Could not save', friendlyError(err, "Couldn't save this update. Please try again."));
+    }
   };
 
   return (
@@ -67,7 +75,7 @@ export default function UpdateAmount() {
           <Text style={s.hint}>This update is timestamped and added to the ledger timeline automatically.</Text>
 
           <View style={{ marginTop: 18 }}>
-            <Btn label="Save Update" icon="checkmark" onPress={onSave} wide />
+            <Btn label="Save Update" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
           <View style={{ height: 30 }} />
         </ScrollView>

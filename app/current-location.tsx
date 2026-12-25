@@ -5,15 +5,24 @@
 import { Ionicons } from '@expo/vector-icons';
 import React, { useState , useMemo} from 'react';
 import {
-  View, Text, StyleSheet, TouchableOpacity, Alert, Platform, ActivityIndicator,
+  View, Text, StyleSheet, TouchableOpacity, Alert, Platform, ActivityIndicator, Linking,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
 import * as Location from 'expo-location';
 import { sendMessage } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
 
 // const RED = '#EF4444';
+
+// A GPS fix can take forever (indoors, GPS off): give a fresh one 10 s, then
+// settle for the last known position. null = no position at all.
+async function currentPosition(accuracy: Location.Accuracy): Promise<Location.LocationObject | null> {
+  const fresh = Location.getCurrentPositionAsync({ accuracy }).catch(() => null);
+  const timeout = new Promise<null>(r => setTimeout(() => r(null), 10000));
+  return (await Promise.race([fresh, timeout])) ?? (await Location.getLastKnownPositionAsync().catch(() => null));
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -30,37 +39,54 @@ export default function CurrentLocationScreen() {
   const [loading, setLoading] = useState(false);
   const [, setShared] = useState(false);
   const [address, setAddress] = useState('');
+  // Why the last attempt found nothing: permission refused, or no GPS fix.
+  const [locError, setLocError] = useState<null | 'denied' | 'gps'>(null);
 
   const getLocation = async () => {
     setLoading(true);
+    setLocError(null);
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') {
-        Alert.alert('Permission Denied', 'Location permission is required');
-        setLoading(false);
-        return;
-      }
+      if (status !== 'granted') { setLocError('denied'); return; }
 
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const loc = await currentPosition(Location.Accuracy.High);
+      if (!loc) { setLocError('gps'); return; }
       setLocation(loc);
 
-      // Reverse geocode for address
-      try {
-        const [geo] = await Location.reverseGeocodeAsync({
-          latitude: loc.coords.latitude,
-          longitude: loc.coords.longitude,
-        });
+      // Reverse geocode for address. Not awaited: the lookup can be slow and
+      // the coordinates are already on screen.
+      Location.reverseGeocodeAsync({
+        latitude: loc.coords.latitude,
+        longitude: loc.coords.longitude,
+      }).then(([geo]) => {
         if (geo) {
           setAddress([geo.street, geo.city, geo.region, geo.country].filter(Boolean).join(', '));
         }
-      } catch {
+      }).catch(() => {
         setAddress(`${loc.coords.latitude.toFixed(6)}, ${loc.coords.longitude.toFixed(6)}`);
-      }
-    } catch (e: any) {
-      Alert.alert('Error', e.message ?? 'Failed to get location');
+      });
+    } catch {
+      setLocError('gps');
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
+
+  // Shown under whichever button started the attempt; that button is the retry.
+  const errorBox = locError ? (
+    <View style={s.errBox}>
+      <Text style={s.errTxt}>
+        {locError === 'denied'
+          ? 'Location permission is off. Allow location access for VaultChat, then try again.'
+          : "Couldn't get your location. Check that GPS / Location is turned on, then try again."}
+      </Text>
+      {locError === 'denied' && (
+        <TouchableOpacity onPress={() => Linking.openSettings()} hitSlop={8}>
+          <Text style={s.errLink}>Open settings</Text>
+        </TouchableOpacity>
+      )}
+    </View>
+  ) : null;
 
   const shareLocation = async () => {
     if (!location || !chatId) {
@@ -84,7 +110,7 @@ export default function CurrentLocationScreen() {
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
-      Alert.alert('Error', e.message ?? 'Failed to share location');
+      Alert.alert('Could not share', friendlyError(e, "Couldn't send your location."));
     }
   };
 
@@ -116,10 +142,11 @@ export default function CurrentLocationScreen() {
               ) : (
                 <>
                   <Ionicons name="location" size={18} color="#FFF" />
-                  <Text style={[s.getBtnTxt, { marginLeft: 8 }]}>Get My Location</Text>
+                  <Text style={[s.getBtnTxt, { marginLeft: 8 }]}>{locError ? 'Try Again' : 'Get My Location'}</Text>
                 </>
               )}
             </TouchableOpacity>
+            {errorBox}
             <View style={s.infoCard}>
               <Text style={s.infoIcon}>{'\uD83D\uDD12'}</Text>
               <Text style={s.infoTxt}>A one-time pin — not live tracking. Only shared with this chat.</Text>
@@ -159,10 +186,13 @@ export default function CurrentLocationScreen() {
               <Text style={s.noChat}>Open from a chat to share location</Text>
             )}
 
-            <TouchableOpacity style={s.refreshBtn} onPress={getLocation}>
-              <Ionicons name="refresh" size={16} color={colors.textDim} />
+            <TouchableOpacity style={s.refreshBtn} onPress={getLocation} disabled={loading}>
+              {loading
+                ? <ActivityIndicator size="small" color={colors.textDim} />
+                : <Ionicons name="refresh" size={16} color={colors.textDim} />}
               <Text style={[s.refreshBtnTxt, { marginLeft: 6 }]}>Refresh Location</Text>
             </TouchableOpacity>
+            {errorBox}
           </>
         )}
       </View>
@@ -185,6 +215,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   getBtn: { backgroundColor: c.purple, borderRadius: 16, paddingVertical: 16, paddingHorizontal: 40, marginBottom: 24, width: '100%', flexDirection: 'row', justifyContent: 'center', alignItems: 'center' },
   getBtnTxt: { color: '#FFF', fontSize: 17, fontWeight: '700' },
+
+  errBox: { width: '100%', marginBottom: 16, marginTop: 12, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: c.danger + '55', backgroundColor: c.danger + '14', gap: 8 },
+  errTxt: { color: c.text, fontSize: 13, lineHeight: 18 },
+  errLink: { color: c.primary, fontSize: 14, fontWeight: '700' },
 
   infoCard: { flexDirection: 'row', gap: 10, backgroundColor: c.primary + '10', borderRadius: 12, padding: 14, borderWidth: 1, borderColor: c.primary + '30', width: '100%' },
   infoIcon: { fontSize: 18 },

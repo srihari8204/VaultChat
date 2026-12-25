@@ -7,9 +7,10 @@ import { brandAlpha } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
-import { Stack, useRouter } from 'expo-router';
-import React, { useEffect, useRef, useState , useMemo} from 'react';
+import { Stack, useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Animated,
   Platform,
@@ -27,20 +28,24 @@ import { getSettings, updateSettings, listTrustedContacts } from '../lib/chatSer
 import { getSecurityOverview } from '../lib/security';
 import { hasPIN } from './(constants)/authService';
 import { E2EE_ENABLED } from '../constants/flags';
+import { isMfaEnabled } from '../lib/mfa';
+import { isVaultSetup } from '../services/security/duressVault';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 
 const TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 44;
-const STORAGE_KEY = 'vc_privacy_settings';
+// v2: holds only what was really read from (or saved to) the actual settings,
+// kept as the last known value for when a request fails. v1 also stored rows
+// that had merely been tapped, so it is not read any more.
+const STORAGE_KEY = 'vc_privacy_settings_v2';
 
 type PrivacyLevel = 'everyone' | 'contacts' | 'nobody';
 
 interface PrivacySettings {
-  faceLock: boolean;
   pinSet: boolean;
   duressPin: boolean;
-  screenshotProtection: boolean;
   biometricLock: boolean;
-  twoFactorAuth: boolean;
   trustedContacts: boolean;
   lastSeenHidden: boolean;
   readReceiptsOff: boolean;
@@ -52,12 +57,9 @@ interface PrivacySettings {
 }
 
 const DEFAULT_SETTINGS: PrivacySettings = {
-  faceLock: false,
   pinSet: false,
   duressPin: false,
-  screenshotProtection: true,
   biometricLock: false,
-  twoFactorAuth: false,
   trustedContacts: false,
   lastSeenHidden: false,
   readReceiptsOff: false,
@@ -68,25 +70,32 @@ const DEFAULT_SETTINGS: PrivacySettings = {
   blockedCount: 0,
 };
 
+type FeatureKey = 'pinSet' | 'duressPin' | 'biometricLock' | 'trustedContacts' | 'lastSeenHidden' | 'readReceiptsOff';
+// The two rows that are switched right here (saved to the server).
+type ToggleKey = 'lastSeenHidden' | 'readReceiptsOff';
+
 interface FeatureItem {
-  key: keyof PrivacySettings;
+  key: FeatureKey;
   label: string;
-  alwaysOn?: boolean;
   points: number;
-  suggestion?: string;
+  suggestion: string;
+  /** Screen that owns the setting, for rows that cannot be switched from here. */
+  route?: string;
 }
 
+// Every row mirrors a setting that really exists and is read on load, so a row
+// is ticked (and scores) only when that setting is on. The rows this list used
+// to have with nothing behind them — Face Lock, Screenshot Protection, 2FA —
+// are gone: tapping them only flipped a local flag and raised the score.
+// Points add up to 100 together with E2E_POINTS.
+const E2E_POINTS = 10;
 const FEATURES: FeatureItem[] = [
-  { key: 'screenshotProtection', label: 'E2E Encryption', alwaysOn: true, points: 10 },
-  { key: 'faceLock', label: 'Face Lock', points: 10, suggestion: 'Enable Face Lock in Settings for biometric protection.' },
-  { key: 'pinSet', label: 'PIN Set', points: 10, suggestion: 'Set a PIN to add a second layer of security.' },
-  { key: 'duressPin', label: 'Duress PIN Configured', points: 10, suggestion: 'Set a duress PIN that wipes data if entered under threat.' },
-  { key: 'screenshotProtection', label: 'Screenshot Protection', points: 10, suggestion: 'Screenshot protection is already enabled by default.' },
-  { key: 'biometricLock', label: 'Biometric Lock', points: 10, suggestion: 'Enable biometric lock for quick secure access.' },
-  { key: 'twoFactorAuth', label: '2FA Enabled', points: 10, suggestion: 'Enable two-factor authentication for account recovery.' },
-  { key: 'trustedContacts', label: 'Trusted Contacts Set', points: 10, suggestion: 'Designate trusted contacts for account recovery.' },
-  { key: 'lastSeenHidden', label: 'Last Seen Hidden', points: 10, suggestion: 'Hide your last seen to protect your activity.' },
-  { key: 'readReceiptsOff', label: 'Read Receipts Off', points: 10, suggestion: 'Turn off read receipts for more privacy.' },
+  { key: 'pinSet', label: 'PIN Set', points: 15, suggestion: 'Set a PIN to add a second layer of security.' },
+  { key: 'duressPin', label: 'Duress PIN Configured', points: 15, suggestion: 'Set a duress PIN: entering it opens a decoy account instead of your real one. Nothing is deleted.', route: '/duresspin' },
+  { key: 'biometricLock', label: 'Biometric Lock', points: 15, suggestion: 'Turn on Device MFA in Settings to require your fingerprint, face or PIN at launch.', route: '/settings' },
+  { key: 'trustedContacts', label: 'Trusted Contacts Set', points: 15, suggestion: 'Add trusted contacts: the people who are alerted when you send an Emergency SOS.', route: '/trusted-contacts' },
+  { key: 'lastSeenHidden', label: 'Last Seen Hidden', points: 15, suggestion: 'Hide your last seen to protect your activity.' },
+  { key: 'readReceiptsOff', label: 'Read Receipts Off', points: 15, suggestion: 'Turn off read receipts for more privacy.' },
 ];
 
 
@@ -101,64 +110,78 @@ export default function PrivacyDashboardScreen() {
   const router = useRouter();
 
   const [settings, setSettings] = useState<PrivacySettings>(DEFAULT_SETTINGS);
-  const [, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [saving, setSaving] = useState<string | null>(null);
 
   const fadeIn = useRef(new Animated.Value(0)).current;
   const scoreAnim = useRef(new Animated.Value(0)).current;
+  const alive = useRef(true);
 
   useEffect(() => {
+    alive.current = true;
     Animated.timing(fadeIn, { toValue: 1, duration: 400, useNativeDriver: true }).start();
-    loadSettings();
+    return () => { alive.current = false; };
   }, [fadeIn]);
 
-  const loadSettings = async () => {
+  const persist = (v: PrivacySettings) => { AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(v)).catch(() => {}); };
+
+  const loadSettings = useCallback(async () => {
+    let failed: unknown = null;
     try {
-      const raw = await AsyncStorage.getItem(STORAGE_KEY);
       let local = DEFAULT_SETTINGS;
-      if (raw) local = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+      try {
+        const raw = await AsyncStorage.getItem(STORAGE_KEY);
+        if (raw) {
+          local = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+          if (alive.current) setSettings(local);   // last known values first, then refresh
+        }
+      } catch {}
       // Overlay REAL state so the score + checklist reflect reality, not local guesses.
-      const [bs, ov, pin, trusted] = await Promise.all([
-        getSettings().catch(() => null),
+      const [bs, ov, pin, duress, mfa, trusted] = await Promise.all([
+        getSettings().catch((e) => { failed = failed ?? e ?? true; return null; }),
         getSecurityOverview().catch(() => null),
         hasPIN().catch(() => false),
-        listTrustedContacts().catch(() => [] as any[]),
+        isVaultSetup().catch(() => false),
+        isMfaEnabled(),
+        listTrustedContacts().catch((e) => { failed = failed ?? e ?? true; return null; }),
       ]);
-      setSettings({
+      if (!alive.current) return;
+      const next: PrivacySettings = {
         ...local,
         pinSet: !!pin,
-        trustedContacts: (trusted?.length ?? 0) > 0,
+        duressPin: !!duress,
+        biometricLock: !!mfa,
+        // A request that failed keeps the last value really read — it does not mean "off".
+        trustedContacts: trusted ? trusted.length > 0 : local.trustedContacts,
         lastSeenHidden:  bs ? bs.lastSeenVisible === false : local.lastSeenHidden,
         readReceiptsOff: bs ? bs.readReceipts === false : local.readReceiptsOff,
         lastSeenPrivacy: bs ? (bs.lastSeenVisible ? 'everyone' : 'nobody') : local.lastSeenPrivacy,
         profilePhotoPrivacy: bs ? (bs.profilePhotoVisible ? 'everyone' : 'nobody') : local.profilePhotoPrivacy,
         blockedCount: ov ? ov.blockedContacts : local.blockedCount,
-      });
-    } catch {} finally {
-      setLoading(false);
+      };
+      setSettings(next);
+      setLoadErr(failed);
+      persist(next);
+    } finally {
+      if (alive.current) setRetrying(false);
     }
-  };
+  }, []);
 
-  const saveSettings = async (updated: PrivacySettings) => {
+  // Reload whenever the screen is shown again: several rows are changed on
+  // other screens (Duress PIN, Settings, Trusted contacts).
+  useFocusEffect(useCallback(() => { loadSettings(); }, [loadSettings]));
+
+  const saveSettings = (updated: PrivacySettings) => {
     setSettings(updated);
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
+    persist(updated);
   };
 
-  // Calculate score
-  const calculateScore = (): number => {
-    let score = 10; // E2E always on
-    if (settings.faceLock) score += 10;
-    if (settings.pinSet) score += 10;
-    if (settings.duressPin) score += 10;
-    if (settings.screenshotProtection) score += 10;
-    if (settings.biometricLock) score += 10;
-    if (settings.twoFactorAuth) score += 10;
-    if (settings.trustedContacts) score += 10;
-    if (settings.lastSeenHidden) score += 10;
-    if (settings.readReceiptsOff) score += 10;
-    return Math.min(score, 100);
-  };
-
-  const score = calculateScore();
+  // The score is the share of rows whose real setting is on — nothing else.
+  const score = Math.min(
+    (E2EE_ENABLED ? E2E_POINTS : 0) + FEATURES.reduce((n, f) => n + (settings[f.key] ? f.points : 0), 0),
+    100,
+  );
 
   useEffect(() => {
     Animated.timing(scoreAnim, { toValue: score, duration: 1200, useNativeDriver: false }).start();
@@ -170,32 +193,46 @@ export default function PrivacyDashboardScreen() {
     return colors.danger;
   };
 
-  const isFeatureEnabled = (f: FeatureItem): boolean => {
-    if (f.alwaysOn) return true;
-    return !!settings[f.key];
+  // Save one server-backed setting: show the new value at once, and put the old
+  // one back (with the reason) if the server did not take it.
+  const saveToServer = async (key: string, updated: PrivacySettings, patch: Parameters<typeof updateSettings>[0]) => {
+    if (saving) return;
+    const prev = settings;
+    setSettings(updated);
+    setSaving(key);
+    try {
+      await updateSettings(patch);
+      persist(updated);
+    } catch (e) {
+      setSettings(prev);
+      Alert.alert('Could not save', friendlyError(e, "Couldn't save that setting."));
+    } finally {
+      setSaving(null);
+    }
   };
 
-  const toggleFeature = (key: keyof PrivacySettings) => {
-    const updated = { ...settings, [key]: !settings[key] };
-    // Sync the backend-backed toggles for real (enforced server-side).
-    if (key === 'readReceiptsOff') updateSettings({ readReceipts: !updated.readReceiptsOff }).catch(() => {});
-    if (key === 'lastSeenHidden')  updateSettings({ lastSeenVisible: !updated.lastSeenHidden }).catch(() => {});
-    saveSettings(updated);
+  const toggleFeature = (key: ToggleKey) => {
+    const on = !settings[key];
+    if (key === 'readReceiptsOff') {
+      saveToServer(key, { ...settings, readReceiptsOff: on }, { readReceipts: !on });
+    } else {
+      saveToServer(key, { ...settings, lastSeenHidden: on, lastSeenPrivacy: on ? 'nobody' : 'everyone' }, { lastSeenVisible: !on });
+    }
   };
 
   const setPrivacyLevel = (key: 'lastSeenPrivacy' | 'profilePhotoPrivacy' | 'aboutPrivacy', value: PrivacyLevel) => {
     const updated = { ...settings, [key]: value };
     if (key === 'lastSeenPrivacy') {
       updated.lastSeenHidden = value === 'nobody';
-      updateSettings({ lastSeenVisible: value !== 'nobody' }).catch(() => {});
+      saveToServer(key, updated, { lastSeenVisible: value !== 'nobody' });
+    } else if (key === 'profilePhotoPrivacy') {
+      saveToServer(key, updated, { profilePhotoVisible: value !== 'nobody' });
+    } else {
+      saveSettings(updated);
     }
-    if (key === 'profilePhotoPrivacy') {
-      updateSettings({ profilePhotoVisible: value !== 'nobody' }).catch(() => {});
-    }
-    saveSettings(updated);
   };
 
-  const suggestions = FEATURES.filter(f => !isFeatureEnabled(f) && f.suggestion);
+  const suggestions = FEATURES.filter(f => !settings[f.key]);
 
   // ── Score Ring ──
   const renderScoreRing = () => {
@@ -247,17 +284,34 @@ export default function PrivacyDashboardScreen() {
   };
 
   // ── Feature Checklist ──
+  // A row is ticked only by the real setting. The two server-backed rows are
+  // switched here; the others open the screen that owns the setting.
   const renderChecklist = () => (
     <View style={s.section}>
       <Text style={s.sectionTitle}>Security Features</Text>
-      {FEATURES.map((f, i) => {
-        const enabled = isFeatureEnabled(f);
+      <View style={s.checkRow}>
+        <View style={[s.checkIcon, E2EE_ENABLED ? s.checkIconOn : s.checkIconOff]}>
+          <Ionicons name={E2EE_ENABLED ? 'checkmark' : 'close'} size={14} color={E2EE_ENABLED ? '#FFF' : colors.textDim} />
+        </View>
+        <Text style={[s.checkLabel, !E2EE_ENABLED && { color: colors.textDim }]}>E2E Encryption</Text>
+        {E2EE_ENABLED && (
+          <View style={s.alwaysBadge}>
+            <Text style={s.alwaysBadgeText}>Always On</Text>
+          </View>
+        )}
+      </View>
+      {FEATURES.map((f) => {
+        const enabled = !!settings[f.key];
+        const isToggle = f.key === 'lastSeenHidden' || f.key === 'readReceiptsOff';
         return (
           <TouchableOpacity
-            key={i}
+            key={f.key}
             style={s.checkRow}
-            onPress={() => !f.alwaysOn && toggleFeature(f.key)}
-            disabled={f.alwaysOn}
+            onPress={() => {
+              if (isToggle) toggleFeature(f.key as ToggleKey);
+              else if (f.route) router.push(f.route as any);
+            }}
+            disabled={(!isToggle && !f.route) || saving !== null}
           >
             <View style={[s.checkIcon, enabled ? s.checkIconOn : s.checkIconOff]}>
               <Ionicons
@@ -267,11 +321,9 @@ export default function PrivacyDashboardScreen() {
               />
             </View>
             <Text style={[s.checkLabel, !enabled && { color: colors.textDim }]}>{f.label}</Text>
-            {f.alwaysOn && (
-              <View style={s.alwaysBadge}>
-                <Text style={s.alwaysBadgeText}>Always On</Text>
-              </View>
-            )}
+            {saving === f.key
+              ? <ActivityIndicator size="small" color={colors.primary} />
+              : f.route ? <Ionicons name="chevron-forward" size={16} color={colors.textDim} /> : null}
           </TouchableOpacity>
         );
       })}
@@ -341,8 +393,9 @@ export default function PrivacyDashboardScreen() {
         </View>
       </View>
 
-      {/* Blocked contacts */}
-      <TouchableOpacity style={s.blockedRow} onPress={() => router.push('/blocked' as any)}>
+      {/* Blocked contacts — the list lives at the end of Settings. ('/blocked' is
+          the device-compromised lock screen, which has no way out.) */}
+      <TouchableOpacity style={s.blockedRow} onPress={() => router.push({ pathname: '/settings', params: { section: 'blocked' } } as any)}>
         <View style={s.privacyLeft}>
           <Ionicons name="ban" size={20} color={colors.danger} style={{ marginRight: 10 }} />
           <Text style={s.privacyLabel}>Blocked Contacts</Text>
@@ -394,6 +447,16 @@ export default function PrivacyDashboardScreen() {
 
         <ScrollView contentContainerStyle={{ paddingBottom: 60 }} showsVerticalScrollIndicator={false}>
           {renderScoreRing()}
+          {!!loadErr && (
+            <LoadError
+              compact
+              style={{ marginHorizontal: 16, marginTop: 12 }}
+              error={loadErr}
+              fallback="Couldn't load some of your settings."
+              onRetry={() => { setRetrying(true); loadSettings(); }}
+              retrying={retrying}
+            />
+          )}
           {renderChecklist()}
           {renderPrivacyControls()}
           {renderSuggestions()}

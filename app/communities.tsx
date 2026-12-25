@@ -12,9 +12,12 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import {
-  listCommunities, createCommunity, getCommunity, createCommunityGroup,
+  createCommunity, getCommunity, createCommunityGroup,
   type Community, type CommunityDetail,
 } from '../lib/chatService';
+import { api } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { readCache, writeCache } from '../lib/localCache';
 
 export default function CommunitiesScreen() {
@@ -25,6 +28,9 @@ export default function CommunitiesScreen() {
   const [list, setList] = useState<Community[]>([]);
   const [detail, setDetail] = useState<CommunityDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [detailError, setDetailError] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   // Single name/desc modal, reused for "new community" and "new group".
   const [modal, setModal] = useState<null | 'community' | 'group'>(null);
   const [name, setName] = useState('');
@@ -36,12 +42,22 @@ export default function CommunitiesScreen() {
     const cached = await readCache<Community[]>('communities');
     if (cached) { setList(cached); setLoading(false); }
     try {
-      const l = await listCommunities();
+      // Deliberately not chatService.listCommunities(): it catches every error
+      // and resolves [], so a failed request looked like "no communities" and
+      // the empty list was written over the good cached copy below.
+      const r = await api<{ communities: Community[] }>('/communities');
+      const l = r?.communities || [];
       setList(l);
+      setLoadError(null);
       writeCache('communities', l);
-    } catch { /* keep cached list for offline read */ }
+    } catch (e) { setLoadError(e); /* keep the cached list (and the cache) for offline read */ }
     finally { setLoading(false); }
   }, []);
+  const retryList = useCallback(async () => {
+    setRetrying(true);
+    await loadList();
+    setRetrying(false);
+  }, [loadList]);
   useFocusEffect(useCallback(() => { if (!detail) loadList(); }, [detail, loadList]));
 
   const openCommunity = useCallback(async (id: string) => {
@@ -52,12 +68,21 @@ export default function CommunitiesScreen() {
     try {
       const d = await getCommunity(id);
       setDetail(d);
+      setDetailError(null);
       writeCache('community:' + id, d);
-    } catch {
-      if (!cached) Alert.alert('Error', 'Could not open this community.');
+    } catch (e) {
+      // With a cached copy on screen, say it may be out of date; otherwise we
+      // are still on the list and an alert is the only place to report it.
+      if (cached) setDetailError(e);
+      else Alert.alert('Error', friendlyError(e, 'Could not open this community.'));
     }
     finally { setLoading(false); }
   }, []);
+  const retryDetail = useCallback(async (id: string) => {
+    setRetrying(true);
+    await openCommunity(id);
+    setRetrying(false);
+  }, [openCommunity]);
 
   const submitModal = useCallback(async () => {
     const n = name.trim();
@@ -74,7 +99,7 @@ export default function CommunitiesScreen() {
         setModal(null); setName('');
         await openCommunity(detail.id);
       }
-    } catch (e: any) { Alert.alert('Could not create', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Could not create', friendlyError(e, 'Please try again.')); }
     finally { setBusy(false); }
   }, [name, desc, modal, detail, busy, openCommunity, loadList]);
 
@@ -84,9 +109,13 @@ export default function CommunitiesScreen() {
       <View style={S.screen}>
         <Stack.Screen options={{ headerShown: false }} />
         <View style={S.header}>
-          <TouchableOpacity onPress={() => setDetail(null)} style={S.hBtn} hitSlop={8}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
+          <TouchableOpacity onPress={() => { setDetail(null); setDetailError(null); }} style={S.hBtn} hitSlop={8}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
           <Text style={S.hTitle} numberOfLines={1}>{detail.name}</Text>
         </View>
+
+        {detailError != null && (
+          <LoadError compact error={detailError} fallback="Couldn't refresh this community." onRetry={() => retryDetail(detail.id)} retrying={retrying} />
+        )}
 
         <FlatList
           data={detail.groups}
@@ -137,6 +166,8 @@ export default function CommunitiesScreen() {
 
       {loading ? (
         <View style={S.center}><ActivityIndicator color={colors.primary} size="large" /></View>
+      ) : list.length === 0 && loadError != null ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your communities." onRetry={retryList} retrying={retrying} />
       ) : list.length === 0 ? (
         <View style={S.center}>
           <Ionicons name="people-circle-outline" size={56} color={colors.textDim} />
@@ -149,6 +180,9 @@ export default function CommunitiesScreen() {
           data={list}
           keyExtractor={c => c.id}
           contentContainerStyle={{ paddingVertical: 6 }}
+          ListHeaderComponent={loadError != null
+            ? <LoadError compact error={loadError} fallback="Couldn't refresh your communities." onRetry={retryList} retrying={retrying} />
+            : null}
           renderItem={({ item: c }) => (
             <TouchableOpacity style={S.row} activeOpacity={0.7} onPress={() => openCommunity(c.id)}>
               <View style={S.commIconSm}><Ionicons name="people" size={22} color="#fff" /></View>

@@ -1,3 +1,4 @@
+import { friendlyError } from '../lib/friendlyError';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
@@ -71,7 +72,7 @@ function DashboardContent() {
       setOverview(fresh);
       writeCache('dashboard', fresh);
     }
-    catch (e: any) { if (!cached) setError(e?.message ?? 'Failed to load'); }
+    catch (e: any) { if (!cached) setError(friendlyError(e, 'Failed to load')); }
     finally { setLoading(false); }
   }, []);
 

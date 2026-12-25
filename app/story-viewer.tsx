@@ -21,8 +21,10 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  Easing,
   Image,
   Pressable,
+  ScrollView,
   StatusBar,
   StyleSheet,
   Text,
@@ -32,6 +34,7 @@ import {
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import {
   attachmentUrl,
   deleteStory,
@@ -47,7 +50,10 @@ import { putMediaKey, getMediaKey } from '../lib/mediaKeyStore';
 import { unwrapStoryKey } from '../lib/storyKeys';
 
 const IMAGE_DURATION_MS = 5_000;
+// A video story runs for its own length once that is known (VIDEO_DURATION_MS
+// until then), capped so one long clip cannot hold the viewer indefinitely.
 const VIDEO_DURATION_MS = 15_000;
+const MAX_VIDEO_DURATION_MS = 60_000;
 
 function useS() {
   const { colors } = useTheme();
@@ -65,10 +71,14 @@ export default function StoryViewerScreen() {
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [paused,     setPaused]     = useState(false);
   const [loaded,     setLoaded]     = useState(false);   // media actually rendered?
+  const [videoMs,    setVideoMs]    = useState<number | null>(null);   // active video's real length
   const [error,      setError]      = useState<string | null>(null);
 
   // Progress bar animation per active story. Re-runs on `index` change.
   const progress = useRef(new Animated.Value(0)).current;
+  // How far through the active story the bar has got (0–1), so releasing a
+  // press-and-hold carries on from there instead of starting the story again.
+  const progressAt = useRef(0);
 
   // ── Initial load ──────────────────────────────────────────
   useEffect(() => {
@@ -89,7 +99,7 @@ export default function StoryViewerScreen() {
         setEntry(match);
         setAuthHeader(tok ? `Bearer ${tok}` : null);
       } catch (e: any) {
-        if (!cancel) setError(e?.message ?? 'Failed to load');
+        if (!cancel) setError(friendlyError(e, "Couldn't load this story."));
       }
     })();
     return () => { cancel = true; };
@@ -140,6 +150,9 @@ export default function StoryViewerScreen() {
   // have no media to wait for, so they're ready immediately.
   useEffect(() => {
     setLoaded(current?.mediaType === 'text');
+    setVideoMs(null);
+    progressAt.current = 0;
+    progress.setValue(0);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id]);
 
@@ -164,20 +177,28 @@ export default function StoryViewerScreen() {
       markStoryViewed(current.id).catch(() => {});
     }
 
-    progress.setValue(0);
+    const total = current.mediaType === 'video'
+      ? Math.min(videoMs || VIDEO_DURATION_MS, MAX_VIDEO_DURATION_MS)
+      : IMAGE_DURATION_MS;
+    // Run only what is left of the story. Linear, so the fraction shown is the
+    // fraction of time elapsed and the remaining time below is exact.
     const anim = Animated.timing(progress, {
       toValue:  1,
-      duration: current.mediaType === 'video' ? VIDEO_DURATION_MS : IMAGE_DURATION_MS,
+      duration: total * (1 - progressAt.current),
+      easing:   Easing.linear,
       useNativeDriver: false,
     });
     anim.start(({ finished }) => {
       if (finished) advance(+1);
     });
-    return () => anim.stop();
-  // intentional: re-runs when *index* changes, on pause/resume, once loaded, or
-  // when the media source resolves (so mark-viewed sees a non-null mediaSrc).
+    // Remember where the bar stopped; the reset for a new story is the effect
+    // above, so a pause no longer sends it back to zero.
+    return () => progress.stopAnimation(v => { progressAt.current = v; });
+  // intentional: re-runs when *index* changes, on pause/resume, once loaded,
+  // when the media source resolves (so mark-viewed sees a non-null mediaSrc),
+  // or when the video reports its length.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, paused, loaded, mediaSrc]);
+  }, [current?.id, paused, loaded, mediaSrc, videoMs]);
 
   const close = useCallback(() => router.back(), [router]);
 
@@ -206,7 +227,7 @@ export default function StoryViewerScreen() {
       const v = await listStoryViews(current.id);
       setViewers(v);
     } catch (e: any) {
-      Alert.alert('Could not load viewers', e?.message ?? 'Try again');
+      Alert.alert('Could not load viewers', friendlyError(e, 'Please try again.'));
     }
   }, [current]);
   const closeViewers = useCallback(() => {
@@ -231,7 +252,7 @@ export default function StoryViewerScreen() {
               setEntry({ ...entry!, stories: next });
               setIndex(Math.min(index, next.length - 1));
             } catch (e: any) {
-              Alert.alert('Delete failed', e?.message ?? 'Try again');
+              Alert.alert('Delete failed', friendlyError(e, "Couldn't delete this story. Please try again."));
             }
           }
         },
@@ -284,7 +305,10 @@ export default function StoryViewerScreen() {
             shouldPlay={!paused && loaded}
             isLooping={false}
             useNativeControls={false}
-            onLoad={() => setLoaded(true)}
+            onLoad={(st) => {
+              if (st.isLoaded && st.durationMillis) setVideoMs(st.durationMillis);
+              setLoaded(true);
+            }}
             onError={() => setLoaded(true)}
           />
         ) : (
@@ -375,26 +399,32 @@ export default function StoryViewerScreen() {
               <ActivityIndicator color="#fff" style={{ marginTop: 24 }} />
             ) : viewers.length === 0 ? (
               <Text style={S.viewersEmpty}>No one has viewed this yet.</Text>
-            ) : viewers.map(v => (
-              <View key={v.userId} style={S.viewerRow}>
-                <View style={S.viewerAvatar}>
-                  {v.photoURL && authHeader ? (
-                    <Image
-                      source={{ uri: attachmentUrl(v.photoURL), headers: { Authorization: authHeader } }}
-                      style={S.viewerAvatarImg}
-                    />
-                  ) : (
-                    <Text style={S.viewerAvatarTxt}>
-                      {(v.name ?? v.email ?? '?').trim()[0].toUpperCase()}
+            ) : (
+              // Scrolls inside the sheet's maxHeight — as a plain list, viewers
+              // past the first screenful were cut off and unreachable.
+              <ScrollView>
+                {viewers.map(v => (
+                  <View key={v.userId} style={S.viewerRow}>
+                    <View style={S.viewerAvatar}>
+                      {v.photoURL && authHeader ? (
+                        <Image
+                          source={{ uri: attachmentUrl(v.photoURL), headers: { Authorization: authHeader } }}
+                          style={S.viewerAvatarImg}
+                        />
+                      ) : (
+                        <Text style={S.viewerAvatarTxt}>
+                          {(v.name?.trim() || v.email?.trim() || '?')[0].toUpperCase()}
+                        </Text>
+                      )}
+                    </View>
+                    <Text style={S.viewerName} numberOfLines={1}>
+                      {v.name?.trim() || v.email?.trim() || v.userId.slice(0, 8)}
                     </Text>
-                  )}
-                </View>
-                <Text style={S.viewerName} numberOfLines={1}>
-                  {v.name ?? v.email ?? v.userId.slice(0, 8)}
-                </Text>
-                <Text style={S.viewerWhen}>{formatAgo(v.viewedAt)}</Text>
-              </View>
-            ))}
+                    <Text style={S.viewerWhen}>{formatAgo(v.viewedAt)}</Text>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
           </Pressable>
         </Pressable>
       )}

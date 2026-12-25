@@ -5,6 +5,7 @@
 // it into a chat as a file attachment. Recent docs are the real PDFs produced on
 // this device. No fake OCR, no fabricated "AES-256" claim, no simulated progress.
 
+import { friendlyError } from '../lib/friendlyError';
 import { Ionicons } from '@expo/vector-icons';
 import { brandAlpha } from '../constants/theme';
 import * as ImagePicker from 'expo-image-picker';
@@ -85,7 +86,7 @@ function DocScannerContent() {
         setStep('type');
       }
     } catch (e: any) {
-      Alert.alert('Scanner unavailable', e?.message ?? 'The document scanner needs Google Play Services.');
+      Alert.alert('Scanner unavailable', friendlyError(e, 'The document scanner needs Google Play Services.'));
     }
   };
 
@@ -147,7 +148,7 @@ function DocScannerContent() {
       setProcessingProgress(100);
       setStep('preview');
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not build the PDF.');
+      Alert.alert('Error', friendlyError(e, 'Could not build the PDF.'));
       setStep('type');
     }
   };
@@ -166,7 +167,7 @@ function DocScannerContent() {
       Alert.alert('Sent', 'Document sent to the chat.');
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not send', e?.message ?? 'Try again');
+      Alert.alert('Could not send', friendlyError(e, 'Try again'));
     } finally { setBusy(false); }
   };
 

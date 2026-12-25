@@ -145,13 +145,14 @@ export async function uploadCloudBackup(): Promise<{ messageCount: number; sizeB
     if (!put.ok) throw new Error(`backup upload failed (${put.status})`);
     await api('/user/backup/commit', { method: 'POST', json: { key: presign.key, sizeBytes, messageCount } });
   } else {
-    await api('/user/backup', { method: 'PUT', json: { blob, sizeBytes, messageCount } });
+    // The whole backup rides in this request — give it far longer than the default.
+    await api('/user/backup', { method: 'PUT', json: { blob, sizeBytes, messageCount }, timeoutMs: 300_000 });
   }
   return { messageCount, sizeBytes };
 }
 
 export async function restoreCloudBackup(): Promise<number> {
-  const r = await api<{ mode?: string; downloadUrl?: string; blob?: string }>('/user/backup');
+  const r = await api<{ mode?: string; downloadUrl?: string; blob?: string }>('/user/backup', { timeoutMs: 300_000 });
   let blob = r?.blob;
   if (r?.mode === 'object' && r.downloadUrl) {
     const resp = await fetch(r.downloadUrl);

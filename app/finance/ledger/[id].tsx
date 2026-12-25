@@ -9,18 +9,9 @@ import { FinHeader, Card, HeroCard, RowLine, Pill } from '../../../components/fi
 import { formatINR, fmtDate, fmtDateTime, PERIOD_LABEL } from '../../../utils/financeFormat';
 import { getLedger, deleteLedger, type LedgerEntry } from '../../../db/ledger';
 import { listTimeline, type TimelineRow } from '../../../db/financeTimeline';
-import { simpleInterest, compoundInterest, round2 } from '../../../utils/interest';
-import { periodRateToAnnualPct } from '../../../utils/finance';
+import { ledgerInterest, ledgerStatus } from '../../../components/finance/calc';
 import { sharePdf, pdfDocument, kvTable } from '../../../utils/financeIO';
-
-function computeInterest(e: LedgerEntry) {
-  const annual = periodRateToAnnualPct(e.rate, e.rate_mode, e.period);
-  const years = e.end_date ? Math.max(0, (e.end_date - e.start_date) / 31536000000) : 1;
-  const res = e.interest_type === 'simple'
-    ? simpleInterest(e.principal, annual, years)
-    : compoundInterest(e.principal, annual, years, 1);
-  return { interest: round2(res.interest), total: round2(res.total), years, annual };
-}
+import { friendlyError } from '../../../lib/friendlyError';
 
 export default function LedgerDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
@@ -37,8 +28,8 @@ export default function LedgerDetail() {
 
   if (!e) return <View style={s.screen}><FinHeader title="Ledger" /></View>;
 
-  const c = computeInterest(e);
-  const sc = STATUS_COLORS[e.status];
+  const c = ledgerInterest(e);
+  const sc = STATUS_COLORS[ledgerStatus(e)];
   const lent = e.direction === 'lend';
 
   const onShare = async () => {
@@ -54,7 +45,7 @@ export default function LedgerDetail() {
       { k: 'Start date', v: fmtDate(e.start_date) },
       { k: 'End date', v: e.end_date ? fmtDate(e.end_date) : '—' },
     ]));
-    try { await sharePdf(html, `ledger-${e.name}`); } catch (err: any) { Alert.alert('Share failed', err?.message ?? 'Try again'); }
+    try { await sharePdf(html, `ledger-${e.name}`); } catch (err) { Alert.alert('Share failed', friendlyError(err, "Couldn't create the PDF. Please try again.")); }
   };
 
   const onDelete = () => Alert.alert('Delete ledger?', `Delete ${e.name}? This cannot be undone here.`, [

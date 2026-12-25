@@ -2,14 +2,17 @@ package com.vaultchat.app.calls
 
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
 import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.BaseActivityEventListener
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.google.firebase.messaging.FirebaseMessaging
 
 /**
@@ -29,6 +32,33 @@ import com.google.firebase.messaging.FirebaseMessaging
 class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     override fun getName() = "VaultCalls"
+
+    // A message notification tapped while the app is already running arrives as
+    // onNewIntent, and React Native does not call setIntent() for it — so the
+    // activity kept its original launch intent, getInitialCallIntent() saw
+    // nothing and the tap only brought the app forward. Adopt the new intent
+    // and tell JS to read it.
+    private val tapListener = object : BaseActivityEventListener() {
+        override fun onNewIntent(intent: Intent) = onTapIntent(intent)
+    }
+
+    private fun onTapIntent(intent: Intent) {
+        if (intent.getStringExtra("vc_action") != "open_chat") return
+        reactApplicationContext.currentActivity?.intent = intent
+        try {
+            if (reactApplicationContext.hasActiveReactInstance()) {
+                reactApplicationContext
+                    .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    .emit("vc_notification_tap", null)
+            }
+        } catch (_: Throwable) { /* JS also re-reads the intent on resume */ }
+    }
+
+    init { reactContext.addActivityEventListener(tapListener) }
+
+    // Required on modules that emit events, or RN warns on every emit.
+    @ReactMethod fun addListener(eventName: String) {}
+    @ReactMethod fun removeListeners(count: Int) {}
 
     // ── Device-default ringtone for the in-app incoming-call screen ──
     private var ringtone: Ringtone? = null
@@ -72,6 +102,24 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
         // "missed call" for a call we actually answered.
         reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
             .edit().remove("ring_callId").apply()
+    }
+
+    /**
+     * JS started (or stopped) ringing in its own incoming-call screen. While it
+     * is, VaultCallMessagingService must not ring a second time on top of it.
+     * The marker expires by itself so a crashed screen can never mute later calls.
+     */
+    @ReactMethod
+    fun setInAppRinging(active: Boolean) {
+        val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
+        if (active) {
+            prefs.edit().putLong("inapp_ring_until", System.currentTimeMillis() + 60_000L).apply()
+            // The push may have beaten the socket: take its ring down too.
+            (reactApplicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+                .cancel(VaultCallMessagingService.INCOMING_NOTIF_ID)
+        } else {
+            prefs.edit().remove("inapp_ring_until").apply()
+        }
     }
 
     @ReactMethod

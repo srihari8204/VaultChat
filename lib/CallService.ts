@@ -68,6 +68,14 @@ export function dismissIncomingNotification(): void {
   try { VaultCalls.dismissIncoming(); } catch {}
 }
 
+/** Tell the native push service that the in-app ringing screen is (or is no
+ *  longer) up, so it does not ring a second time on top of it. A no-op on
+ *  builds whose native module predates the method. */
+export function setInAppRinging(active: boolean): void {
+  if (!has()) return;
+  try { VaultCalls.setInAppRinging?.(active); } catch {}
+}
+
 /** Ring the callee (sends the high-priority data push from the backend).
  *  Doorbell only (F6): the SDP never rides in the push — it carries the
  *  DTLS-SRTP fingerprint and the callee gets it over the socket anyway. */

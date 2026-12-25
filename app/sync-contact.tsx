@@ -14,6 +14,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
 import {
   createSyncCode, getSyncStatus, verifySyncCode, createDirectChat,
   type SyncInitiator,
@@ -63,8 +64,11 @@ export default function SyncContactScreen() {
           setPhase('done');
           setSynced({ userId: '', displayName: 'Contact synced!', email: null, phoneNumber: null });
         }
-      } catch {
-        // 404/410 → code gone/expired
+      } catch (e: any) {
+        // Only 404/410 mean the code is gone/expired. Anything else (offline,
+        // timeout, 5xx) says nothing about the code, which is still valid on
+        // the server — keep showing it and try again on the next tick.
+        if (e?.status !== 404 && e?.status !== 410) return;
         if (pollRef.current) clearInterval(pollRef.current);
         setPhase('idle'); setMyCode('');
       }
@@ -79,7 +83,7 @@ export default function SyncContactScreen() {
     try {
       const { code } = await createSyncCode();
       setMyCode(code); setTimeLeft(300); setPhase('waiting');
-    } catch (e: any) { setErrMsg(e?.message || 'Failed to generate code'); setPhase('error'); }
+    } catch (e: any) { setErrMsg(friendlyError(e, "Couldn't generate a code. Please try again.")); setPhase('error'); }
   };
 
   const verify = async () => {
@@ -88,7 +92,7 @@ export default function SyncContactScreen() {
     try {
       const { initiator } = await verifySyncCode(enterCode);
       setSynced(initiator); setPhase('done');
-    } catch (e: any) { setErrMsg(e?.message || 'Verification failed'); setPhase('error'); }
+    } catch (e: any) { setErrMsg(friendlyError(e, "Couldn't verify that code. Please try again.")); setPhase('error'); }
   };
 
   const copyCode = async () => { await copyAndAutoClear(myCode); Alert.alert('Copied', 'Code copied to clipboard'); };
@@ -104,7 +108,7 @@ export default function SyncContactScreen() {
     try {
       const { id } = await createDirectChat({ userId: synced.userId });
       router.replace({ pathname: '/chat', params: { id, peerName: synced.displayName ?? '' } } as any);
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not start chat'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not start the chat.')); }
   };
 
   // Done screen

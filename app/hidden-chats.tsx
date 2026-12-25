@@ -28,6 +28,8 @@ import {
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   attachmentUrl,
   listChats,
@@ -98,7 +100,7 @@ function PinGate({
         setError(`Incorrect PIN. ${MAX_ATTEMPTS - next} attempts left.`);
       }
     } catch (e: any) {
-      setError(e?.message ?? 'Verification failed');
+      setError(friendlyError(e, "Couldn't verify your PIN. Please try again."));
     } finally {
       setBusy(false);
     }
@@ -150,7 +152,7 @@ function HiddenList({ router }: { router: any }) {
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
-  const [error,      setError]      = useState<string | null>(null);
+  const [loadError,  setLoadError]  = useState<unknown>(null);
 
   const load = useCallback(async () => {
     try {
@@ -160,9 +162,10 @@ function HiddenList({ router }: { router: any }) {
       ]);
       setRows(list);
       setAuthHeader(tok ? `Bearer ${tok}` : null);
-      setError(null);
-    } catch (e: any) {
-      setError(e?.message ?? 'Failed to load');
+      setLoadError(null);
+    } catch (e) {
+      // Rows from an earlier load stay on screen; only the error is recorded.
+      setLoadError(e);
     }
   }, []);
 
@@ -192,7 +195,7 @@ function HiddenList({ router }: { router: any }) {
               await setHidden(c.id, false);
               setRows(prev => prev.filter(r => r.id !== c.id));
             } catch (e: any) {
-              Alert.alert('Failed', e?.message ?? 'Try again');
+              Alert.alert('Failed', friendlyError(e, "Couldn't unhide this chat. Please try again."));
             }
           }
         },
@@ -213,9 +216,13 @@ function HiddenList({ router }: { router: any }) {
         <Text style={S.title}>Hidden chats</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {loadError != null && rows.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your hidden chats." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && loadError != null ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your hidden chats." onRetry={onRefresh} retrying={refreshing} />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>Nothing hidden</Text>
           <Text style={S.emptySub}>

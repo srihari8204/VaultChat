@@ -1,17 +1,19 @@
 // app/finance/interest.tsx — Interest Calculator (simple/compound, %/₹, by
 // dates or duration). Saves to on-device history; result exports to PDF.
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN } from '../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDate, num } from '../../utils/financeFormat';
-import { simpleInterest, compoundInterest, round2, formatINR, type InterestType } from '../../utils/interest';
+import { round2, formatINR, type InterestType } from '../../utils/interest';
 import { periodRateToAnnualPct, type LedgerPeriod } from '../../utils/finance';
+import { interestFor } from '../../components/finance/calc';
 import { insertInterest } from '../../db/interestHistory';
 import { sharePdf, pdfDocument, kvTable } from '../../utils/financeIO';
+import { useDatePicker } from '../../components/ui/DatePicker';
+import { friendlyError } from '../../lib/friendlyError';
 
 import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 export default function InterestCalc() {
@@ -26,10 +28,15 @@ export default function InterestCalc() {
   const [to, setTo] = useState<number>(Date.now());
   const [durY, setDurY] = useState(''); const [durM, setDurM] = useState(''); const [durD, setDurD] = useState('');
   const [res, setRes] = useState<{ interest: number; total: number; years: number } | null>(null);
+  const picker = useDatePicker();
+  const lastSaved = useRef('');
 
   const pick = (which: 'from' | 'to') => {
-    const cur = which === 'from' ? (from ?? Date.now()) : to;
-    DateTimePickerAndroid.open({ value: new Date(cur), mode: 'date', onChange: (_e, d) => { if (d) which === 'from' ? setFrom(d.getTime()) : setTo(d.getTime()); } });
+    picker.open({
+      value: which === 'from' ? (from ?? Date.now()) : to, mode: 'date',
+      title: which === 'from' ? 'From Date' : 'To Date',
+      onPick: (d) => { if (which === 'from') setFrom(d.getTime()); else setTo(d.getTime()); },
+    });
   };
 
   const onCalc = async () => {
@@ -46,13 +53,16 @@ export default function InterestCalc() {
       if (!(years > 0)) return Alert.alert('Duration', 'Enter a duration greater than 0.');
     }
     const annual = periodRateToAnnualPct(R, rateMode, period);
-    const r = type === 'simple' ? simpleInterest(P, annual, years) : compoundInterest(P, annual, years, 1);
+    const r = interestFor(type, P, annual, years);
     const out = { interest: round2(r.interest), total: round2(r.total), years };
     setRes(out);
-    if (me) {
+    // A double-tap (or Calculate again on the same inputs) must not add a second history row.
+    const sig = [type, P, R, rateMode, period, years].join('|');
+    if (me && sig !== lastSaved.current) {
+      lastSaved.current = sig;
       try {
         await insertInterest({ user_id: me.id, user_name: me.name, type, principal: P, rate: R, time_years: round2(years), frequency: type === 'compound' ? 1 : null, interest: out.interest, total_amount: out.total });
-      } catch {}
+      } catch { lastSaved.current = ''; }
     }
   };
 
@@ -68,7 +78,7 @@ export default function InterestCalc() {
       { k: 'Interest', v: formatINR(res.interest) },
       { k: 'Total payable', v: formatINR(res.total), tot: true },
     ]));
-    try { await sharePdf(html, 'interest'); } catch (e: any) { Alert.alert('Share failed', e?.message ?? 'Try again'); }
+    try { await sharePdf(html, 'interest'); } catch (e) { Alert.alert('Share failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
   };
 
   const monthly = res ? round2(res.interest / (res.years * 12 || 1)) : 0;
@@ -145,6 +155,7 @@ export default function InterestCalc() {
           <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardAvoid>
+      {picker.element}
     </View>
   );
 }

@@ -11,7 +11,7 @@
 
 import { brandAlpha } from '../constants/theme';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
-import React, { useCallback, useEffect, useState , useMemo} from 'react';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import { FlatList, StyleSheet, Text, TouchableOpacity, View, ActivityIndicator, Image } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
@@ -20,6 +20,7 @@ import { useTheme } from '../lib/theme';
 import { getChat, attachmentUrl, type ChatMember } from '../lib/chatService';
 import { getAccessToken } from '../lib/api';
 import { getSocket } from '../lib/socket';
+import { LoadError } from '../components/ui/LoadError';
 import { getCurrentUserAsync } from './(constants)/authService';
 
 type CallMode = 'voice' | 'video';
@@ -38,23 +39,35 @@ export default function GroupCallsScreen() {
   const [members, setMembers] = useState<ChatMember[]>([]);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const active = useRef(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const tok = await getAccessToken();
+      if (active.current) setAuthHeader(tok ? `Bearer ${tok}` : null);
+      const [chat, me] = await Promise.all([chatId ? getChat(chatId) : Promise.resolve(null as any), getCurrentUserAsync()]);
+      if (!active.current) return;
+      if (chat) setMembers(chat.members.filter((m: ChatMember) => !m.leftAt && m.userId !== me?.id));
+      setLoadError(null);
+    } catch (e) {
+      // Not "No other members to call" — we don't know who is in the group.
+      if (active.current) setLoadError(e);
+    } finally {
+      if (active.current) setLoading(false);
+    }
+  }, [chatId]);
 
   useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const tok = await getAccessToken();
-        if (active) setAuthHeader(tok ? `Bearer ${tok}` : null);
-        const [chat, me] = await Promise.all([chatId ? getChat(chatId) : Promise.resolve(null as any), getCurrentUserAsync()]);
-        if (active && chat) {
-          setMembers(chat.members.filter((m: ChatMember) => !m.leftAt && m.userId !== me?.id));
-        }
-      } catch { /* leaves empty */ } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => { active = false; };
-  }, [chatId]);
+    active.current = true;
+    load();
+    return () => { active.current = false; };
+  }, [load]);
+
+  // Until the roster has loaded there is nobody to ring: a group call started
+  // now would open with an empty member list.
+  const rosterUnknown = loading || (loadError != null && members.length === 0);
 
   const callMember = (m: ChatMember) => {
     router.push({
@@ -114,7 +127,7 @@ export default function GroupCallsScreen() {
         ))}
       </View>
 
-      <TouchableOpacity style={s.startBtn} activeOpacity={0.85} onPress={startGroupCall}>
+      <TouchableOpacity style={[s.startBtn, rosterUnknown && { opacity: 0.5 }]} activeOpacity={0.85} onPress={startGroupCall} disabled={rosterUnknown}>
         <Ionicons name={mode === 'video' ? 'videocam' : 'call'} size={20} color="#fff" />
         <Text style={s.startTxt}>Start {mode} group call</Text>
       </TouchableOpacity>
@@ -122,6 +135,8 @@ export default function GroupCallsScreen() {
 
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
+      ) : loadError != null && members.length === 0 ? (
+        <LoadError error={loadError} fallback="Couldn't load this group's members." onRetry={load} retrying={loading} />
       ) : (
         <FlatList
           data={members}

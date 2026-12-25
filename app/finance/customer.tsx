@@ -11,6 +11,7 @@ import { FinHeader, HeroCard, StatTile, Pill, EmptyState } from '../../component
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, fmtDate, inrShort, PERIOD_LABEL } from '../../utils/financeFormat';
 import { listLedger, type LedgerEntry } from '../../db/ledger';
+import { ledgerStatus } from '../../components/finance/calc';
 
 export default function CustomerProfile() {
   const { name } = useLocalSearchParams<{ name: string }>();
@@ -66,7 +67,7 @@ export default function CustomerProfile() {
         {rows.length === 0 ? (
           <EmptyState icon="person-outline" title="No ledgers" sub="This customer has no ledger entries." />
         ) : rows.map(e => {
-          const sc = STATUS_COLORS[e.status];
+          const sc = STATUS_COLORS[ledgerStatus(e)];
           const lent = e.direction === 'lend';
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}

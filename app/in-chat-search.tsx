@@ -22,6 +22,7 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { searchInChat, type InChatMessageHit } from '../lib/chatService';
 import { setPendingJump } from '../lib/chatJump';
+import { friendlyError } from '../lib/friendlyError';
 
 function useS() {
   const { colors } = useTheme();
@@ -55,7 +56,7 @@ export default function InChatSearchScreen() {
         const hits = await searchInChat(chatId, term, 80);
         if (seq === reqSeq.current) { setResults(hits); setError(null); }
       } catch (e: any) {
-        if (seq === reqSeq.current) { setError(e?.message ?? 'Search failed'); setResults([]); }
+        if (seq === reqSeq.current) { setError(friendlyError(e, 'Couldn’t search this chat.')); setResults([]); }
       } finally {
         if (seq === reqSeq.current) setLoading(false);
       }

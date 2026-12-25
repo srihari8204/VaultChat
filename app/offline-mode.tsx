@@ -1,7 +1,8 @@
-// app/offline-mode.tsx — Offline Mode Manager
-// Connection status, message queue, sync progress, cache management
+// app/offline-mode.tsx — Offline Mode
+// Connection status and the real outbox: the messages and media that are
+// waiting to be sent (lib/messageQueue, lib/mediaOutbox).
 
-import React, { useState, useEffect, useRef , useMemo} from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { StatusBar,
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
   Platform, Alert, ActivityIndicator, Animated,
@@ -13,36 +14,55 @@ import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import NetInfo from '@react-native-community/netinfo';
+import { flush as flushMessages, initQueue, on as onMessageQueue, type QueuedMessage } from '../lib/messageQueue';
+import { flush as flushMedia, on as onMediaOutbox, retryMedia, type MediaOutboxItem } from '../lib/mediaOutbox';
+import { getCachedChats } from '../lib/localDb';
 
 const TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 44;
 
+// Where the two outboxes keep their items. Neither module exports a "list
+// everything" call (only per-chat), so the keys are repeated here — keep them
+// in step with lib/messageQueue.ts and lib/mediaOutbox.ts.
+const TEXT_QUEUE_KEY = 'vc_msg_queue_v1';
+const MEDIA_QUEUE_KEY = 'vc_media_outbox_v1';
 
-const QUEUE_KEY = 'vc_offline_queue';
-
-type QueuedMessage = {
+type OutboxRow = {
   id: string;
   chatName: string;
-  preview: string;
-  timestamp: string;
-  status: 'pending' | 'sending' | 'failed';
+  // What is waiting. The message text itself is deliberately not shown: this
+  // screen sits outside any chat lock.
+  kind: string;
+  createdAt: number;
+  // The server refused it, so it is not retried until asked. Only media is
+  // parked this way; a refused text message leaves the queue and shows as
+  // "not sent" inside its chat.
+  failed: boolean;
 };
 
-function timeAgo(iso: string): string {
-  const diff = Date.now() - new Date(iso).getTime();
+const MEDIA_KIND: Record<string, string> = { image: 'Photo', video: 'Video', audio: 'Voice message', file: 'File' };
+
+function textKind(m: QueuedMessage): string {
+  if (m.op === 'edit') return 'Edit to a message';
+  if (m.op === 'delete') return 'Delete for everyone';
+  if (m.type === 'reaction') return 'Reaction';
+  return m.type === 'text' ? 'Text message' : 'Message';
+}
+
+async function readList(key: string): Promise<any[]> {
+  try {
+    const parsed = JSON.parse((await AsyncStorage.getItem(key)) || '[]');
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+
+function timeAgo(ts: number): string {
+  const diff = Date.now() - ts;
   const mins = Math.floor(diff / 60000);
   if (mins < 1) return 'Just now';
   if (mins < 60) return `${mins}m ago`;
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return `${hrs}h ago`;
   return `${Math.floor(hrs / 24)}d ago`;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return '0 B';
-  const k = 1024;
-  const sizes = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
 }
 
 function useS() {
@@ -56,70 +76,60 @@ export default function OfflineModeScreen() {
   const router = useRouter();
   const [isOnline, setIsOnline] = useState(true);
   const [connectionType, setConnectionType] = useState('wifi');
-  const [queue, setQueue] = useState<QueuedMessage[]>([]);
-  const [syncing, setSyncing] = useState(false);
-  const [syncProgress, setSyncProgress] = useState(0);
-  const [lastSync, setLastSync] = useState<string | null>(null);
-  const [cacheSize, setCacheSize] = useState(0);
+  const [queue, setQueue] = useState<OutboxRow[]>([]);
   const [retrying, setRetrying] = useState(false);
 
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const syncAnim = useRef(new Animated.Value(0)).current;
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+
+  const loadQueue = useCallback(async () => {
+    const [texts, media, chats] = await Promise.all([
+      readList(TEXT_QUEUE_KEY) as Promise<QueuedMessage[]>,
+      readList(MEDIA_QUEUE_KEY) as Promise<MediaOutboxItem[]>,
+      getCachedChats().catch(() => [] as any[]),
+    ]);
+    const names = new Map<string, string>(
+      chats.map((c: any) => [c.id, c.type === 'direct' ? (c.peerName || 'Direct chat') : (c.name || 'Group')]),
+    );
+    const rows: OutboxRow[] = [
+      ...texts.map(m => ({ id: m.tempId, chatName: names.get(m.chatId) || 'Chat', kind: textKind(m), createdAt: m.createdAt, failed: false })),
+      ...media.map(m => ({ id: m.tempId, chatName: names.get(m.chatId) || 'Chat', kind: MEDIA_KIND[m.type] || 'File', createdAt: m.createdAt, failed: m.state === 'failed' })),
+    ].sort((a, b) => a.createdAt - b.createdAt);
+    if (mounted.current) setQueue(rows);
+  }, []);
 
   useEffect(() => {
+    // The text outbox only starts its reconnect/periodic retry once this has
+    // run (a chat screen normally does it). Idempotent — and it makes the
+    // "Auto-retry" line below true from here too.
+    initQueue();
+    // Left behind by the earlier version of this screen, which seeded a demo queue.
+    AsyncStorage.multiRemove(['vc_offline_queue', 'vc_last_sync']).catch(() => {});
+
+    loadQueue();
+    const offs = [
+      onMessageQueue('pending', loadQueue), onMessageQueue('sent', loadQueue), onMessageQueue('failed', loadQueue),
+      onMediaOutbox('sent', loadQueue), onMediaOutbox('failed', loadQueue),
+    ];
+
     // Monitor connection
     const unsub = NetInfo.addEventListener(state => {
       setIsOnline(!!state.isConnected);
       setConnectionType(state.type || 'unknown');
-
-      // Auto-sync when coming back online
-      if (state.isConnected && queue.length > 0) {
-        // Don't auto-trigger, just update status
-      }
+      loadQueue();
     });
 
-    loadQueueAndCache();
-    Animated.loop(
+    const pulse = Animated.loop(
       Animated.sequence([
         Animated.timing(pulseAnim, { toValue: 0.4, duration: 1000, useNativeDriver: true }),
         Animated.timing(pulseAnim, { toValue: 1, duration: 1000, useNativeDriver: true }),
       ])
-    ).start();
+    );
+    pulse.start();
 
-    return () => unsub();
-  }, [queue.length, pulseAnim]);
-
-  const loadQueueAndCache = async () => {
-    try {
-      // Load queued messages
-      const raw = await AsyncStorage.getItem(QUEUE_KEY);
-      if (raw) {
-        setQueue(JSON.parse(raw));
-      } else {
-        // Seed demo queue for display
-        const demo: QueuedMessage[] = [
-          { id: '1', chatName: 'Alice Chen', preview: 'Hey, are you free tonight?', timestamp: new Date(Date.now() - 120000).toISOString(), status: 'pending' },
-          { id: '2', chatName: 'Dev Team', preview: 'Updated the PR, ready for review', timestamp: new Date(Date.now() - 300000).toISOString(), status: 'pending' },
-          { id: '3', chatName: 'Bob Martinez', preview: 'Thanks for the docs!', timestamp: new Date(Date.now() - 600000).toISOString(), status: 'failed' },
-        ];
-        setQueue(demo);
-        await AsyncStorage.setItem(QUEUE_KEY, JSON.stringify(demo));
-      }
-
-      // Calculate cache size
-      const keys = await AsyncStorage.getAllKeys();
-      const pairs = await AsyncStorage.multiGet(keys);
-      let total = 0;
-      for (const [k, v] of pairs) {
-        total += (k?.length ?? 0) + (v?.length ?? 0);
-      }
-      setCacheSize(total + 5_200_000); // Add simulated cached media
-
-      // Last sync
-      const ls = await AsyncStorage.getItem('vc_last_sync');
-      setLastSync(ls || new Date(Date.now() - 3600000).toISOString());
-    } catch {}
-  };
+    return () => { unsub(); offs.forEach(off => off()); pulse.stop(); };
+  }, [loadQueue, pulseAnim]);
 
   const retryAll = async () => {
     if (!isOnline) {
@@ -129,59 +139,22 @@ export default function OfflineModeScreen() {
     if (queue.length === 0) return;
 
     setRetrying(true);
-    setSyncing(true);
-    setSyncProgress(0);
-    syncAnim.setValue(0);
-
-    const total = queue.length;
-    const updated = [...queue];
-
-    for (let i = 0; i < total; i++) {
-      updated[i] = { ...updated[i], status: 'sending' };
-      setQueue([...updated]);
-
-      // Simulate network send
-      await new Promise(r => setTimeout(r, 800));
-
-      const p = (i + 1) / total;
-      setSyncProgress(p);
-      Animated.timing(syncAnim, { toValue: p, duration: 200, useNativeDriver: false }).start();
-    }
-
-    // All sent
-    setQueue([]);
-    await AsyncStorage.setItem(QUEUE_KEY, JSON.stringify([]));
-    const now = new Date().toISOString();
-    setLastSync(now);
-    await AsyncStorage.setItem('vc_last_sync', now);
-
-    setSyncing(false);
-    setRetrying(false);
-    Alert.alert('Synced', `${total} messages sent successfully.`);
+    try {
+      // Media the server refused is parked until asked for again.
+      for (const m of queue) if (m.failed) await retryMedia(m.id);
+      // Each outbox reports through its events as items go out. A large upload
+      // can take minutes, so the button is not held for the whole of it.
+      await Promise.race([
+        Promise.all([flushMessages(), flushMedia()]),
+        new Promise(r => setTimeout(r, 15000)),
+      ]);
+    } catch {}
+    await loadQueue();
+    if (mounted.current) setRetrying(false);
   };
 
-  const clearCache = () => {
-    Alert.alert('Clear Cache', 'Remove cached messages and media?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Clear', style: 'destructive', onPress: async () => {
-          const keys = await AsyncStorage.getAllKeys();
-          const cacheKeys = keys.filter(k => k.includes('cache') || k.includes('temp'));
-          if (cacheKeys.length > 0) await AsyncStorage.multiRemove(cacheKeys);
-          setCacheSize(0);
-          Alert.alert('Done', 'Cache cleared.');
-        },
-      },
-    ]);
-  };
-
-  const syncProgressWidth = syncAnim.interpolate({
-    inputRange: [0, 1],
-    outputRange: ['0%', '100%'],
-  });
-
-  const pendingCount = queue.filter(m => m.status === 'pending').length;
-  const failedCount = queue.filter(m => m.status === 'failed').length;
+  const pendingCount = queue.filter(m => !m.failed).length;
+  const failedCount = queue.filter(m => m.failed).length;
 
   return (
     <View style={s.root}>
@@ -237,40 +210,35 @@ export default function OfflineModeScreen() {
             </View>
           </View>
 
-          {pendingCount > 0 && (
+          {queue.length > 0 && (
             <View style={s.queueSummary}>
-              <Text style={s.queueText}>{pendingCount} pending</Text>
-              {failedCount > 0 && <Text style={[s.queueText, { color: colors.danger }]}>{failedCount} failed</Text>}
+              {pendingCount > 0 && <Text style={s.queueText}>{pendingCount} waiting to send</Text>}
+              {failedCount > 0 && <Text style={[s.queueText, { color: colors.danger }]}>{failedCount} not sent</Text>}
             </View>
           )}
 
           {queue.length === 0 ? (
             <View style={s.emptyQueue}>
               <Ionicons name="checkmark-circle-outline" size={32} color={colors.primary} />
-              <Text style={s.emptyText}>All messages sent</Text>
+              <Text style={s.emptyText}>Nothing is waiting to be sent</Text>
             </View>
           ) : (
-            queue.map((msg, i) => (
+            queue.map((msg) => (
               <View key={msg.id} style={s.msgRow}>
                 <View style={[
                   s.msgStatusDot,
-                  {
-                    backgroundColor:
-                      msg.status === 'pending' ? '#FF9F43'
-                      : msg.status === 'sending' ? colors.accent
-                      : colors.danger,
-                  },
+                  { backgroundColor: msg.failed ? colors.danger : '#FF9F43' },
                 ]} />
                 <View style={{ flex: 1, marginLeft: 12 }}>
-                  <Text style={s.msgChat}>{msg.chatName}</Text>
-                  <Text style={s.msgPreview} numberOfLines={1}>{msg.preview}</Text>
+                  <Text style={s.msgChat} numberOfLines={1}>{msg.chatName}</Text>
+                  <Text style={s.msgPreview} numberOfLines={1}>{msg.kind}</Text>
                 </View>
                 <View style={{ alignItems: 'flex-end' }}>
-                  <Text style={s.msgTime}>{timeAgo(msg.timestamp)}</Text>
+                  <Text style={s.msgTime}>{timeAgo(msg.createdAt)}</Text>
                   <Text style={[s.msgStatus, {
-                    color: msg.status === 'failed' ? colors.danger : colors.textDim,
+                    color: msg.failed ? colors.danger : colors.textDim,
                   }]}>
-                    {msg.status === 'sending' ? 'Sending...' : msg.status}
+                    {msg.failed ? 'Not sent' : 'Waiting'}
                   </Text>
                 </View>
               </View>
@@ -303,33 +271,6 @@ export default function OfflineModeScreen() {
           </TouchableOpacity>
         )}
 
-        {/* ── Sync Progress ──────────────────────────── */}
-        {syncing && (
-          <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
-            <Text style={s.cardTitlePlain}>Syncing Data...</Text>
-            <View style={s.syncBarBg}>
-              <Animated.View style={[s.syncBarFill, { width: syncProgressWidth }]} />
-            </View>
-            <Text style={s.syncPct}>{Math.round(syncProgress * 100)}%</Text>
-          </LinearGradient>
-        )}
-
-        {/* ── Last Sync ──────────────────────────────── */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
-          <View style={s.sectionHeader}>
-            <Ionicons name="sync-outline" size={20} color={colors.accent} />
-            <Text style={s.cardTitle}>Last Sync</Text>
-          </View>
-          <Text style={s.lastSyncText}>
-            {lastSync ? timeAgo(lastSync) : 'Never synced'}
-          </Text>
-          {lastSync && (
-            <Text style={s.lastSyncDate}>
-              {new Date(lastSync).toLocaleString()}
-            </Text>
-          )}
-        </LinearGradient>
-
         {/* ── Offline Features Available ──────────────── */}
         <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
           <View style={s.sectionHeader}>
@@ -339,11 +280,11 @@ export default function OfflineModeScreen() {
 
           {[
             { icon: 'chatbubbles-outline', label: 'Read cached messages', available: true },
-            { icon: 'create-outline', label: 'Compose new messages', available: true },
+            { icon: 'create-outline', label: 'Write messages (sent when you reconnect)', available: true },
             { icon: 'images-outline', label: 'View saved media', available: true },
             { icon: 'search-outline', label: 'Search message history', available: true },
+            { icon: 'cloud-upload-outline', label: 'Attach photos and files (sent when you reconnect)', available: true },
             { icon: 'call-outline', label: 'Voice / Video calls', available: false },
-            { icon: 'cloud-upload-outline', label: 'Send media', available: false },
           ].map((feat, i) => (
             <View key={i} style={s.featureRow}>
               <Ionicons name={feat.icon as any} size={18} color={feat.available ? colors.primary : colors.danger} />
@@ -359,23 +300,18 @@ export default function OfflineModeScreen() {
           ))}
         </LinearGradient>
 
-        {/* ── Cache Management ────────────────────────── */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
-          <View style={s.sectionHeader}>
-            <Ionicons name="folder-outline" size={20} color={'#FF9F43'} />
-            <Text style={s.cardTitle}>Cache</Text>
-          </View>
-
-          <View style={s.cacheRow}>
-            <Text style={s.cacheLabel}>Cache Size</Text>
-            <Text style={s.cacheValue}>{formatBytes(cacheSize)}</Text>
-          </View>
-
-          <TouchableOpacity style={s.clearCacheBtn} onPress={clearCache} activeOpacity={0.7}>
-            <Ionicons name="trash-outline" size={18} color={colors.danger} />
-            <Text style={s.clearCacheText}>Clear Cache</Text>
-          </TouchableOpacity>
-        </LinearGradient>
+        {/* ── Storage ── The cache size that was shown here was made up, and its
+            "Clear Cache" removed stored app settings rather than cached files.
+            The real figures and clean-up are in Storage. */}
+        <TouchableOpacity activeOpacity={0.7} onPress={() => router.push('/storage-manager' as any)}>
+          <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+            <View style={[s.sectionHeader, { marginBottom: 0 }]}>
+              <Ionicons name="folder-outline" size={20} color={'#FF9F43'} />
+              <Text style={[s.cardTitle, { flex: 1 }]}>Storage and cache</Text>
+              <Ionicons name="chevron-forward" size={18} color={colors.textDim} />
+            </View>
+          </LinearGradient>
+        </TouchableOpacity>
 
         <View style={{ height: 40 }} />
       </ScrollView>
@@ -393,7 +329,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   card: { borderRadius: 16, padding: 20, marginBottom: 16, borderWidth: 1, borderColor: '#112240' },
   cardTitle: { color: c.text, fontSize: 17, fontWeight: '700', marginLeft: 10 },
-  cardTitlePlain: { color: c.text, fontSize: 17, fontWeight: '700', marginBottom: 12 },
 
   statusRow: { flexDirection: 'row', alignItems: 'center' },
   statusDot: { width: 16, height: 16, borderRadius: 8 },
@@ -427,20 +362,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   retryBtnDisabled: { opacity: 0.4 },
   retryBtnText: { color: c.text, fontSize: 16, fontWeight: '700' },
 
-  syncBarBg: { height: 8, borderRadius: 4, backgroundColor: '#1A2A44', overflow: 'hidden', marginBottom: 8 },
-  syncBarFill: { height: 8, borderRadius: 4, backgroundColor: c.accent },
-  syncPct: { color: c.accent, fontSize: 14, fontWeight: '700', textAlign: 'center' },
-
-  lastSyncText: { color: c.accent, fontSize: 18, fontWeight: '700', marginTop: 4 },
-  lastSyncDate: { color: c.textDim, fontSize: 13, marginTop: 4 },
-
   featureRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#112240' },
   featureLabel: { flex: 1, fontSize: 14, marginLeft: 10 },
-
-  cacheRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 10 },
-  cacheLabel: { color: c.text, fontSize: 14 },
-  cacheValue: { color: '#FF9F43', fontSize: 16, fontWeight: '700' },
-
-  clearCacheBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', paddingVertical: 12, borderRadius: 10, borderWidth: 1, borderColor: c.danger + '50', marginTop: 10, gap: 8 },
-  clearCacheText: { color: c.danger, fontSize: 14, fontWeight: '600' },
 });

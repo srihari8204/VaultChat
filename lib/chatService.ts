@@ -10,6 +10,7 @@ import { unwrapPreview } from './linkPreview';
 import perf from './perf';
 import { SERVER_URL } from '../constants/server';
 import { E2EE_ENABLED, GROUP_E2EE, E2EE_STRICT } from '../constants/flags';
+import { messageForStatus } from './friendlyError';
 
 export interface ChatSummary {
   id:            string;
@@ -201,7 +202,11 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
       const g = await import('../services/crypto/groupSession.rn');
       return await g.groupEncryptMessage(chatId, plaintext);
     } catch (err) {
-      if (__DEV__) console.warn('[e2ee] group encrypt fell back to plaintext:', (err as any)?.message);
+      if (__DEV__) console.warn('[e2ee] group encrypt failed:', (err as any)?.message);
+      // STRICT: same rule as 1:1 — never silently send plaintext. The wording
+      // matches messageQueue.isKeysError, so the bubble keeps its clock and
+      // the send is retried instead of going out in the clear.
+      if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the group's encryption keys aren't available yet. It will retry.");
       return plaintext;
     }
   }
@@ -924,9 +929,10 @@ export async function postTextStory(text: string, bgColor: string): Promise<any>
 }
 
 export type StatusPrivacyMode = 'contacts' | 'except' | 'only';
+// Throws on failure: answering "contacts" for a failed request made the screen
+// show a setting the user never chose, ready to be saved over the real one.
 export async function getStatusPrivacy(): Promise<{ mode: StatusPrivacyMode; userIds: string[] }> {
-  try { return await api<{ mode: StatusPrivacyMode; userIds: string[] }>('/stories/privacy'); }
-  catch { return { mode: 'contacts', userIds: [] }; }
+  return api<{ mode: StatusPrivacyMode; userIds: string[] }>('/stories/privacy');
 }
 export async function setStatusPrivacy(mode: StatusPrivacyMode, userIds: string[]): Promise<void> {
   await api('/stories/privacy', { method: 'PUT', json: { mode, userIds } });
@@ -1567,9 +1573,11 @@ export async function uploadAttachment(
     body: form,
   });
   if (!res.ok) {
-    let msg = res.statusText || `HTTP ${res.status}`;
-    try { const j: any = await res.json(); if (j?.error) msg = j.error; } catch {}
-    throw new Error(msg);
+    let msg = '';
+    try { const j: any = await res.json(); if (typeof j?.error === 'string' && /\s/.test(j.error)) msg = j.error; } catch {}
+    const err: any = new Error(msg || messageForStatus(res.status) || 'Upload failed. Please try again.');
+    err.status = res.status;   // messageQueue reads this to tell a permanent rejection from a retry
+    throw err;
   }
   return res.json() as Promise<UploadResult>;
 }

@@ -10,6 +10,7 @@ import { FinHeader, Segment, Pill, EmptyState } from '../../../components/financ
 import { useMe } from '../../../components/finance/useMe';
 import { formatINR, PERIOD_LABEL } from '../../../utils/financeFormat';
 import { listLedger, deleteLedger, restoreLedger, type LedgerEntry } from '../../../db/ledger';
+import { ledgerStatus } from '../../../components/finance/calc';
 
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 type Filter = 'all' | 'lend' | 'borrow';
@@ -22,10 +23,12 @@ export default function LedgerList() {
   const [rows, setRows] = useState<LedgerEntry[]>([]);
   const [pendingDelete, setPendingDelete] = useState<LedgerEntry | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pending = useRef<LedgerEntry | null>(null);   // same entry as pendingDelete, readable from timers
   const snack = useRef(new Animated.Value(0)).current;
 
   const reload = useCallback(() => {
-    if (me) listLedger(me.id).then(setRows).catch(() => {});
+    // a ledger waiting out its undo window is still in the DB — keep it hidden
+    if (me) listLedger(me.id).then(all => setRows(all.filter(r => r.id !== pending.current?.id))).catch(() => {});
   }, [me]);
   useFocusEffect(reload);
 
@@ -35,22 +38,31 @@ export default function LedgerList() {
   );
 
   const askDelete = (e: LedgerEntry) => {
+    // There is one timer and one UNDO, so an earlier delete still in its undo
+    // window is committed now — just clearing its timer would silently keep it.
+    if (timer.current) clearTimeout(timer.current);
+    if (pending.current) deleteLedger(pending.current.id).catch(() => {});
     // optimistic remove + start the 30s undo window
     setRows(prev => prev.filter(r => r.id !== e.id));
+    pending.current = e;
     setPendingDelete(e);
     Animated.timing(snack, { toValue: 1, duration: 180, useNativeDriver: true }).start();
-    if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => finalizeDelete(e.id), 30000);
   };
   const finalizeDelete = (id: string) => {
+    timer.current = null;
     deleteLedger(id).catch(() => {});
+    pending.current = null;
     setPendingDelete(null);
     Animated.timing(snack, { toValue: 0, duration: 180, useNativeDriver: true }).start();
   };
   const undo = () => {
-    if (!pendingDelete) return;
+    const e = pending.current;
+    if (!e) return;
     if (timer.current) clearTimeout(timer.current);
-    restoreLedger(pendingDelete).finally(reload);
+    timer.current = null;
+    pending.current = null;
+    restoreLedger(e).finally(reload);
     setPendingDelete(null);
     Animated.timing(snack, { toValue: 0, duration: 180, useNativeDriver: true }).start();
   };
@@ -74,7 +86,7 @@ export default function LedgerList() {
         {shown.length === 0 ? (
           <EmptyState icon="book-outline" title="No ledgers yet" sub="Add your first lend or borrow entry to start tracking." />
         ) : shown.map(e => {
-          const sc = STATUS_COLORS[e.status];
+          const sc = STATUS_COLORS[ledgerStatus(e)];
           const lent = e.direction === 'lend';
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}

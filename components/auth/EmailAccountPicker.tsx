@@ -3,6 +3,7 @@
 // the picker). Ownership is still proven later by the email OTP, so a typed-in
 // address is safe — it just won't pass profile/init until the OTP is verified.
 
+import { friendlyError } from '../../lib/friendlyError';
 import { useMemo, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { type Palette } from '../../constants/theme';
@@ -28,7 +29,7 @@ export function EmailAccountPicker({
       onAccountPicked(acct);
       onEmailChange(acct.email);
     } catch (e: any) {
-      if (e?.message !== 'Cancelled') setErr(e?.message ?? 'Could not pick account');
+      if (e?.message !== 'Cancelled') setErr(friendlyError(e, 'Could not pick account'));
     } finally { setBusy(false); }
   };
 

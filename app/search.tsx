@@ -4,13 +4,15 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, SectionList, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { Avatar } from '../components/ui';
 import { attachmentUrl, listChats, type ChatSummary } from '../lib/chatService';
 import { searchAllMessages } from '../lib/localDb';
@@ -34,31 +36,53 @@ export default function SearchScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [msgs, setMsgs] = useState<MsgHit[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);       // the chat list
+  const [searchError, setSearchError] = useState<unknown>(null);   // the message search
+  const [searching, setSearching] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const debounce = useRef<any>(null);
+  const cancelled = useRef(false);
+  const latestQuery = useRef('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [list, tok] = await Promise.all([listChats(), getAccessToken()]);
+      if (cancelled.current) return;
+      setChats(list);
+      setAuthHeader(tok ? `Bearer ${tok}` : null);
+      setLoadError(null);
+    } catch (e) {
+      if (!cancelled.current) setLoadError(e);
+    }
+    finally { if (!cancelled.current) setLoading(false); }
+  }, []);
 
   useEffect(() => {
-    let cancel = false;
-    (async () => {
-      try {
-        const [list, tok] = await Promise.all([listChats(), getAccessToken()]);
-        if (cancel) return;
-        setChats(list);
-        setAuthHeader(tok ? `Bearer ${tok}` : null);
-      } catch {}
-      finally { if (!cancel) setLoading(false); }
-    })();
-    return () => { cancel = true; };
+    cancelled.current = false;
+    load();
+    return () => { cancelled.current = true; };
+  }, [load]);
+
+  // A failure must not look like "no matches": keep it, so the screen can say
+  // the search failed. Results for a query the user has since changed are dropped.
+  const runSearch = useCallback((q: string) => {
+    setSearching(true);
+    searchAllMessages(q, 50)
+      .then(rows => { if (latestQuery.current === q) { setMsgs(rows); setSearchError(null); } })
+      .catch(e => { if (latestQuery.current === q) { setMsgs([]); setSearchError(e); } })
+      .finally(() => { if (latestQuery.current === q) setSearching(false); });
   }, []);
 
   // Debounced on-device message-content search.
   useEffect(() => {
     clearTimeout(debounce.current);
     const q = query.trim();
-    if (q.length < 2) { setMsgs([]); return; }
-    debounce.current = setTimeout(() => { searchAllMessages(q, 50).then(setMsgs).catch(() => setMsgs([])); }, 220);
+    latestQuery.current = q;
+    if (q.length < 2) { setMsgs([]); setSearchError(null); setSearching(false); return; }
+    debounce.current = setTimeout(() => runSearch(q), 220);
     return () => clearTimeout(debounce.current);
-  }, [query]);
+  }, [query, runSearch]);
 
   const chatTitle = useMemo(() => {
     const m = new Map<string, ChatSummary>();
@@ -78,6 +102,19 @@ export default function SearchScreen() {
     if (msgs.length) out.push({ title: 'Messages', kind: 'msg', data: msgs });
     return out;
   }, [filteredChats, msgs]);
+
+  // What went wrong, in words. The on-device search error is storage noise,
+  // not something to show, so it gets a fixed sentence.
+  const failure: string | null = loadError != null
+    ? friendlyError(loadError, "Couldn't load your chats.")
+    : searchError != null ? "Couldn't search your messages. Please try again."
+    : null;
+
+  const retry = () => {
+    if (loadError != null) load();
+    const q = query.trim();
+    if (searchError != null && q.length >= 2) runSearch(q);
+  };
 
   const openChat = (id: string, jumpTo?: number) => {
     if (jumpTo) setPendingJump(id, jumpTo);   // chat.tsx consumes this on focus → scrolls to the message
@@ -104,6 +141,10 @@ export default function SearchScreen() {
 
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 24 }} />
+      ) : sections.length === 0 && failure ? (
+        // With a query typed, a chat list that never loaded is a failed search
+        // too (filtering an empty list finds nothing) — say so, not "Nothing found".
+        <LoadError error={(query.trim() ? 'Search failed. ' : '') + failure} onRetry={retry} retrying={searching} />
       ) : sections.length === 0 ? (
         <View style={S.empty}>
           <Text style={S.emptyTitle}>{query.trim() ? 'Nothing found' : 'Search your chats'}</Text>
@@ -114,6 +155,7 @@ export default function SearchScreen() {
           sections={sections}
           keyExtractor={(item, i) => (item.id ?? '') + ':' + i}
           contentContainerStyle={{ paddingBottom: 40 }}
+          ListHeaderComponent={failure ? <LoadError compact error={failure} onRetry={retry} retrying={searching} /> : null}
           renderSectionHeader={({ section }) => <Text style={S.sectionLabel}>{section.title.toUpperCase()}</Text>}
           renderItem={({ item, section }) => {
             if (section.kind === 'chat') {

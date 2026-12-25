@@ -20,7 +20,7 @@ import * as ScreenCapture from 'expo-screen-capture';
 import * as SplashScreen from 'expo-splash-screen';
 import * as Sentry from '@sentry/react-native';
 import { StatusBar } from 'expo-status-bar';
-import { View, ActivityIndicator, StyleSheet, Platform, AppState, InteractionManager } from 'react-native';
+import { View, ActivityIndicator, StyleSheet, Platform, AppState, InteractionManager, DeviceEventEmitter } from 'react-native';
 import notifee, { EventType } from '@notifee/react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { useFonts, Sora_700Bold, Sora_800ExtraBold } from '@expo-google-fonts/sora';
@@ -258,6 +258,12 @@ function RootLayout() {
     import('../lib/syncEngine').then(m => m.initSync()).catch(() => {});
     import('../lib/receipts').then(m => m.initReceipts()).catch(() => {});
     import('../lib/mediaOutbox').then(m => m.initMediaOutbox()).catch(() => {});
+    // Text messages still waiting to send. This only ever started when a chat
+    // was opened, so a message queued offline sat unsent until then.
+    import('../lib/messageQueue').then(m => m.initQueue()).catch(() => {});
+    // Scheduled messages delivered while the app was closed (so the chat list
+    // preview of our own message is readable).
+    import('../lib/scheduledLocalCopy').then(m => m.reconcileScheduledCopies()).catch(() => {});
 
     // ── Boot work that can wait for the first frame ────────────────────
     // Neither of these changes anything the user can see on the chat list, and
@@ -373,7 +379,24 @@ function RootLayout() {
       onNotifeeAnswerOrDecline(p.action, p.data);
     };
     const offPendingCall = onPendingCall((p) => { if (p.action === 'decline' || AppState.currentState === 'active') actOnPendingCall(); });
-    const pendingCallSub = AppState.addEventListener('change', (st) => { if (st === 'active') actOnPendingCall(); });
+
+    // A message notification tapped while the app was already running. The tap
+    // intent was only ever read once, at launch, so the app came forward on
+    // whatever screen it was on. Read it again when the native side says a tap
+    // arrived, and on every return to the foreground as a fallback.
+    const openChatFromTap = () => {
+      getInitialCallIntent().then((ci) => {
+        if (ci?.action === 'open_chat' && ci.chatId) {
+          router.push({ pathname: '/chat', params: { id: ci.chatId } } as any);
+        }
+      }).catch(() => {});
+    };
+    const tapSub = Platform.OS === 'android' ? DeviceEventEmitter.addListener('vc_notification_tap', openChatFromTap) : null;
+    const pendingCallSub = AppState.addEventListener('change', (st) => {
+      if (st !== 'active') return;
+      actOnPendingCall();
+      if (Platform.OS === 'android') openChatFromTap();
+    });
 
     if (Platform.OS !== 'web') {
       cleanupListeners = attachTapHandler(
@@ -392,6 +415,7 @@ function RootLayout() {
       cleanupCallEnd();
       offPendingCall();
       pendingCallSub.remove();
+      tapSub?.remove();
       if (bgRingTimer) clearTimeout(bgRingTimer);
       cleanupRekey();
       cleanupMsgNotif();

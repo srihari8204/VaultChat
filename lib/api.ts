@@ -12,6 +12,7 @@ import * as SecureStore from 'expo-secure-store';
 import { SERVER_URL } from '../constants/server';
 import { VAULT_SESSION_SEALED } from '../constants/flags';
 
+import { MSG_GENERIC, MSG_OFFLINE, MSG_TIMEOUT, messageForStatus } from './friendlyError';
 const ACCESS_TOKEN_KEY  = 'vc_access_token';
 const REFRESH_TOKEN_KEY = 'vc_refresh_token';
 const USER_KEY          = 'vc_user';
@@ -141,7 +142,15 @@ type ApiOptions = Omit<RequestInit, 'body'> & {
   auth?: boolean;     // default true — attach Bearer token if available
   json?: any;         // sets body to JSON + Content-Type
   body?: BodyInit;    // raw body, mutually exclusive with json
+  /**
+   * Give up after this long. Default 20 s for ordinary calls and 2 min when a
+   * raw body (an upload) is being sent. 0 disables the timeout.
+   */
+  timeoutMs?: number;
 };
+
+const DEFAULT_TIMEOUT_MS = 20_000;
+const UPLOAD_TIMEOUT_MS  = 120_000;
 
 // Stable per-install id, cached in memory after the first read. Sent as
 // X-Device-Id so the server can tell a resumed client from a cold start — see
@@ -161,7 +170,7 @@ function deviceId(): Promise<string | null> {
 
 async function rawFetch(path: string, opts: ApiOptions): Promise<Response> {
   // Strip our internal keys so they don't leak into fetch init.
-  const { json, auth, headers: optHeaders, body: optBody, ...init } = opts;
+  const { json, auth, headers: optHeaders, body: optBody, timeoutMs, ...init } = opts;
 
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -185,7 +194,32 @@ async function rawFetch(path: string, opts: ApiOptions): Promise<Response> {
   const url = `${SERVER_URL}${path}`;
   if (__DEV__) console.log(`[api] ${init.method || 'GET'} ${url}`);
 
-  return fetch(url, { ...init, headers, body });
+  // No request used to have a timeout: a stalled connection left every spinner
+  // and disabled button waiting forever. A caller's own signal still wins.
+  const limit = timeoutMs ?? (optBody !== undefined ? UPLOAD_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+  const callerSignal = init.signal as AbortSignal | null | undefined;
+  const ctrl = limit > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = ctrl ? setTimeout(() => { timedOut = true; ctrl.abort(); }, limit) : null;
+  const onCallerAbort = () => ctrl?.abort();
+  if (ctrl && callerSignal) {
+    if (callerSignal.aborted) ctrl.abort();
+    else callerSignal.addEventListener?.('abort', onCallerAbort);
+  }
+
+  try {
+    return await fetch(url, { ...init, headers, body, signal: ctrl ? ctrl.signal : callerSignal ?? undefined });
+  } catch (cause: any) {
+    // The caller cancelled on purpose — let that through untouched.
+    if (!timedOut && callerSignal?.aborted) throw cause;
+    const err: any = new Error(timedOut ? MSG_TIMEOUT : MSG_OFFLINE);
+    err.code = timedOut ? 'timeout' : 'network';
+    err.cause = cause;
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (ctrl && callerSignal) callerSignal.removeEventListener?.('abort', onCallerAbort);
+  }
 }
 
 // Refresh tokens ROTATE (single-use): the server revokes the presented token and
@@ -263,14 +297,36 @@ export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise
   }
 
   if (!res.ok) {
-    let msg = res.statusText || `HTTP ${res.status}`;
+    let msg = '';
+    let code: string | undefined;
     try {
       const j: any = await res.json();
       // Old routes: { error: "msg" }. New onboarding routes: { error: { code, message } }.
-      if (j?.error) msg = typeof j.error === 'string' ? j.error : (j.error.message || msg);
+      if (j?.error) {
+        if (typeof j.error === 'string') msg = j.error;
+        else { msg = j.error.message || ''; code = j.error.code || undefined; }
+      } else if (typeof j?.message === 'string') {
+        msg = j.message;
+      }
     } catch {}
-    const err: any = new Error(msg);
+    // Many routes answer with a bare code ("not_found", "rate_limited") or a
+    // terse internal phrase ("db error"). Keep a code on `err.code` for logic,
+    // and give `err.message` — which screens show to the user — a real sentence.
+    const bare = !!msg && !/\s/.test(msg);
+    if (bare && !code) code = msg;
+    const terse = !!msg && (bare || (msg === msg.toLowerCase() && msg.trim().split(/\s+/).length <= 3));
+    let readable = msg;
+    if (!msg) {
+      readable = messageForStatus(res.status) || MSG_GENERIC;
+    } else if (terse) {
+      const norm = msg.trim().toLowerCase().replace(/[\s_.:-]+/g, '_');
+      readable = GENERIC_CODES.has(norm) || res.status >= 500
+        ? (messageForStatus(res.status) || MSG_GENERIC)
+        : humanizeCode(msg);
+    }
+    const err: any = new Error(readable);
     err.status = res.status;
+    if (code) err.code = code;
     throw err;
   }
 
@@ -278,6 +334,20 @@ export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise
   const text = await res.text();
   if (!text) return undefined as any;
   try { return JSON.parse(text) as T; } catch { return text as any; }
+}
+
+// Codes that say nothing beyond their HTTP status.
+const GENERIC_CODES = new Set([
+  'not_found', 'forbidden', 'unauthorized', 'bad_request', 'server_error', 'internal',
+  'internal_error', 'error', 'failed', 'db_error', 'rate_limited', 'too_many_requests', 'timeout',
+  'stale_session', 'invalid_token', 'token_expired',
+]);
+
+/** "invalid_invite_code" → "Invalid invite code." — for a specific 4xx code. */
+function humanizeCode(code: string): string {
+  const words = code.replace(/[_.:-]+/g, ' ').trim().toLowerCase();
+  if (!words) return MSG_GENERIC;
+  return words.charAt(0).toUpperCase() + words.slice(1) + '.';
 }
 
 // ✅ Required by expo-router to suppress "no default export" route warning

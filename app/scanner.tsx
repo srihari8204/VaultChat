@@ -2,7 +2,7 @@
  * VaultChat — Document Scanner
  * Step 1: Scan (camera / gallery)
  * Step 2: Enhance (filters + adjustments)
- * Step 3: Export (8 formats + 6 share targets)
+ * Step 3: Export (PDF / JPG / PNG + 6 share targets)
  */
 import { BRAND_ACCENT, brandAlpha } from '../constants/theme';
 import React, { useState } from "react";
@@ -15,19 +15,22 @@ import { useRouter, useLocalSearchParams } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import { LinearGradient } from "expo-linear-gradient";
 import * as ImagePicker from "expo-image-picker";
-import * as FileSystem from "expo-file-system";
+import * as ImageManipulator from "expo-image-manipulator";
+import * as Print from "expo-print";
+// The legacy entry point: in SDK 54 the root "expo-file-system" module no longer
+// has cacheDirectory, and its copyAsync is a stub that always throws — which is
+// why Export failed every time.
+import * as FileSystem from "expo-file-system/legacy";
 import * as Sharing from "expo-sharing";
 
 // -----------------------------------------------------------------------------
+// Only formats this screen can really write. DOCX, XLSX, TXT, TIFF and ZIP were
+// listed too, but nothing installed can produce them from a photo — export just
+// copied the JPEG under that extension, giving a file no app could open.
 const FORMATS = [
-  { ext: "PDF",  icon: "??", color: "#EF4444", desc: "Universal" },
-  { ext: "JPG",  icon: "???", color: "#3B82F6", desc: "Image" },
-  { ext: "PNG",  icon: "??", color: "#8B5CF6", desc: "Lossless" },
-  { ext: "DOCX", icon: "??", color: "#2563EB", desc: "Word" },
-  { ext: "XLSX", icon: "??", color: BRAND_ACCENT, desc: "Excel" },
-  { ext: "TXT",  icon: "??", color: "#F59E0B", desc: "Plain text" },
-  { ext: "TIFF", icon: "???", color: "#6366F1", desc: "Print" },
-  { ext: "ZIP",  icon: "???", color: "#EC4899", desc: "Compressed" },
+  { ext: "PDF",  icon: "??", color: "#EF4444", desc: "Universal", mime: "application/pdf" },
+  { ext: "JPG",  icon: "???", color: "#3B82F6", desc: "Image",     mime: "image/jpeg" },
+  { ext: "PNG",  icon: "??", color: "#8B5CF6", desc: "Lossless",  mime: "image/png" },
 ];
 
 const FILTERS = [
@@ -163,10 +166,28 @@ export default function ScannerScreen() {
     try {
       const fmt  = FORMATS[selectedFmt];
       const date = new Date().toLocaleDateString("en-GB").replace(/\//g, "-");
-      const dest = `${(FileSystem as any).cacheDirectory}VaultScan_${date}.${fmt.ext.toLowerCase()}`;
+      const dest = `${FileSystem.cacheDirectory}VaultScan_${date}.${fmt.ext.toLowerCase()}`;
 
       if (imageUri) {
-        await FileSystem.copyAsync({ from: imageUri, to: dest });
+        // Write the chosen format for real, rather than the picked photo's bytes
+        // under a different extension.
+        let built: string;
+        if (fmt.ext === "PDF") {
+          const page = await ImageManipulator.manipulateAsync(
+            imageUri,
+            [{ resize: { width: 1240 } }],
+            { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG, base64: true },
+          );
+          const html = `<html><head><meta name="viewport" content="width=device-width"/></head><body style="margin:0;padding:0;"><img src="data:image/jpeg;base64,${page.base64}" style="width:100%;height:auto;"/></body></html>`;
+          built = (await Print.printToFileAsync({ html })).uri;
+        } else {
+          built = (await ImageManipulator.manipulateAsync(imageUri, [], {
+            compress: 0.9,
+            format: fmt.ext === "PNG" ? ImageManipulator.SaveFormat.PNG : ImageManipulator.SaveFormat.JPEG,
+          })).uri;
+        }
+        await FileSystem.deleteAsync(dest, { idempotent: true });   // a same-day re-export reuses the name
+        await FileSystem.copyAsync({ from: built, to: dest });
       }
 
       await new Promise(r => setTimeout(r, 1200));
@@ -177,7 +198,7 @@ export default function ScannerScreen() {
         const canShare = await Sharing.isAvailableAsync();
         if (canShare && imageUri) {
           await Sharing.shareAsync(dest, {
-            mimeType: fmt.ext === "PDF" ? "application/pdf" : `image/${fmt.ext.toLowerCase()}`,
+            mimeType: fmt.mime,
             dialogTitle: `Share via ${SHARE_APPS[selectedApp].name}`,
           });
         } else {

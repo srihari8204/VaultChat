@@ -695,8 +695,13 @@ router.post('/security-questions/save', async (req, res) => {
     if (!answers.every(a => vault.normalizeAnswer(a?.answer).length >= 2)) {
       return envErr(res, 400, 'answer_too_short', 'Each answer needs at least 2 characters');
     }
-    const u = await db.query(`SELECT id FROM users WHERE id = $1 AND is_deleted = FALSE`, [userId]);
+    const u = await db.query(`SELECT id, onboarding_complete FROM users WHERE id = $1 AND is_deleted = FALSE`, [userId]);
     if (!u.rows[0]) return envErr(res, 404, 'not_found', 'User not found');
+    // Sign-up only: a finished account's recovery answers can't be replaced by
+    // whoever knows its id. (The Go server also requires an onboarding ticket.)
+    if (u.rows[0].onboarding_complete) {
+      return envErr(res, 403, 'already_set_up', 'This account is already set up. Sign in, or use Forgot MPIN to change it.');
+    }
 
     for (const a of answers) {
       const hash = await vault.hashSecret(vault.normalizeAnswer(a.answer));
@@ -721,14 +726,21 @@ router.post('/mpin/set', async (req, res) => {
     const mpin   = (req.body?.mpin   || '').toString();
     if (!userId) return envErr(res, 400, 'bad_request', 'userId required');
     if (isWeakMpin(mpin)) return envErr(res, 400, 'weak_mpin', 'Choose a less predictable MPIN');
-    const u = await db.query(`SELECT id FROM users WHERE id = $1 AND is_deleted = FALSE`, [userId]);
+    const u = await db.query(`SELECT id, onboarding_complete FROM users WHERE id = $1 AND is_deleted = FALSE`, [userId]);
     if (!u.rows[0]) return envErr(res, 404, 'not_found', 'User not found');
+    // Sign-up only. This used to overwrite ANY account's MPIN given its id,
+    // which was enough to sign in as that person; a finished account changes
+    // its MPIN through security-questions/verify → mpin/recover.
+    const alreadySetUp = () => envErr(res, 403, 'already_set_up', 'This account is already set up. Sign in, or use Forgot MPIN to change it.');
+    if (u.rows[0].onboarding_complete) return alreadySetUp();
 
     const hash = await vault.hashSecret(mpin);
-    await db.query(
-      `UPDATE users SET mpin_hash = $1, onboarding_complete = TRUE, updated_at = NOW() WHERE id = $2`,
+    const upd = await db.query(
+      `UPDATE users SET mpin_hash = $1, onboarding_complete = TRUE, updated_at = NOW()
+        WHERE id = $2 AND onboarding_complete = FALSE AND is_deleted = FALSE`,
       [hash, userId],
     );
+    if (!upd.rowCount) return alreadySetUp();
     return res.json({ ok: true });
   } catch (err) {
     console.error('[auth/mpin/set]', err.message);

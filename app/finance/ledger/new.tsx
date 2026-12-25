@@ -1,15 +1,16 @@
 // app/finance/ledger/new.tsx — Add a Lend / Borrow ledger entry.
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN } from '../../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Radio, Btn, DateField } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertLedger } from '../../../db/ledger';
 import type { LedgerPeriod } from '../../../utils/finance';
+import { useDatePicker } from '../../../components/ui/DatePicker';
+import { friendlyError } from '../../../lib/friendlyError';
 
 import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function NewLedger() {
@@ -27,30 +28,32 @@ export default function NewLedger() {
   const [start, setStart] = useState<number>(Date.now());
   const [end, setEnd] = useState<number | null>(null);
   const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
+  const picker = useDatePicker();
 
   const pickDate = (which: 'start' | 'end') => {
-    const cur = which === 'start' ? start : (end ?? Date.now());
-    DateTimePickerAndroid.open({
-      value: new Date(cur), mode: 'date',
-      onChange: (_e, d) => { if (d) which === 'start' ? setStart(d.getTime()) : setEnd(d.getTime()); },
-    });
+    if (which === 'start') picker.open({ value: start, mode: 'date', title: 'Start Date', onPick: (d) => setStart(d.getTime()) });
+    else picker.open({ value: end ?? Date.now(), mode: 'date', title: 'End Date', onPick: (d) => setEnd(d.getTime()), onClear: () => setEnd(null) });
   };
 
   const onSave = async () => {
-    if (!me) return;
+    if (!me || saving.current) return;
     if (!name.trim()) return Alert.alert('Name', 'Enter a name.');
     const P = num(principal), R = num(rate);
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
     if (!(R > 0)) return Alert.alert('Rate', 'Enter an interest rate greater than 0.');
+    saving.current = true; setBusy(true);
     try {
       await insertLedger({
         user_id: me.id, direction, name: name.trim(), mobile: mobile.trim() || null,
         interest_type: itype, principal: P, rate: R, rate_mode: rateMode, period,
         start_date: start, end_date: end, notes: notes.trim() || null,
       });
-      router.back();
-    } catch (e: any) {
-      Alert.alert('Could not save', e?.message ?? 'Try again');
+      router.back();   // stays locked: the screen is closing, a late tap must not save again
+    } catch (e) {
+      saving.current = false; setBusy(false);
+      Alert.alert('Could not save', friendlyError(e, "Couldn't save this ledger. Please try again."));
     }
   };
 
@@ -91,17 +94,18 @@ export default function NewLedger() {
           <Label>Start Date</Label>
           <DateField value={fmtDate(start)} onPress={() => pickDate('start')} />
           <Label hint="(optional)">End Date</Label>
-          <DateField value={end ? fmtDate(end) : ''} onPress={() => pickDate('end')} />
+          <DateField value={end ? fmtDate(end) : ''} onPress={() => pickDate('end')} onClear={() => setEnd(null)} />
 
           <Label hint="(optional)">Notes</Label>
           <Field value={notes} onChangeText={setNotes} placeholder="Add a note" multiline />
 
           <View style={{ marginTop: 20 }}>
-            <Btn label="Save Ledger" icon="checkmark" onPress={onSave} wide />
+            <Btn label="Save Ledger" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
           <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardAvoid>
+      {picker.element}
     </View>
   );
 }

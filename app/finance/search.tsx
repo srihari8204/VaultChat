@@ -1,5 +1,5 @@
 // app/finance/search.tsx — universal finance search across ledgers & chitti.
-// Matches on name, mobile/phone and amount.
+// Matches on name, mobile/phone, notes and exact amount.
 
 import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TextInput, TouchableOpacity } from 'react-native';
@@ -11,6 +11,7 @@ import { useMe } from '../../components/finance/useMe';
 import { formatINR, inrShort } from '../../utils/financeFormat';
 import { listLedger, type LedgerEntry } from '../../db/ledger';
 import { listGroups, type ChittiGroup } from '../../db/chitti';
+import { ledgerStatus } from '../../components/finance/calc';
 
 export default function FinanceSearch() {
   const router = useRouter();
@@ -29,22 +30,27 @@ export default function FinanceSearch() {
   const query = q.trim().toLowerCase();
   const amount = Number(q.replace(/[₹,\s]/g, ''));
   const hasAmount = Number.isFinite(amount) && amount > 0;
+  // A typed number is text to look for (in a name, phone or note) and an exact
+  // amount — never an "at least this much" filter.
+  const digits = /^[₹\d\s,+()-]+$/.test(query) ? query.replace(/\D/g, '') : '';
 
   const matchedLedgers = useMemo(() => {
     if (!query) return [];
     return ledgers.filter(l =>
       l.name.toLowerCase().includes(query) ||
       (l.mobile ?? '').toLowerCase().includes(query) ||
-      (hasAmount && (Math.abs(l.principal - amount) < 1 || l.principal >= amount)),
+      (!!digits && (l.mobile ?? '').replace(/\D/g, '').includes(digits)) ||
+      (l.notes ?? '').toLowerCase().includes(query) ||
+      (hasAmount && Math.abs(l.principal - amount) < 1),
     ).slice(0, 40);
-  }, [ledgers, query, amount, hasAmount]);
+  }, [ledgers, query, digits, amount, hasAmount]);
 
   const matchedGroups = useMemo(() => {
     if (!query) return [];
     return groups.filter(g =>
       g.name.toLowerCase().includes(query) ||
       (g.foreman ?? '').toLowerCase().includes(query) ||
-      (hasAmount && g.chit_value >= amount),
+      (hasAmount && (Math.abs(g.chit_value - amount) < 1 || Math.abs(g.installment - amount) < 1)),
     ).slice(0, 20);
   }, [groups, query, amount, hasAmount]);
 
@@ -57,18 +63,18 @@ export default function FinanceSearch() {
         <Ionicons name="search" size={18} color={FIN.faint} />
         <TextInput
           style={s.input} value={q} onChangeText={setQ} autoFocus
-          placeholder="Name, mobile or amount" placeholderTextColor={FIN.faint} returnKeyType="search"
+          placeholder="Name, mobile, note or amount" placeholderTextColor={FIN.faint} returnKeyType="search"
         />
         {q.length > 0 && <TouchableOpacity onPress={() => setQ('')} hitSlop={8}><Ionicons name="close-circle" size={18} color={FIN.faint} /></TouchableOpacity>}
       </View>
 
       <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-        {query.length === 0 && <EmptyState icon="search-outline" title="Search your finances" sub="Find ledgers and chitti groups by name, mobile number or amount." />}
+        {query.length === 0 && <EmptyState icon="search-outline" title="Search your finances" sub="Find ledgers and chitti groups by name, mobile number, note or exact amount." />}
         {empty && <EmptyState icon="sad-outline" title="No matches" sub={`Nothing found for “${q}”.`} />}
 
         {matchedLedgers.length > 0 && <Text style={s.section}>Ledgers · {matchedLedgers.length}</Text>}
         {matchedLedgers.map(e => {
-          const sc = STATUS_COLORS[e.status];
+          const sc = STATUS_COLORS[ledgerStatus(e)];
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}
               onPress={() => router.push({ pathname: '/finance/ledger/[id]', params: { id: e.id } })}>

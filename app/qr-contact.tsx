@@ -5,7 +5,7 @@
 // and opens/creates a direct chat (POST /chats). No Firestore.
 
 import { brandAlpha } from '../constants/theme';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, Share,
 } from 'react-native';
@@ -15,6 +15,8 @@ import QRCode from 'react-native-qrcode-svg';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { getMyProfile, resolveVaultId, createDirectChat } from '../lib/chatService';
 
 function useS() {
@@ -30,22 +32,32 @@ export default function QRContactScreen() {
   const [myVaultId, setMyVaultId] = useState('');
   const [myName, setMyName] = useState('VaultChat User');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
   const [processing, setProcessing] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const p = await getMyProfile();
-        if (active) { setMyVaultId(p.vaultId || ''); setMyName(p.name || 'VaultChat User'); }
-      } catch { /* header still renders */ } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => { active = false; };
+  const active = useRef(true);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const p = await getMyProfile();
+      if (!active.current) return;
+      setMyVaultId(p.vaultId || ''); setMyName(p.name || 'VaultChat User');
+      setLoadError(null);
+    } catch (e) {
+      // Not "No VaultID yet" — the profile simply didn't load.
+      if (active.current) setLoadError(e);
+    } finally {
+      if (active.current) setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    active.current = true;
+    load();
+    return () => { active.current = false; };
+  }, [load]);
 
   const qrData = `vaultchat://add/${myVaultId}/${encodeURIComponent(myName)}`;
 
@@ -84,14 +96,16 @@ export default function QRContactScreen() {
               const { id } = await createDirectChat({ userId: peer.userId });
               router.replace({ pathname: '/chat', params: { id, peerUid: peer.userId, peerName: peer.name || vaultId } } as any);
             } catch (e: any) {
-              Alert.alert('Error', e?.message ?? 'Could not start chat');
+              Alert.alert('Error', friendlyError(e, 'Could not start the chat.'));
               setScanned(false);
             }
           },
         },
       ]);
     } catch (e: any) {
-      Alert.alert('Not found', e?.message ?? 'No VaultChat user with that ID.');
+      // Only a 404 means there is no such user; offline/timeout is not "Not found".
+      if (e?.status === 404) Alert.alert('Not found', 'No VaultChat user with that ID.');
+      else Alert.alert('Could not look up that code', friendlyError(e, 'Please try again.'));
       setScanned(false);
     } finally {
       setProcessing(false);
@@ -122,6 +136,8 @@ export default function QRContactScreen() {
         <View style={s.myQR}>
           {loading ? (
             <ActivityIndicator color={colors.primary} size="large" />
+          ) : loadError != null && !myVaultId ? (
+            <LoadError error={loadError} fallback="Couldn't load your QR code." onRetry={load} retrying={loading} />
           ) : (
             <>
               <View style={s.qrCard}>

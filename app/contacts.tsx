@@ -31,6 +31,8 @@ import {
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   createDirectChat,
   hashPhoneForLookup,
@@ -72,12 +74,14 @@ export default function ContactsScreen() {
   const [matched,    setMatched]      = useState<MatchedRow[]>([]);
   const [invite,     setInvite]       = useState<InviteRow[]>([]);
   const [error,      setError]        = useState<string | null>(null);
+  const [loadError,  setLoadError]    = useState<unknown>(null);
   const [openingId,  setOpeningId]    = useState<string | null>(null);
 
   // ── Request permission + scan ─────────────────────────────
   const scan = useCallback(async () => {
     setScanning(true);
     setError(null);
+    setLoadError(null);
     try {
       const { status, canAskAgain } = await Contacts.requestPermissionsAsync();
       if (status !== 'granted') {
@@ -121,16 +125,13 @@ export default function ContactsScreen() {
       }
       const hashes = Array.from(hashToEntry.keys());
 
-      // Server match in chunks of 1000 to stay well under the 5000 cap
+      // Server match in chunks of 1000 to stay well under the 5000 cap.
+      // A failed chunk fails the scan: skipping it used to list everyone in it
+      // under "Invite to VaultChat" as if the server had said they weren't here.
       const results: MatchedContact[] = [];
       for (let i = 0; i < hashes.length; i += 1000) {
         const chunk = hashes.slice(i, i + 1000);
-        try {
-          const partial = await matchContacts(chunk);
-          results.push(...partial);
-        } catch (err: any) {
-          console.warn('[contacts] match chunk failed:', err?.message);
-        }
+        results.push(...await matchContacts(chunk));
       }
 
       const matchedHashSet = new Set(results.map(r => r.phoneHash));
@@ -157,8 +158,9 @@ export default function ContactsScreen() {
 
       setMatched(matchedRows);
       setInvite(inviteRows);
-    } catch (e: any) {
-      setError(e?.message ?? 'Contact scan failed');
+    } catch (e) {
+      // Rows from an earlier scan stay on screen; only the error is recorded.
+      setLoadError(e);
     } finally {
       setScanning(false);
     }
@@ -172,7 +174,7 @@ export default function ContactsScreen() {
       const res = await createDirectChat({ userId: m.id });
       router.replace({ pathname: '/chat', params: { id: res.id } } as any);
     } catch (e: any) {
-      Alert.alert('Could not open chat', e?.message ?? 'Try again');
+      Alert.alert('Could not open chat', friendlyError(e, 'Please try again.'));
     } finally {
       setOpeningId(null);
     }
@@ -192,7 +194,7 @@ export default function ContactsScreen() {
         await Share.share({ message, title: 'Invite to VaultChat' });
       }
     } catch (e: any) {
-      Alert.alert('Could not open invite', e?.message ?? 'Try again');
+      Alert.alert('Could not open invite', friendlyError(e, 'Please try again.'));
     }
   }, []);
 
@@ -278,6 +280,11 @@ export default function ContactsScreen() {
         <View style={S.errorBar}>
           <Text style={S.errorTxt}>{error}</Text>
         </View>
+      )}
+
+      {loadError != null && (flat.length === 0
+        ? <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't check which of your contacts are on VaultChat." onRetry={scan} retrying={scanning} />
+        : <LoadError compact error={loadError} fallback="Couldn't refresh your contacts." onRetry={scan} retrying={scanning} />
       )}
 
       {flat.length > 0 && (

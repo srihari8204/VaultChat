@@ -20,11 +20,12 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { scheduleEncryptedMessage } from '../lib/chatService';
 import { putScheduledCopy } from '../lib/scheduledLocalCopy';
+import { friendlyError } from '../lib/friendlyError';
+import { useDatePicker } from '../components/ui/DatePicker';
 
 const QUICK_TIMES: { label: string; mins: number }[] = [
   { label: 'In 30 min',      mins: 30 },
@@ -84,7 +85,7 @@ export default function ScheduleMessageScreen() {
         [{ text: 'OK', onPress: () => router.back() }],
       );
     } catch (e: any) {
-      Alert.alert('Could not schedule', e?.message ?? 'Try again');
+      Alert.alert('Could not schedule', friendlyError(e, 'Couldn’t schedule your message.'));
     } finally {
       setScheduling(false);
     }
@@ -92,25 +93,18 @@ export default function ScheduleMessageScreen() {
 
   const sendIn = useCallback((mins: number) => doSchedule(scheduleTimeFor(mins)), [doSchedule]);
 
-  // Custom date → then time → set as the chosen datetime (Android sequential pickers).
-  const pickCustom = useCallback(() => {
-    const base = customWhen ?? new Date(Date.now() + 60 * 60 * 1000);
-    DateTimePickerAndroid.open({
-      value: base, mode: 'date', minimumDate: new Date(),
-      onChange: (_e, date) => {
-        if (!date) return;
-        DateTimePickerAndroid.open({
-          value: base, mode: 'time', is24Hour: false,
-          onChange: (_e2, time) => {
-            if (!time) return;
-            const when = new Date(date);
-            when.setHours(time.getHours(), time.getMinutes(), 0, 0);
-            setCustomWhen(when);
-          },
-        });
-      },
+  // Custom date + time. The shared picker works on both platforms (date then
+  // time dialogs on Android, one sheet on iOS) and only reports a confirmed pick.
+  const picker = useDatePicker();
+  const pickCustom = () => {
+    picker.open({
+      value: customWhen ?? new Date(Date.now() + 60 * 60 * 1000),
+      mode: 'datetime',
+      minimumDate: new Date(),
+      title: 'Send at',
+      onPick: setCustomWhen,
     });
-  }, [customWhen]);
+  };
 
   return (
     <View style={S.screen}>
@@ -193,6 +187,7 @@ export default function ScheduleMessageScreen() {
           Cancel any pending one from <Text style={{ color: colors.primary }}>Scheduled</Text>.
         </Text>
       </ScrollView>
+      {picker.element}
     </View>
   );
 }

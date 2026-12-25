@@ -3,6 +3,9 @@
 // Controls lib/vaultBeamSettings. Manual is the default (no change for existing
 // users). Files ≥ 2.5 GB always require manual approval regardless of these
 // settings (VB_AUTO_MAX_BYTES, enforced in the engine).
+//
+// The engine only reads these settings when VB_AUTODOWNLOAD is on. While it is
+// off the controls are not shown at all — they would change nothing.
 
 import React from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Switch, StatusBar, Platform } from 'react-native';
@@ -40,10 +43,12 @@ export default function VaultBeamSettings() {
         {!VB_AUTODOWNLOAD && (
           <View style={[styles.notice, { backgroundColor: C.surface, borderColor: C.border }]}>
             <Ionicons name="information-circle-outline" size={16} color={C.textDim} />
-            <Text style={[styles.noticeTxt, { color: C.textDim }]}>Auto-download is disabled in this build. These preferences are saved and take effect when it's enabled.</Text>
+            <Text style={[styles.noticeTxt, { color: C.textDim }]}>Auto-download is not available in this version. Every incoming VaultBeam file waits until you tap Accept.</Text>
           </View>
         )}
 
+        {VB_AUTODOWNLOAD && (
+          <>
         {/* Mode */}
         <Section title="Mode" colors={C}>
           <Radio label="Manual approval" desc="Tap Accept for every file (current behavior)" active={s.mode === 'manual'} onPress={() => patchSettings({ mode: 'manual' as VBMode })} card={card} colors={C} />
@@ -75,6 +80,8 @@ export default function VaultBeamSettings() {
               <Toggle label="Only while charging" value={s.onlyCharging} onValueChange={(v) => patchSettings({ onlyCharging: v })} card={card} colors={C} />
               <Toggle label="Don't auto-download when battery is low" value={s.notLowBattery} onValueChange={(v) => patchSettings({ notLowBattery: v })} card={card} colors={C} />
             </Section>
+          </>
+        )}
           </>
         )}
         <View style={{ height: 30 }} />

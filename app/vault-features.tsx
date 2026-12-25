@@ -4,72 +4,52 @@ import { Ionicons } from '@expo/vector-icons';
 //
 // 1. Temp Chat Codes — generate a time-limited invite code
 //    that auto-expires and can only be used once
-// 2. Disappearing Messages — set default timer for all chats
-// 3. Fake PIN (Decoy Mode) — secondary PIN that opens a clean
-//    decoy account with no messages
-// 4. Screen Lock Timer — auto-lock after X minutes of inactivity
-// 5. Email Share — share encrypted chat transcript via email
-// 6. Chat Backup — export encrypted backup to email
+// 2. Disappearing Messages — the account's default timer for new chats
+//    (the same server setting Settings shows)
+// 3. Decoy / Duress PIN — link to /duresspin
+// 4. App Lock — link to Device MFA in Settings
+// 5. Export — where chat export and the Vault file-list export live
+//
+// Every control here does something. The lock-after timer and the four
+// "privacy" switches that used to be on this screen only wrote a SecureStore
+// blob that nothing in the app ever read, so they were removed.
 
 import { BRAND_ACCENT } from '../constants/theme';
 import React, { useState, useEffect } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet,
-  ScrollView, Switch, Alert, ActivityIndicator,
+  ScrollView, Alert, ActivityIndicator,
   Modal, TextInput, Share,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as SecureStore from 'expo-secure-store';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
-import { createSyncCode } from '../lib/chatService';
+import { createSyncCode, getSettings, updateSettings } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 
 // ─────────────────────────────────────────────────────────────────
 // Types
 // ─────────────────────────────────────────────────────────────────
 
-type DisappearTimer = 'off' | '5m' | '1h' | '24h' | '7d' | '30d' | '90d';
-type LockTimer      = '1m' | '5m' | '15m' | '30m' | 'never';
-
 interface VaultSettings {
-  disappearTimer:     DisappearTimer;
-  lockTimer:          LockTimer;
   fakePinEnabled:     boolean;
-  screenshotAlert:    boolean;
-  incognitoKeyboard:  boolean;
-  hidePreviewInApp:   boolean;
-  hideChatPreview:    boolean;
 }
 
 // ─────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────
 
-const DISAPPEAR_OPTIONS: { label: string; value: DisappearTimer }[] = [
-  { label: 'Off',      value: 'off' },
-  { label: '5 min',   value: '5m'  },
-  { label: '1 hour',  value: '1h'  },
-  { label: '24 hours',value: '24h' },
-  { label: '7 days',  value: '7d'  },
-  { label: '30 days', value: '30d' },
-  { label: '90 days', value: '90d' },
-];
-
-const LOCK_OPTIONS: { label: string; value: LockTimer }[] = [
-  { label: '1 minute',  value: '1m'    },
-  { label: '5 minutes', value: '5m'    },
-  { label: '15 minutes',value: '15m'   },
-  { label: '30 minutes',value: '30m'   },
-  { label: 'Never',     value: 'never' },
+// Same presets as the per-chat timer and Settings.
+const DISAPPEAR_OPTIONS: { label: string; seconds: number }[] = [
+  { label: 'Off',      seconds: 0 },
+  { label: '24 hours', seconds: 86400 },
+  { label: '7 days',   seconds: 7 * 86400 },
+  { label: '90 days',  seconds: 90 * 86400 },
 ];
 
 const DEFAULT_SETTINGS: VaultSettings = {
-  disappearTimer:    'off',
-  lockTimer:         '5m',
   fakePinEnabled:    false,
-  screenshotAlert:   true,
-  incognitoKeyboard: true,
-  hidePreviewInApp:  true,
-  hideChatPreview:   false,
 };
 
 // ─────────────────────────────────────────────────────────────────
@@ -109,13 +89,38 @@ export default function VaultFeaturesScreen() {
 
   // Disappear picker modal
   const [showDisappear, setShowDisappear] = useState(false);
-  // Lock timer picker modal
-  const [showLock,      setShowLock]      = useState(false);
+  // Default disappearing timer, in seconds. An account setting kept on the
+  // server; null until it has been read.
+  const [disappearSeconds, setDisappearSeconds] = useState<number | null>(null);
 
   // ── Load settings ─────────────────────────────────────────────
   useEffect(() => {
     loadSettings();
+    loadDisappear();
   }, []);
+
+  const loadDisappear = async () => {
+    try {
+      const s = await getSettings();
+      setDisappearSeconds(s.defaultDisappearingSeconds ?? 0);
+    } catch {}
+  };
+
+  const saveDisappear = async (seconds: number) => {
+    const prev = disappearSeconds;
+    setDisappearSeconds(seconds);
+    try {
+      await updateSettings({ defaultDisappearingSeconds: seconds });
+    } catch (e: any) {
+      setDisappearSeconds(prev);
+      Alert.alert('Not saved', friendlyError(e, 'Could not save the default timer.'));
+    }
+  };
+
+  const disappearLabel = disappearSeconds == null
+    ? '—'
+    : DISAPPEAR_OPTIONS.find(o => o.seconds === disappearSeconds)?.label
+      ?? (disappearSeconds >= 86400 ? `${Math.round(disappearSeconds / 86400)} days` : `${Math.round(disappearSeconds / 3600)} hours`);
 
   const loadSettings = async () => {
     try {
@@ -164,7 +169,7 @@ export default function VaultFeaturesScreen() {
       setCodeExpiry(expiryStr);
       setCodeCopied(false);
     } catch (e: any) {
-      Alert.alert('Error', e.message);
+      Alert.alert('Error', friendlyError(e, 'Could not create an invite code.'));
     } finally {
       setGeneratingCode(false);
     }
@@ -188,10 +193,11 @@ export default function VaultFeaturesScreen() {
   };
 
   const handleRevokeCode = async () => {
-    Alert.alert('Revoke Code', 'This will invalidate the current invite code.', [
+    // There is no server call that cancels a code, so this only forgets it here.
+    Alert.alert('Remove Code', 'This removes the code from this screen. Anyone who already has it can still use it until it expires.', [
       { text: 'Cancel', style: 'cancel' },
       {
-        text: 'Revoke', style: 'destructive',
+        text: 'Remove', style: 'destructive',
         onPress: async () => {
           await SecureStore.deleteItemAsync('vault_chat_code');
           await SecureStore.deleteItemAsync('vault_chat_code_expiry');
@@ -231,7 +237,7 @@ export default function VaultFeaturesScreen() {
         'When someone enters this PIN, they will see an empty VaultChat account with no messages or contacts.'
       );
     } catch (e: any) {
-      Alert.alert('Error', e.message);
+      Alert.alert('Error', friendlyError(e, 'Could not save the PIN.'));
     } finally {
       setSavingFakePin(false);
     }
@@ -292,7 +298,7 @@ export default function VaultFeaturesScreen() {
             <View>
               <Text style={styles.sectionTitle}>Temp Chat Code</Text>
               <Text style={styles.sectionDesc}>
-                Single-use invite code — expires in 24 hours
+                Single-use invite code — expires in 5 minutes
               </Text>
             </View>
           </View>
@@ -323,7 +329,7 @@ export default function VaultFeaturesScreen() {
                   onPress={handleRevokeCode}
                 >
                   <Text style={[styles.codeBtnText, styles.codeBtnTextRevoke]}>
-                    🗑️ Revoke
+                    🗑️ Remove
                   </Text>
                 </TouchableOpacity>
               </View>
@@ -349,29 +355,34 @@ export default function VaultFeaturesScreen() {
             <View>
               <Text style={styles.sectionTitle}>Disappearing Messages</Text>
               <Text style={styles.sectionDesc}>
-                Auto-delete all new messages after set time
+                Default timer for new chats you start
               </Text>
             </View>
           </View>
 
           <TouchableOpacity
             style={styles.pickerRow}
-            onPress={() => setShowDisappear(true)}
+            onPress={() => {
+              if (disappearSeconds == null) {
+                Alert.alert('Not available', 'Could not load this setting. Check your connection and try again.');
+                loadDisappear();
+                return;
+              }
+              setShowDisappear(true);
+            }}
           >
             <Text style={styles.pickerLabel}>Default timer</Text>
             <View style={styles.pickerValue}>
-              <Text style={styles.pickerValueText}>
-                {DISAPPEAR_OPTIONS.find(o => o.value === settings.disappearTimer)?.label}
-              </Text>
+              <Text style={styles.pickerValueText}>{disappearLabel}</Text>
               <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
             </View>
           </TouchableOpacity>
 
-          {settings.disappearTimer !== 'off' && (
+          {!!disappearSeconds && (
             <View style={styles.infoBanner}>
               <Text style={styles.infoBannerText}>
-                ⏱️  All new messages will auto-delete after{' '}
-                {DISAPPEAR_OPTIONS.find(o => o.value === settings.disappearTimer)?.label}
+                ⏱️  Messages in new chats you start will auto-delete after{' '}
+                {disappearLabel}. Chats you already have keep their own timer.
               </Text>
             </View>
           )}
@@ -394,96 +405,37 @@ export default function VaultFeaturesScreen() {
           </View>
         </TouchableOpacity>
 
-        {/* ── 4. Auto Screen Lock ── */}
-        <View style={styles.section}>
+        {/* ── 4. App lock → the real setting. (The "Lock after" picker that was
+            here saved a value nothing read. The app lock is Device MFA.) */}
+        <TouchableOpacity style={styles.section} activeOpacity={0.7} onPress={() => router.push('/settings' as any)}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionIcon}>🔒</Text>
-            <View>
-              <Text style={styles.sectionTitle}>Auto Screen Lock</Text>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.sectionTitle}>App Lock</Text>
               <Text style={styles.sectionDesc}>
-                Lock app after inactivity
+                Lock VaultChat with your device PIN, fingerprint or face. Turn on Device MFA in Settings.
               </Text>
             </View>
+            <Ionicons name="chevron-forward" size={18} color="#9CA3AF" style={{ marginLeft: 'auto' }} />
           </View>
+        </TouchableOpacity>
 
-          <TouchableOpacity
-            style={styles.pickerRow}
-            onPress={() => setShowLock(true)}
-          >
-            <Text style={styles.pickerLabel}>Lock after</Text>
-            <View style={styles.pickerValue}>
-              <Text style={styles.pickerValueText}>
-                {LOCK_OPTIONS.find(o => o.value === settings.lockTimer)?.label}
-              </Text>
-              <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
-            </View>
-          </TouchableOpacity>
-        </View>
-
-        {/* ── 5. Privacy toggles ── */}
-        <View style={styles.section}>
-          <Text style={styles.toggleSectionLabel}>PRIVACY SETTINGS</Text>
-
-          {[
-            {
-              key:   'screenshotAlert',
-              icon:  '📸',
-              title: 'Screenshot Alerts',
-              desc:  'Notify you when someone screenshots your status',
-            },
-            {
-              key:   'incognitoKeyboard',
-              icon:  '⌨️',
-              title: 'Incognito Keyboard',
-              desc:  'Prevent keyboard from learning your messages',
-            },
-            {
-              key:   'hidePreviewInApp',
-              icon:  '🫥',
-              title: 'Hide In-App Previews',
-              desc:  'Blur notification previews inside app',
-            },
-            {
-              key:   'hideChatPreview',
-              icon:  '🔕',
-              title: 'Hide Chat Preview',
-              desc:  'Hide message text in notification tray',
-            },
-          ].map(({ key, icon, title, desc }) => (
-            <View key={key} style={styles.toggleRow}>
-              <Text style={styles.toggleIcon}>{icon}</Text>
-              <View style={styles.toggleInfo}>
-                <Text style={styles.toggleTitle}>{title}</Text>
-                <Text style={styles.toggleDesc}>{desc}</Text>
-              </View>
-              <Switch
-                value={settings[key as keyof VaultSettings] as boolean}
-                onValueChange={v => saveSetting(key as keyof VaultSettings, v)}
-                trackColor={{ false: '#E5E7EB', true: '#D1FAE5' }}
-                thumbColor={
-                  settings[key as keyof VaultSettings] ? BRAND_ACCENT : '#6B7280'
-                }
-              />
-            </View>
-          ))}
-        </View>
-
-        {/* ── 6. Export / Share ── */}
+        {/* ── 5. Export ── */}
         <View style={styles.section}>
           <Text style={styles.toggleSectionLabel}>EXPORT</Text>
 
           <TouchableOpacity
             style={styles.exportRow}
             onPress={() => Alert.alert(
-              'Export Chat',
-              'Select a chat to export an encrypted transcript.',
+              'Export a chat',
+              'Open the chat, tap the name at the top, then choose "Export chat". The exported file is not encrypted.',
               [{ text: 'OK', onPress: () => router.push('/(tabs)/chats') }]
             )}
           >
             <Text style={styles.exportIcon}>📧</Text>
             <View style={styles.exportInfo}>
-              <Text style={styles.exportTitle}>Email Encrypted Transcript</Text>
-              <Text style={styles.exportDesc}>Share a chat history via email</Text>
+              <Text style={styles.exportTitle}>Export a Chat</Text>
+              <Text style={styles.exportDesc}>Save a chat as text or HTML — the file is not encrypted</Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
           </TouchableOpacity>
@@ -494,8 +446,8 @@ export default function VaultFeaturesScreen() {
           >
             <Text style={styles.exportIcon}>🔒</Text>
             <View style={styles.exportInfo}>
-              <Text style={styles.exportTitle}>Vault Backup</Text>
-              <Text style={styles.exportDesc}>Backup vault files to email</Text>
+              <Text style={styles.exportTitle}>Vault File List</Text>
+              <Text style={styles.exportDesc}>Open the Vault to export the list of your files — not the files themselves</Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
           </TouchableOpacity>
@@ -521,65 +473,23 @@ export default function VaultFeaturesScreen() {
             <Text style={modalStyles.title}>Disappearing Messages</Text>
             {DISAPPEAR_OPTIONS.map(opt => (
               <TouchableOpacity
-                key={opt.value}
+                key={opt.seconds}
                 style={[
                   modalStyles.option,
-                  settings.disappearTimer === opt.value && modalStyles.optionActive,
+                  disappearSeconds === opt.seconds && modalStyles.optionActive,
                 ]}
                 onPress={() => {
-                  saveSetting('disappearTimer', opt.value);
+                  saveDisappear(opt.seconds);
                   setShowDisappear(false);
                 }}
               >
                 <Text style={[
                   modalStyles.optionText,
-                  settings.disappearTimer === opt.value && modalStyles.optionTextActive,
+                  disappearSeconds === opt.seconds && modalStyles.optionTextActive,
                 ]}>
                   {opt.label}
                 </Text>
-                {settings.disappearTimer === opt.value && (
-                  <Ionicons name="checkmark" size={16} color={BRAND_ACCENT} />
-                )}
-              </TouchableOpacity>
-            ))}
-          </View>
-        </TouchableOpacity>
-      </Modal>
-
-      {/* ── Lock timer picker ── */}
-      <Modal
-        visible={showLock}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setShowLock(false)}
-      >
-        <TouchableOpacity
-          style={modalStyles.overlay}
-          activeOpacity={1}
-          onPress={() => setShowLock(false)}
-        >
-          <View style={modalStyles.panel}>
-            <View style={modalStyles.handle} />
-            <Text style={modalStyles.title}>Auto Screen Lock</Text>
-            {LOCK_OPTIONS.map(opt => (
-              <TouchableOpacity
-                key={opt.value}
-                style={[
-                  modalStyles.option,
-                  settings.lockTimer === opt.value && modalStyles.optionActive,
-                ]}
-                onPress={() => {
-                  saveSetting('lockTimer', opt.value);
-                  setShowLock(false);
-                }}
-              >
-                <Text style={[
-                  modalStyles.optionText,
-                  settings.lockTimer === opt.value && modalStyles.optionTextActive,
-                ]}>
-                  {opt.label}
-                </Text>
-                {settings.lockTimer === opt.value && (
+                {disappearSeconds === opt.seconds && (
                   <Ionicons name="checkmark" size={16} color={BRAND_ACCENT} />
                 )}
               </TouchableOpacity>
@@ -595,6 +505,7 @@ export default function VaultFeaturesScreen() {
         animationType="slide"
         onRequestClose={() => setShowFakePin(false)}
       >
+        <KeyboardAvoid style={{ flex: 1 }}>
         <TouchableOpacity
           style={modalStyles.overlay}
           activeOpacity={1}
@@ -652,6 +563,7 @@ export default function VaultFeaturesScreen() {
             </View>
           </View>
         </TouchableOpacity>
+        </KeyboardAvoid>
       </Modal>
     </View>
   );
@@ -745,15 +657,6 @@ const styles = StyleSheet.create({
     fontSize: 10, fontWeight: 'bold', color: '#6B7280',
     letterSpacing: 0.8, marginBottom: 10,
   },
-  toggleRow: {
-    flexDirection: 'row', alignItems: 'center',
-    paddingVertical: 10, gap: 12,
-    borderBottomWidth: 0.5, borderBottomColor: '#F3F4F6',
-  },
-  toggleIcon:   { fontSize: 20 },
-  toggleInfo:   { flex: 1 },
-  toggleTitle:  { fontSize: 13, fontWeight: 'bold', color: '#000000', marginBottom: 2 },
-  toggleDesc:   { fontSize: 11, color: '#6B7280', lineHeight: 15 },
 
   // Export rows
   exportRow: {

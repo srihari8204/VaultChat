@@ -54,9 +54,11 @@ export async function uploadFace(localUri: string): Promise<boolean> {
     body: form,
   });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try { const j: any = await res.json(); if (j?.error) msg = j.error; } catch {}
-    throw new Error(msg);
+    let msg = '';
+    try { const j: any = await res.json(); if (typeof j?.error === 'string') msg = j.error; } catch {}
+    const err: any = new Error(msg || "Couldn't upload the photo. Please try again.");
+    err.status = res.status;
+    throw err;
   }
   return true;
 }

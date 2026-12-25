@@ -15,7 +15,8 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { EmailAccountPicker } from '../components/auth/EmailAccountPicker';
 import { PhoneField, toE164 } from '../components/auth/PhoneField';
-import { lookupUser, onboarding, sendEmailOtp, onboardingError } from '../lib/onboarding';
+import { lookupUser, onboarding, sendEmailOtp } from '../lib/onboarding';
+import { friendlyError } from '../lib/friendlyError';
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -41,8 +42,13 @@ export default function OnboardLanding() {
       const cleanEmail = email.trim().toLowerCase();
       onboarding.set({ email: cleanEmail, phone: e164 });
       const r = await lookupUser(cleanEmail, e164);
-      if (r.exists && r.userId) {
+      // An account whose sign-up was never finished has no MPIN to enter:
+      // it goes back through sign-up, which picks that account up again.
+      if (r.exists && r.userId && r.onboardingComplete !== false) {
         router.push({ pathname: '/mpin-entry', params: { userId: r.userId } } as any);
+      } else if (r.exists) {
+        await sendEmailOtp(cleanEmail);
+        router.push('/email-verify' as any);
       } else if (r.conflict === 'phone') {
         Alert.alert('Mobile already registered', 'This mobile number is already registered with another email account. Use that email, or a different mobile number.');
       } else if (r.conflict === 'email') {
@@ -52,7 +58,7 @@ export default function OnboardLanding() {
         router.push('/email-verify' as any);
       }
     } catch (e: any) {
-      Alert.alert('Could not continue', onboardingError(e, 'Please try again'));
+      Alert.alert('Could not continue', friendlyError(e, 'Please try again.'));
     } finally {
       setBusy(false);
     }

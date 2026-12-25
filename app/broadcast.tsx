@@ -15,6 +15,8 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getSocket } from '../lib/socket';
 import { readCache, writeCache } from '../lib/localCache';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   listChannels, createChannel, joinChannel, listChannelPosts, postToChannel,
   type Channel, type ChannelPost,
@@ -33,6 +35,8 @@ export default function BroadcastScreen() {
   const router = useRouter();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [showJoin, setShowJoin] = useState(false);
   const [name, setName] = useState('');
@@ -42,17 +46,20 @@ export default function BroadcastScreen() {
 
   const [selected, setSelected] = useState<Channel | null>(null);
   const [posts, setPosts] = useState<ChannelPost[]>([]);
+  const [postsLoading, setPostsLoading] = useState(false);
+  const [postsError, setPostsError] = useState<unknown>(null);
   const [postText, setPostText] = useState('');
   const [posting, setPosting] = useState(false);
 
-  const load = useCallback(async (hasCache: boolean) => {
+  const load = useCallback(async () => {
     try {
       const list = await listChannels();
       setChannels(list);
+      setLoadError(null);
       writeCache(CACHE_KEY, list);
     }
-    // Keep cached channels if we have them; only alert on a cold load.
-    catch (e: any) { if (!hasCache) Alert.alert('Error', e?.message ?? 'Failed to load channels'); }
+    // Keep whatever is on screen (cached channels); the error is shown above it.
+    catch (e) { setLoadError(e); }
     finally { setLoading(false); }
   }, []);
 
@@ -60,9 +67,15 @@ export default function BroadcastScreen() {
     (async () => {
       const cached = await readCache<Channel[]>(CACHE_KEY);
       if (cached) { setChannels(cached); setLoading(false); }
-      await load(!!cached);
+      await load();
     })();
   }, [load]);
+
+  const retry = async () => {
+    setRetrying(true);
+    await load();
+    setRetrying(false);
+  };
 
   // Realtime: while viewing a channel, join its room and prepend live posts.
   useEffect(() => {
@@ -93,7 +106,7 @@ export default function BroadcastScreen() {
       setShowCreate(false); setName(''); setDesc('');
       setChannels(prev => [ch, ...prev]);
       Alert.alert('Channel created', `Invite code: ${ch.inviteCode}\nShare it to let people subscribe.`);
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not create channel'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not create the channel.')); }
     finally { setBusy(false); }
   };
 
@@ -106,15 +119,25 @@ export default function BroadcastScreen() {
       setShowJoin(false); setJoinCode('');
       setChannels(prev => prev.some(c => c.id === ch.id) ? prev : [ch, ...prev]);
       Alert.alert('Joined', `You are now subscribed to ${ch.name}.`);
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not join'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not join that channel.')); }
     finally { setBusy(false); }
   };
 
-  const openChannel = async (ch: Channel) => {
+  const loadPosts = async (ch: Channel) => {
+    setPostsLoading(true);
+    try {
+      setPosts(await listChannelPosts(ch.id, { limit: 50 }));
+      setPostsError(null);
+    }
+    catch (e) { setPostsError(e); }
+    finally { setPostsLoading(false); }
+  };
+
+  const openChannel = (ch: Channel) => {
     setSelected(ch);
     setPosts([]);
-    try { setPosts(await listChannelPosts(ch.id, { limit: 50 })); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Failed to load posts'); }
+    setPostsError(null);
+    loadPosts(ch);
   };
 
   const sendPost = async () => {
@@ -124,7 +147,7 @@ export default function BroadcastScreen() {
       const post = await postToChannel(selected.id, postText.trim());
       setPosts(prev => [post, ...prev]);
       setPostText('');
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not post'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not post. Please try again.')); }
     finally { setPosting(false); }
   };
 
@@ -137,7 +160,7 @@ export default function BroadcastScreen() {
       <View style={s.container}>
         <Stack.Screen options={{ headerShown: false }} />
         <View style={s.header}>
-          <TouchableOpacity onPress={() => { setSelected(null); setPosts([]); }} style={s.backBtn} hitSlop={10}>
+          <TouchableOpacity onPress={() => { setSelected(null); setPosts([]); setPostsError(null); }} style={s.backBtn} hitSlop={10}>
             <Ionicons name="arrow-back" size={24} color={colors.text} />
           </TouchableOpacity>
           <Text style={s.title} numberOfLines={1}>{selected.name}</Text>
@@ -153,6 +176,17 @@ export default function BroadcastScreen() {
           {!!selected.description && <Text style={s.channelDesc}>{selected.description}</Text>}
         </View>
 
+        {postsError != null && posts.length > 0 && (
+          <LoadError compact error={postsError} fallback="Couldn't refresh this channel's posts." onRetry={() => loadPosts(selected)} retrying={postsLoading} />
+        )}
+
+        {posts.length === 0 && (postsLoading || postsError != null) ? (
+          <View style={{ flex: 1, justifyContent: 'center' }}>
+            {postsError != null
+              ? <LoadError error={postsError} fallback="Couldn't load this channel's posts." onRetry={() => loadPosts(selected)} retrying={postsLoading} />
+              : <ActivityIndicator color={colors.primary} />}
+          </View>
+        ) : (
         <FlatList
           data={posts}
           inverted
@@ -167,6 +201,7 @@ export default function BroadcastScreen() {
           ListEmptyComponent={<View style={s.emptyBox}><Text style={s.emptyTxt}>No posts yet</Text></View>}
           contentContainerStyle={{ padding: 12 }}
         />
+        )}
 
         {selected.isAdmin ? (
           <View style={s.postBar}>
@@ -213,8 +248,14 @@ export default function BroadcastScreen() {
         </TouchableOpacity>
       </View>
 
+      {loadError != null && channels.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your channels." onRetry={retry} retrying={retrying} />
+      )}
+
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
+      ) : loadError != null && channels.length === 0 ? (
+        <LoadError error={loadError} fallback="Couldn't load your channels." onRetry={retry} retrying={retrying} />
       ) : (
         <FlatList
           data={channels}

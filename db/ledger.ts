@@ -39,7 +39,7 @@ export interface LedgerUpdate {
 }
 
 type NewLedger = Omit<LedgerEntry, 'id' | 'created_at' | 'last_updated' | 'remaining' | 'status'> &
-  Partial<Pick<LedgerEntry, 'remaining' | 'status'>>;
+  Partial<Pick<LedgerEntry, 'remaining' | 'status' | 'created_at'>>;
 
 export async function insertLedger(row: NewLedger): Promise<LedgerEntry> {
   const d = await financeDb();
@@ -49,7 +49,7 @@ export async function insertLedger(row: NewLedger): Promise<LedgerEntry> {
     id: uuid(),
     remaining: row.remaining ?? row.principal,
     status: row.status ?? 'running',
-    created_at: t,
+    created_at: row.created_at ?? t,   // an imported ledger keeps its original date
     last_updated: t,
   };
   await d.runAsync(
@@ -115,6 +115,13 @@ export async function listLedgerUpdates(ledgerId: string): Promise<LedgerUpdate[
   return d.getAllAsync<LedgerUpdate>(`SELECT * FROM ledger_updates WHERE ledger_id = ? ORDER BY updated_at DESC`, [ledgerId]);
 }
 
+/** Every payment recorded on any of a user's ledgers (reports total them by date). */
+export async function listLedgerUpdatesForUser(userId: string): Promise<LedgerUpdate[]> {
+  const d = await financeDb();
+  return d.getAllAsync<LedgerUpdate>(
+    `SELECT u.* FROM ledger_updates u JOIN ledger_entries l ON l.id = u.ledger_id WHERE l.user_id = ? ORDER BY u.updated_at DESC`, [userId]);
+}
+
 type EditableFields = Pick<LedgerEntry,
   'name' | 'mobile' | 'interest_type' | 'principal' | 'rate' | 'rate_mode' | 'period' | 'start_date' | 'end_date' | 'notes'>;
 
@@ -137,4 +144,4 @@ export async function setLedgerStatus(id: string, status: LedgerStatus): Promise
   await d.runAsync(`UPDATE ledger_entries SET status = ?, last_updated = ? WHERE id = ?`, [status, now(), id]);
 }
 
-export default { insertLedger, listLedger, getLedger, deleteLedger, restoreLedger, addLedgerUpdate, listLedgerUpdates, updateLedgerDetails, setLedgerStatus };
+export default { insertLedger, listLedger, getLedger, deleteLedger, restoreLedger, addLedgerUpdate, listLedgerUpdates, listLedgerUpdatesForUser, updateLedgerDetails, setLedgerStatus };

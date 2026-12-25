@@ -7,6 +7,8 @@
 // encryption card now reflects the real E2EE_ENABLED flag so we don't claim a
 // guarantee the build doesn't yet provide.
 
+import { unwrapPreview } from '../lib/linkPreview';
+import { getCachedMessages } from '../lib/localDb';
 import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
@@ -22,11 +24,12 @@ import { useTheme } from '../lib/theme';
 import { E2EE_ENABLED } from '../constants/flags';
 import { getAccessToken } from '../lib/api';
 import {
-  getChat, getMessages, muteChat, listBlocks, blockUser, unblockUser, reportUser,
+  getChat, getMessages, muteChat, listBlocks, blockUser, unblockUser, reportUser, looksEncrypted,
   decryptFromChat, attachmentUrl, getCommonGroups, type Message, type ChatMember,
 } from '../lib/chatService';
 import { getDecryptedAttachmentUri, parseMediaContent } from '../lib/mediaAttachments';
 import { readCache, writeCache } from '../lib/localCache';
+import { friendlyError } from '../lib/friendlyError';
 import { Avatar } from '../components/ui';
 
 const { width: SW } = Dimensions.get('window');
@@ -89,9 +92,9 @@ export default function ContactInfoScreen() {
         if (cached.peer) setPeer(cached.peer);
         setMuted(cached.muted);
         setBlocked(cached.blocked);
-        setMedia(cached.media);
+        // A snapshot saved before view-once media was excluded can still hold it.
+        setMedia(cached.media.filter(m => !m.meta?.viewOnce));
         setFiles(cached.files);
-        setLinks(cached.links);
         setLoading(false);
         painted = true;
       }
@@ -117,12 +120,13 @@ export default function ContactInfoScreen() {
             ?? chat.members.find((m: ChatMember) => m.userId === peerUid);
           if (p) { nextPeer = p; setPeer(p); }
         }
-        const buckets = msgs ? classify(msgs as Message[]) : { media, files, links };
+        const buckets = msgs ? classify(msgs as Message[]) : { media, files };
 
         if (chatId || peerUid) {
           writeCache<ContactInfoCache>(cacheKey, {
             peer: nextPeer, muted: nextMuted, blocked: nextBlocked,
-            media: buckets.media, files: buckets.files, links: buckets.links,
+            // Links are never cached here: they come from decrypted message text.
+            media: buckets.media, files: buckets.files, links: [],
           });
         }
       } catch {
@@ -138,19 +142,39 @@ export default function ContactInfoScreen() {
     const med: Message[] = [], fil: FileHit[] = [], lnk: LinkHit[] = [];
     for (const m of msgs) {
       if (m.deletedAt) continue;
+      // View-once media may only be shown by the chat bubble's protected viewer
+      // (fetching a thumbnail here would also burn the recipient's one view).
+      if (m.meta?.viewOnce) continue;
       if (m.type === 'image' || m.type === 'video') med.push(m);
-      else if (m.type === 'file') fil.push({ id: m.id, name: m.meta?.fileName || m.meta?.name || 'File' });
-      else if (m.type === 'text' && m.content) {
-        const found = m.content.match(URL_RE);
-        if (found) for (const u of found) lnk.push({ id: m.id, url: u });
-      }
+      else if (m.type === 'file') fil.push({ id: m.id, name: m.meta?.filename || m.meta?.fileName || m.meta?.name || 'File' });
     }
-    const out = { media: med.slice(0, 9), files: fil.slice(0, 5), links: lnk.slice(0, 5) };
+    const out = { media: med.slice(0, 9), files: fil.slice(0, 5) };
     setMedia(out.media);
     setFiles(out.files);
-    setLinks(out.links);
     return out;
   };
+
+  // Shared links. The server only holds message text as ciphertext, so matching
+  // URLs in what it returns never found any — this list was always empty. Read
+  // them from the chat's local store instead: the text this device has already
+  // decrypted (the same source the media gallery and in-chat search use).
+  useEffect(() => {
+    if (!chatId) return;
+    let active = true;
+    (async () => {
+      const local = await getCachedMessages(String(chatId), 1000).catch(() => [] as Message[]);
+      const lnk: LinkHit[] = [];
+      for (const m of local) {
+        if (lnk.length >= 5) break;
+        if (m.deletedAt || m.type !== 'text' || !m.content || looksEncrypted(m.content)) continue;
+        if (m.expiresAt && Date.parse(m.expiresAt) <= Date.now()) continue;   // disappearing message, already gone
+        const found = unwrapPreview(m.content).text.match(URL_RE);
+        if (found) for (const u of found) lnk.push({ id: m.id, url: u });
+      }
+      if (active) setLinks(lnk.slice(0, 5));
+    })();
+    return () => { active = false; };
+  }, [chatId]);
 
   const lastSeenText = useCallback(() => {
     if (peer?.online) return 'Online';
@@ -164,7 +188,7 @@ export default function ContactInfoScreen() {
     if (!chatId) return;
     const next = !muted;
     setMuted(next);
-    try { await muteChat(chatId, next); } catch (e: any) { setMuted(!next); Alert.alert('Error', e?.message ?? 'Mute failed'); }
+    try { await muteChat(chatId, next); } catch (e: any) { setMuted(!next); Alert.alert('Error', friendlyError(e, next ? 'Couldn’t mute this chat.' : 'Couldn’t unmute this chat.')); }
   };
 
   const toggleBlock = () => {
@@ -174,7 +198,7 @@ export default function ContactInfoScreen() {
         { text: 'Cancel', style: 'cancel' },
         { text: 'Unblock', onPress: async () => {
           setBlocked(false);
-          try { await unblockUser(peerUid); } catch (e: any) { setBlocked(true); Alert.alert('Error', e?.message ?? 'Failed'); }
+          try { await unblockUser(peerUid); } catch (e: any) { setBlocked(true); Alert.alert('Error', friendlyError(e, `Couldn’t unblock ${displayName}.`)); }
         } },
       ]);
       return;
@@ -183,7 +207,7 @@ export default function ContactInfoScreen() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Block', style: 'destructive', onPress: async () => {
         setBlocked(true);
-        try { await blockUser(peerUid); } catch (e: any) { setBlocked(false); Alert.alert('Error', e?.message ?? 'Failed'); }
+        try { await blockUser(peerUid); } catch (e: any) { setBlocked(false); Alert.alert('Error', friendlyError(e, `Couldn’t block ${displayName}.`)); }
       } },
     ]);
   };
@@ -200,7 +224,7 @@ export default function ContactInfoScreen() {
           Alert.alert('Done', `${displayName} was reported and blocked.`);
         } catch (e: any) {
           setBlocked(false);
-          Alert.alert('Error', e?.message ?? 'Failed');
+          Alert.alert('Error', friendlyError(e, `Couldn’t report ${displayName}.`));
         }
       } },
     ]);
@@ -260,7 +284,7 @@ export default function ContactInfoScreen() {
           <View style={{ flexDirection: 'row', alignItems: 'center', paddingVertical: 8 }}>
             <View style={{ flex: 1, paddingRight: 12 }}>
               <Text style={{ color: colors.text, fontSize: 15, fontWeight: '600' }}>Share my viewing status</Text>
-              <Text style={{ color: colors.textDim, fontSize: 12, marginTop: 2 }}>Let {displayName} see when you're viewing this chat right now</Text>
+              <Text style={{ color: colors.textDim, fontSize: 12, marginTop: 2 }}>Let {displayName} see when you’re viewing this chat right now</Text>
             </View>
             <Switch value={shareViewing} onValueChange={toggleShareViewing} trackColor={{ true: colors.primary, false: colors.border }} thumbColor="#fff" />
           </View>
@@ -301,10 +325,12 @@ export default function ContactInfoScreen() {
           <View style={s.section}>
             <Text style={s.sectionTitle}>Shared Files</Text>
             {files.map(f => (
-              <View key={f.id} style={s.fileRow}>
+              <TouchableOpacity key={f.id} style={s.fileRow} activeOpacity={0.7}
+                onPress={() => router.push({ pathname: '/media-gallery', params: { chatId, tab: 'files' } } as any)}>
                 <View style={s.fileIcon}><Ionicons name="document-text-outline" size={20} color={colors.textDim} /></View>
                 <Text style={s.fileName} numberOfLines={1}>{f.name}</Text>
-              </View>
+                <Ionicons name="chevron-forward" size={16} color={colors.textFaint} />
+              </TouchableOpacity>
             ))}
           </View>
         )}

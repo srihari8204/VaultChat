@@ -8,6 +8,7 @@
 // the direct chat, and replace into it. Same path the in-app scanner uses, so
 // external and in-app scans behave identically.
 
+import { friendlyError } from '../../lib/friendlyError';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -56,7 +57,7 @@ export default function AddByVaultIdScreen() {
           ? `No VaultChat user found for @${vaultId}.`
           : e?.status === 401
             ? 'Sign in first, then open this link again.'
-            : (e?.message ?? 'Could not open this contact.');
+            : (friendlyError(e, 'Could not open this contact.'));
         setError(msg);
       }
     })();
@@ -72,7 +73,7 @@ export default function AddByVaultIdScreen() {
         params: { id, peerUid: peer.userId, peerName: peer.name || vaultId },
       } as any);
     } catch (e: any) {
-      setError(e?.message ?? 'Could not open this contact.');
+      setError(friendlyError(e, 'Could not open this contact.'));
     } finally { setBusy(false); }
   };
 

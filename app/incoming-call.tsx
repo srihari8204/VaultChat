@@ -5,6 +5,7 @@
 // /videocall or /voicecall with isIncoming=true so the call screen
 // answers the carried offer instead of creating a new one.
 
+import { dismissIncomingNotification, setInAppRinging } from '../lib/CallService';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -41,9 +42,10 @@ export default function IncomingCallScreen() {
   useEffect(() => {
     startRingtone();
     cancelIncomingCall();   // dismiss the OS full-screen call notification — in-app UI now owns the ring
+    setInAppRinging(true);  // …and the native push ring, which otherwise rings on top of this screen
     // Clear the ring-tracker when this screen goes away (so a fresh call from
     // the same person isn't de-duped away).
-    return () => { stopRingtone(); setRingingPeer(null); cancelIncomingCall(); };
+    return () => { stopRingtone(); setRingingPeer(null); cancelIncomingCall(); setInAppRinging(false); };
   }, []);
 
   // If opened from a push (offer empty), capture the WebRTC offer the caller
@@ -127,7 +129,8 @@ export default function IncomingCallScreen() {
   const decline = async () => {
     decidedRef.current = true;
     stopRingtone();
-    addCallLog({ chatId, peerUid, peerName: peerName || 'VaultChat user', kind: type === 'video' ? 'video' : 'audio', direction: 'missed', at: Date.now(), durationSec: 0 }).catch(() => {});
+    dismissIncomingNotification();   // handled: the caller's cancel must not post "Missed call"
+    addCallLog({ chatId, peerUid, peerName: peerName || 'VaultChat user', kind: type === 'video' ? 'video' : 'audio', direction: 'declined', at: Date.now(), durationSec: 0 }).catch(() => {});
     try {
       const s = await getSocket();
       s.emit('webrtc_end', { to: peerUid, chatId });

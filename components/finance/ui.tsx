@@ -59,10 +59,16 @@ export function Field(props: {
   );
 }
 
-export function DateField({ value, onPress }: { value: string; onPress: () => void }) {
+export function DateField({ value, onPress, onClear }: { value: string; onPress: () => void; onClear?: () => void }) {
   return (
     <TouchableOpacity style={s.dateField} onPress={onPress} activeOpacity={0.85}>
       <Text style={[s.dateTxt, !value && { color: FIN.faint }]}>{value || 'dd/mm/yyyy'}</Text>
+      {/* The Android system date dialog has no "clear" button (the iOS sheet does). */}
+      {!!onClear && !!value && Platform.OS === 'android' && (
+        <TouchableOpacity onPress={onClear} hitSlop={10} style={s.dateClear} accessibilityRole="button" accessibilityLabel="Clear date">
+          <Text style={s.dateClearTxt}>Clear</Text>
+        </TouchableOpacity>
+      )}
       <View style={s.dateBtn}><Ionicons name="calendar" size={18} color="#fff" /></View>
     </TouchableOpacity>
   );
@@ -95,15 +101,15 @@ export function Radio({ label, active, onPress }: { label: string; active: boole
 }
 
 // ── Buttons ─────────────────────────────────────────────────────────
-export function Btn({ label, onPress, kind = 'primary', icon, wide, style }: {
+export function Btn({ label, onPress, kind = 'primary', icon, wide, style, disabled }: {
   label: string; onPress: () => void; kind?: 'primary' | 'ghost' | 'danger';
-  icon?: IconName; wide?: boolean; style?: ViewStyle;
+  icon?: IconName; wide?: boolean; style?: ViewStyle; disabled?: boolean;
 }) {
   const ghost = kind === 'ghost';
   return (
     <TouchableOpacity
-      style={[s.btn, wide && { flex: 1 }, ghost ? s.btnGhost : kind === 'danger' ? s.btnDanger : s.btnPrimary, style]}
-      onPress={onPress} activeOpacity={0.88}
+      style={[s.btn, wide && { flex: 1 }, ghost ? s.btnGhost : kind === 'danger' ? s.btnDanger : s.btnPrimary, disabled && { opacity: 0.55 }, style]}
+      onPress={onPress} activeOpacity={0.88} disabled={disabled}
     >
       {icon && <Ionicons name={icon} size={16} color={ghost ? FIN.brandDeep : '#fff'} style={{ marginRight: 6 }} />}
       <Text style={[s.btnTxt, ghost && { color: FIN.brandDeep }]}>{label}</Text>
@@ -206,6 +212,8 @@ const s = StyleSheet.create({
 
   dateField: { flexDirection: 'row', alignItems: 'center', backgroundColor: FIN.card, borderWidth: 1, borderColor: FIN.border, borderRadius: 10, overflow: 'hidden' },
   dateTxt: { flex: 1, paddingHorizontal: 12, fontSize: 15, color: FIN.text },
+  dateClear: { paddingHorizontal: 12, paddingVertical: 8 },
+  dateClearTxt: { color: FIN.bad, fontSize: 13, fontWeight: '700' },
   dateBtn: { backgroundColor: FIN.brandDeep, paddingVertical: 13, paddingHorizontal: 22, alignItems: 'center', justifyContent: 'center' },
 
   segment: { flexDirection: 'row', backgroundColor: FIN.card, borderRadius: 10, borderWidth: 1, borderColor: FIN.border, overflow: 'hidden' },

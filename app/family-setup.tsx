@@ -1,6 +1,7 @@
 // app/family-setup.tsx — create a new Family Circle or join one with a code.
 // A Circle is a private group; invite links are the existing group-invite system.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useState } from 'react';
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, ScrollView } from 'react-native';
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
@@ -25,14 +26,14 @@ export default function FamilySetupScreen() {
     if (!name.trim() || busy) return;
     setBusy('create');
     try { await createCircle(name); done(); }
-    catch (e: any) { Alert.alert('Create failed', e?.message ?? 'Could not create the circle.'); }
+    catch (e: any) { Alert.alert('Create failed', friendlyError(e, 'Could not create the circle.')); }
     finally { setBusy(null); }
   };
   const join = async () => {
     if (!code.trim() || busy) return;
     setBusy('join');
     try { await joinCircle(code); done(); }
-    catch (e: any) { Alert.alert('Join failed', e?.message ?? 'Check the code and try again.'); }
+    catch (e: any) { Alert.alert('Join failed', friendlyError(e, 'Check the code and try again.')); }
     finally { setBusy(null); }
   };
 

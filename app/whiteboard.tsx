@@ -38,23 +38,40 @@ export default function WhiteboardScreen() {
   const [brushSize, setBrushSize] = useState(4);
   const [tool, setTool] = useState('pen');
 
+  const pen = { color: tool === 'eraser' ? CANVAS : color, width: tool === 'eraser' ? brushSize * 3 : brushSize };
+
+  // The PanResponder is created once, so its handlers only ever see the first
+  // render's state. They read the stroke in progress and the current pen
+  // through these refs instead — with the stale state the finished stroke was
+  // never added to `paths`, which left Undo and Clear with nothing to remove.
+  const currentPathRef = useRef([]);
+  const penRef = useRef(pen);
+  penRef.current = pen;
+
+  const commitStroke = () => {
+    const points = currentPathRef.current;
+    currentPathRef.current = [];
+    setCurrentPath([]);
+    // A tap leaves one point, which draws nothing; storing it would make the
+    // next Undo appear to do nothing.
+    if (points.length > 1) setPaths(prev => [...prev, { points, ...penRef.current }]);
+  };
+
   const panResponder = useRef(PanResponder.create({
     onStartShouldSetPanResponder: () => true,
     onMoveShouldSetPanResponder: () => true,
     onPanResponderGrant: (e) => {
       const { locationX, locationY } = e.nativeEvent;
-      setCurrentPath([{ x: locationX, y: locationY }]);
+      currentPathRef.current = [{ x: locationX, y: locationY }];
+      setCurrentPath(currentPathRef.current);
     },
     onPanResponderMove: (e) => {
       const { locationX, locationY } = e.nativeEvent;
-      setCurrentPath(prev => [...prev, { x: locationX, y: locationY }]);
+      currentPathRef.current = [...currentPathRef.current, { x: locationX, y: locationY }];
+      setCurrentPath(currentPathRef.current);
     },
-    onPanResponderRelease: () => {
-      if (currentPath.length > 0) {
-        setPaths(prev => [...prev, { points: currentPath, color: tool === 'eraser' ? CANVAS : color, width: tool === 'eraser' ? brushSize * 3 : brushSize }]);
-        setCurrentPath([]);
-      }
-    },
+    onPanResponderRelease: commitStroke,
+    onPanResponderTerminate: commitStroke,
   })).current;
 
   const undo = () => setPaths(prev => prev.slice(0, -1));
@@ -114,7 +131,7 @@ export default function WhiteboardScreen() {
         {/* Canvas */}
         <View ref={canvasRef} style={s.canvas} {...panResponder.panHandlers}>
           {paths.map((p, i) => renderPath(p, i))}
-          {currentPath.length > 0 && renderPath({ points: currentPath, color: tool === 'eraser' ? CANVAS : color, width: tool === 'eraser' ? brushSize * 3 : brushSize }, 'current')}
+          {currentPath.length > 0 && renderPath({ points: currentPath, ...pen }, 'current')}
         </View>
 
         {/* Toolbar */}

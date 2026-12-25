@@ -50,7 +50,10 @@ const has = (r: { signals: { type: string }[] }, t: string) => r.signals.some((s
 
   // ── Re-sign gating ───────────────────────────────────────────────
   console.log('Re-sign check:');
-  const noBaseline = mapNativeScan({ signingSha256: 'abc123' }, 'android');
+  // An empty expectation = "no baseline configured". (With no option at all the
+  // built-in EXPECTED_SIGNING_SHA256 applies, which is what this check used to
+  // trip over once that constant was filled in.)
+  const noBaseline = mapNativeScan({ signingSha256: 'abc123' }, 'android', { expectedSigning: '' });
   check('no baseline → APK_RESIGNED not evaluated', !noBaseline.evaluatedTypes.includes('APK_RESIGNED') && !has(noBaseline, 'APK_RESIGNED'));
   const match = mapNativeScan({ signingSha256: 'ABC123' }, 'android', { expectedSigning: 'abc123' });
   check('matching cert → evaluated, no signal', match.evaluatedTypes.includes('APK_RESIGNED') && !has(match, 'APK_RESIGNED'));

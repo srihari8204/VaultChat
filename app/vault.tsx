@@ -1,9 +1,9 @@
 // app/vault.tsx
-// Real 8-PIN gated secure storage
+// PIN-gated secure storage
 // AES-256-GCM encrypted files via d2deService
 // Tabs: Documents / Photos / Voice / Videos
 // Upload files — stored encrypted in app's secure directory
-// 30-day auto backup — email option
+// Export of the file LIST only (share sheet) — the files are not backed up
 // PIN stored in hardware-backed SecureStore
 
 import { BRAND_ACCENT } from '../constants/theme';
@@ -21,6 +21,7 @@ import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { vaultEncrypt, vaultDecrypt } from '../lib/vaultCrypto';
+import { friendlyError } from '../lib/friendlyError';
 
 // ─────────────────────────────────────────────────────────────────
 // Types
@@ -68,31 +69,74 @@ function formatDate(ms: number): string {
 // PIN Entry Component
 // ─────────────────────────────────────────────────────────────────
 
+// Length of a PIN created here — the same 6 digits app/backup-pin stores under
+// this key.
+const NEW_PIN_LENGTH = 6;
+
 function PinGate({ onUnlock }: { onUnlock: (pin: string) => void }) {
   const [pin,   setPin]   = useState<string[]>([]);
   const [error, setError] = useState('');
   const [shake, setShake] = useState(false);
+  // undefined = still reading; null = no Vault PIN has ever been set.
+  const [saved, setSaved] = useState<string | null | undefined>(undefined);
+  const [first, setFirst] = useState<string | null>(null);   // new PIN awaiting its confirmation
+
+  useEffect(() => {
+    SecureStore.getItemAsync('vault_pin')
+      .then(v => setSaved(v || null))
+      .catch(() => setError('Could not read your Vault PIN. Close the Vault and try again.'));
+  }, []);
+
+  // Wait for as many digits as the stored PIN has. This used to be a fixed 8
+  // while the PIN that gets stored is 6 digits, so the gate could never pass.
+  const length = saved ? saved.length : NEW_PIN_LENGTH;
+
+  const reject = (message: string) => {
+    Vibration.vibrate([0, 100, 100, 100]);
+    setError(message);
+    setShake(true);
+    setTimeout(() => setShake(false), 400);
+    setPin([]);
+  };
 
   const handleKey = async (key: string) => {
+    if (saved === undefined) return;
     if (key === 'back') {
       setPin(p => p.slice(0, -1));
       setError('');
       return;
     }
+    if (pin.length >= length) return;
     const next = [...pin, key];
     setPin(next);
+    if (next.length < length) return;
+    const code = next.join('');
 
-    if (next.length === 8) {
-      const saved = await SecureStore.getItemAsync('vault_pin');
-      if (next.join('') === saved) {
-        onUnlock(next.join(''));
-      } else {
-        Vibration.vibrate([0, 100, 100, 100]);
-        setError('Incorrect PIN. Try again.');
-        setShake(true);
-        setTimeout(() => setShake(false), 400);
-        setPin([]);
-      }
+    if (saved) {
+      if (code === saved) onUnlock(code);
+      else reject('Incorrect PIN. Try again.');
+      return;
+    }
+
+    // No PIN yet — a gate nobody can pass helps no one, so set one here:
+    // enter it, then enter it again.
+    if (first === null) {
+      setFirst(code);
+      setPin([]);
+      setError('');
+      return;
+    }
+    if (code !== first) {
+      setFirst(null);
+      reject('PINs do not match. Start again.');
+      return;
+    }
+    try {
+      await SecureStore.setItemAsync('vault_pin', code);
+      onUnlock(code);
+    } catch {
+      setFirst(null);
+      reject('Could not save your PIN. Try again.');
     }
   };
 
@@ -107,11 +151,19 @@ function PinGate({ onUnlock }: { onUnlock: (pin: string) => void }) {
     <View style={pinStyles.container}>
       <Text style={pinStyles.lockIcon}>🔒</Text>
       <Text style={pinStyles.title}>Vault</Text>
-      <Text style={pinStyles.sub}>Enter 8-digit PIN to access</Text>
+      <Text style={pinStyles.sub}>
+        {saved
+          ? `Enter your ${length}-digit PIN to access`
+          : saved === null
+            ? (first === null
+                ? `Create a ${length}-digit Vault PIN. Your files are encrypted with it.`
+                : 'Enter the same PIN again to confirm')
+            : ' '}
+      </Text>
 
       {/* PIN dots */}
       <View style={[pinStyles.dotsRow, shake && pinStyles.shake]}>
-        {Array(8).fill(0).map((_, i) => (
+        {Array(length).fill(0).map((_, i) => (
           <View
             key={i}
             style={[
@@ -237,7 +289,7 @@ export default function VaultScreen() {
 
       Alert.alert('Added to Vault', `${name} encrypted and stored.`);
     } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to encrypt file');
+      Alert.alert('Error', friendlyError(e, 'Could not encrypt that file.'));
     } finally {
       setLoading(false);
     }
@@ -326,8 +378,8 @@ export default function VaultScreen() {
       } else {
         Alert.alert('Opened', `File decrypted to: ${tempPath}`);
       }
-    } catch (e: any) {
-      Alert.alert('Error', 'Failed to decrypt file: ' + e.message);
+    } catch {
+      Alert.alert('Error', 'Could not decrypt this file.');
     } finally {
       setLoading(false);
     }
@@ -354,11 +406,11 @@ export default function VaultScreen() {
     );
   };
 
-  // ── Backup ────────────────────────────────────────────────────
-  // The Vault is local-first: there is no server backup endpoint, so a
-  // "backup" exports the encrypted manifest via the system share sheet so the
-  // user can stash it wherever they like. The files themselves stay in the
-  // app's encrypted vault directory.
+  // ── Export file list ──────────────────────────────────────────
+  // This is NOT a backup. It shares the manifest — the plain JSON list of
+  // vault files (names, sizes, dates) — through the system share sheet. The
+  // encrypted files stay in the app's vault directory and are not included,
+  // so nothing can be restored from the export. Every label says so.
   const handleBackup = async () => {
     setLoading(true);
     try {
@@ -372,12 +424,12 @@ export default function VaultScreen() {
       setShowBackup(false);
 
       if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(exportPath, { mimeType: 'application/json', dialogTitle: 'Export Vault manifest' });
+        await Sharing.shareAsync(exportPath, { mimeType: 'application/json', dialogTitle: 'Vault file list' });
       } else {
-        Alert.alert('Saved', `Vault manifest exported to:\n${exportPath}`);
+        Alert.alert('File list exported', `The list of your vault files (not the files themselves) was saved to:\n${exportPath}`);
       }
     } catch (e: any) {
-      Alert.alert('Error', e.message);
+      Alert.alert('Error', friendlyError(e, 'Could not export the file list.'));
     } finally {
       setLoading(false);
     }
@@ -411,8 +463,9 @@ export default function VaultScreen() {
         <TouchableOpacity
           style={styles.backupBtn}
           onPress={() => setShowBackup(true)}
+          accessibilityLabel="Export file list"
         >
-          <Text style={styles.backupBtnText}>💾</Text>
+          <Text style={styles.backupBtnText}>📤</Text>
         </TouchableOpacity>
       </View>
 
@@ -432,7 +485,7 @@ export default function VaultScreen() {
         <View style={styles.statDivider} />
         <View style={styles.statItem}>
           <Text style={styles.statNum}>{lastBackup || 'Never'}</Text>
-          <Text style={styles.statLabel}>Last Backup</Text>
+          <Text style={styles.statLabel}>List Exported</Text>
         </View>
       </View>
 
@@ -527,7 +580,7 @@ export default function VaultScreen() {
         <Ionicons name="add" size={28} color="#FFFFFF" />
       </TouchableOpacity>
 
-      {/* Backup modal */}
+      {/* Export-file-list modal */}
       <Modal
         visible={showBackup}
         transparent
@@ -541,11 +594,11 @@ export default function VaultScreen() {
         >
           <View style={styles.backupPanel}>
             <View style={styles.backupHandle} />
-            <Text style={styles.backupTitle}>Export Vault</Text>
+            <Text style={styles.backupTitle}>Export File List</Text>
             <Text style={styles.backupDesc}>
-              Export a manifest of your {files.length} vault files via the
-              share sheet. Files are AES-256-GCM encrypted with your Vault PIN —
-              only you can open it.
+              This exports the list of your {files.length} vault files (names,
+              sizes and dates) — not the files themselves, so nothing can be
+              restored from it. The list is not encrypted.
             </Text>
 
             <View style={styles.backupBtnRow}>
@@ -562,19 +615,19 @@ export default function VaultScreen() {
               >
                 {loading
                   ? <ActivityIndicator color="#FFFFFF" size="small" />
-                  : <Text style={styles.backupConfirmText}>Export</Text>
+                  : <Text style={styles.backupConfirmText}>Export List</Text>
                 }
               </TouchableOpacity>
             </View>
 
             {lastBackup && (
               <Text style={styles.backupLastText}>
-                Last export: {lastBackup}
+                List last exported: {lastBackup}
               </Text>
             )}
 
             <Text style={styles.backupNote}>
-              Auto-backup runs every 30 days · Local storage only
+              Your encrypted files stay on this device only
             </Text>
           </View>
         </TouchableOpacity>
@@ -596,7 +649,7 @@ const pinStyles = StyleSheet.create({
   },
   lockIcon:  { fontSize: 52, marginBottom: 12 },
   title:     { fontSize: 26, fontWeight: 'bold', color: '#000000', marginBottom: 4 },
-  sub:       { fontSize: 13, color: '#6B7280', marginBottom: 32 },
+  sub:       { fontSize: 13, color: '#6B7280', marginBottom: 32, textAlign: 'center', paddingHorizontal: 32 },
   dotsRow:   { flexDirection: 'row', gap: 12, marginBottom: 10 },
   shake:     { transform: [{ translateX: 8 }] },
   dot: {
@@ -605,7 +658,7 @@ const pinStyles = StyleSheet.create({
     borderWidth: 1.5, borderColor: '#E5E7EB',
   },
   dotFilled: { backgroundColor: BRAND_ACCENT, borderColor: BRAND_ACCENT },
-  error:     { color: '#FF4D6D', fontSize: 13, marginBottom: 12 },
+  error:     { color: '#FF4D6D', fontSize: 13, marginBottom: 12, textAlign: 'center', paddingHorizontal: 32 },
   keyRow:    { flexDirection: 'row', gap: 20, marginBottom: 14 },
   key: {
     width: 72, height: 72, borderRadius: 36,

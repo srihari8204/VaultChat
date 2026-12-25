@@ -26,6 +26,8 @@ import { attachmentUrl, uploadAttachment } from '../../lib/chatService';
 import { unregisterPushToken } from '../../lib/push';
 import { disconnect as disconnectSocket } from '../../lib/socket';
 import { readCache, writeCache } from '../../lib/localCache';
+import { friendlyError } from '../../lib/friendlyError';
+import { LoadError } from '../../components/ui/LoadError';
 
 interface UserProfile {
   id: string;
@@ -53,6 +55,8 @@ export default function ProfileScreen() {
   const router = useRouter();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [retrying, setRetrying] = useState(false);
   const [saving,  setSaving]  = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
@@ -89,12 +93,14 @@ export default function ProfileScreen() {
       setName(p.name ?? '');
       setStatus(p.status ?? '');
       setPhone(p.phone ?? '');
+      setLoadErr(null);
       writeCache('my-profile', p);
     } catch (e: any) {
       // Keep cached data for offline read; only surface if nothing painted.
-      if (!cached) Alert.alert('Profile load failed', e?.message ?? 'Try again');
+      if (!cached) setLoadErr(e ?? true);
     } finally {
       setLoading(false);
+      setRetrying(false);
     }
   }, []);
 
@@ -114,11 +120,16 @@ export default function ProfileScreen() {
       });
       setProfile(updated);
     } catch (e: any) {
-      Alert.alert('Save failed', e?.message ?? 'Try again');
+      // Not saved: put the rows back to what the server still has, so they
+      // don't go on showing the new text as if it had been saved.
+      setName(profile?.name ?? '');
+      setStatus(profile?.status ?? '');
+      setPhone(profile?.phone ?? '');
+      Alert.alert('Save failed', friendlyError(e, "Couldn't save your profile. Your changes were not saved."));
     } finally {
       setSaving(false);
     }
-  }, [name, status, phone, saving]);
+  }, [name, status, phone, saving, profile]);
 
   // Inline per-row save (WhatsApp-style): commit then collapse the editor.
   const saveField = useCallback(async () => { await onSave(); setEditing(null); }, [onSave]);
@@ -151,7 +162,7 @@ export default function ProfileScreen() {
       });
       setProfile(updated);
     } catch (e: any) {
-      Alert.alert('Photo upload failed', e?.message ?? 'Try again');
+      Alert.alert('Photo upload failed', friendlyError(e, "Couldn't update your profile photo."));
     } finally {
       setPhotoBusy(false);
     }
@@ -167,7 +178,7 @@ export default function ProfileScreen() {
       });
       setProfile(updated);
     } catch (e: any) {
-      Alert.alert('Could not remove photo', e?.message ?? 'Try again');
+      Alert.alert('Could not remove photo', friendlyError(e, "Couldn't remove your profile photo."));
     } finally {
       setPhotoBusy(false);
     }
@@ -192,7 +203,7 @@ export default function ProfileScreen() {
       setVerifyStep('code');
       setPhoneCode('');
     } catch (e: any) {
-      Alert.alert('Could not send code', e?.message ?? 'Try again');
+      Alert.alert('Could not send code', friendlyError(e, "Couldn't send the verification code."));
     } finally {
       setVerifying(false);
     }
@@ -207,7 +218,7 @@ export default function ProfileScreen() {
       // Reload the profile to pick up the verified phone
       await load();
     } catch (e: any) {
-      Alert.alert('Verification failed', e?.message ?? 'Try again');
+      Alert.alert('Verification failed', friendlyError(e, "Couldn't verify that code."));
     } finally {
       setVerifying(false);
     }
@@ -249,6 +260,16 @@ export default function ProfileScreen() {
         </TouchableOpacity>
       </View>
 
+      {!profile ? (
+        // Nothing loaded and nothing cached. Don't show empty editable rows:
+        // saving them would overwrite the real profile with blanks.
+        <LoadError
+          error={loadErr}
+          fallback="Couldn't load your profile."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      ) : (<>
       {/* Avatar with camera badge */}
       <View style={S.avatarWrap}>
         <TouchableOpacity onPress={onChangePhoto} activeOpacity={0.85} disabled={photoBusy}>
@@ -347,6 +368,7 @@ export default function ProfileScreen() {
         <InfoRow k="User ID" v={profile?.id ?? '—'} small />
         <InfoRow k="Created" v={profile?.createdAt ? new Date(profile.createdAt).toLocaleString() : '—'} small />
       </View>
+      </>)}
 
       {/* Actions */}
       <TouchableOpacity style={S.actionRow} onPress={() => router.push('/settings' as any)} activeOpacity={0.85}>

@@ -10,6 +10,7 @@
 // On success we land in the chat; if the group needs admin approval we tell the
 // user their request was sent.
 
+import { friendlyError } from '../../lib/friendlyError';
 import React, { useState, useMemo, useCallback } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
@@ -44,7 +45,7 @@ export default function JoinScreen() {
       // screen so Back doesn't bounce through the redeem flow.
       router.replace({ pathname: '/chat', params: { id: res.chatId } } as any);
     } catch (e: any) {
-      setPhase({ kind: 'error', message: e?.message ?? 'This link is invalid, expired, or revoked.' });
+      setPhase({ kind: 'error', message: friendlyError(e, 'This link is invalid, expired, or revoked.') });
     }
   }, [code, router]);
 

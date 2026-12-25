@@ -6,6 +6,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { Alert, Animated, Dimensions, Easing, Modal, ScrollView, Share, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { VaultID, destroyVaultID, generateIdentityCertificate, generateVaultID, loadVaultID, shortAddress, signMessage, updateTrustScore } from '../constants/vaultID';
 
 const { width } = Dimensions.get('window');
@@ -284,8 +285,8 @@ function VaultIDScreenContent() {
       </Animated.ScrollView>
 
       {/* Create Modal */}
-      <Modal visible={showCreate} transparent animationType="slide">
-        <View style={{flex:1,backgroundColor:'rgba(0,0,0,0.92)',justifyContent:'flex-end'}}>
+      <Modal visible={showCreate} transparent animationType="slide" onRequestClose={()=>{ if(!creating) setShowCreate(false); }}>
+        <KeyboardAvoid style={{flex:1,backgroundColor:'rgba(0,0,0,0.92)',justifyContent:'flex-end'}}>
           <LinearGradient colors={['#F9FAFB','#0D1E3A']} style={{borderTopLeftRadius:28,borderTopRightRadius:28,padding:24,paddingBottom:44}}>
             <Text style={{color:'#fff',fontSize:22,fontWeight:'900',marginBottom:4}}>🧬 Create VaultID</Text>
             <Text style={{color:'#3D5A7A',fontSize:13,marginBottom:20}}>Your cryptographic identity — no phone number needed</Text>
@@ -324,11 +325,11 @@ function VaultIDScreenContent() {
               <Text style={{color:'#3D5A7A',fontSize:14}}>Cancel</Text>
             </TouchableOpacity>}
           </LinearGradient>
-        </View>
+        </KeyboardAvoid>
       </Modal>
 
       {/* Details Modal */}
-      <Modal visible={showDetails} transparent animationType="slide">
+      <Modal visible={showDetails} transparent animationType="slide" onRequestClose={()=>setShowDetails(false)}>
         <View style={{flex:1,backgroundColor:'rgba(0,0,0,0.92)',justifyContent:'flex-end'}}>
           <LinearGradient colors={['#F9FAFB','#0D1E3A']} style={{borderTopLeftRadius:28,borderTopRightRadius:28,padding:24,paddingBottom:44,maxHeight:'85%'}}>
             <ScrollView>
@@ -361,7 +362,7 @@ function VaultIDScreenContent() {
       </Modal>
 
       {/* Certificate Modal */}
-      <Modal visible={showCert} transparent animationType="slide">
+      <Modal visible={showCert} transparent animationType="slide" onRequestClose={()=>setShowCert(false)}>
         <View style={{flex:1,backgroundColor:'rgba(0,0,0,0.92)',justifyContent:'flex-end'}}>
           <LinearGradient colors={['#F9FAFB','#0D1E3A']} style={{borderTopLeftRadius:28,borderTopRightRadius:28,padding:24,paddingBottom:44}}>
             <Text style={{color:'#fff',fontSize:20,fontWeight:'900',marginBottom:4}}>📜 Identity Certificate</Text>

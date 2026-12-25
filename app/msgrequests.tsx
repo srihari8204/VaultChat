@@ -16,7 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Animated, FlatList, StyleSheet,
+  ActivityIndicator, Alert, Animated, FlatList, StyleSheet,
   Text, TouchableOpacity, View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -24,6 +24,7 @@ import { VaultContact } from '../lib/contactSync';
 import {
   getVisibleProfile, isSavedContact, formatLastSeen,
 } from '../lib/contactPrivacy';
+import { LoadError } from '../components/ui/LoadError';
 
 function useS() {
   const { colors } = useTheme();
@@ -121,21 +122,32 @@ export default function MsgRequests() {
   const router = useRouter();
   const [requests, setRequests] = useState<MessageRequest[]>([]);
   const [allContacts, setAllContacts] = useState<VaultContact[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   useEffect(()=>{
     loadRequests();
   },[]);
 
   const loadRequests = async () => {
-    // Load all contacts (to check saved status)
-    const raw = await AsyncStorage.getItem('vaultContacts');
-    const contacts: VaultContact[] = raw ? JSON.parse(raw) : [];
-    setAllContacts(contacts);
+    setLoading(true);
+    try {
+      // Load all contacts (to check saved status)
+      const raw = await AsyncStorage.getItem('vaultContacts');
+      const contacts: VaultContact[] = raw ? JSON.parse(raw) : [];
+      setAllContacts(contacts);
 
-    // Load pending requests
-    const reqRaw = await AsyncStorage.getItem('msgRequests');
-    const reqs: MessageRequest[] = reqRaw ? JSON.parse(reqRaw) : [];
-    setRequests(reqs);
+      // Load pending requests
+      const reqRaw = await AsyncStorage.getItem('msgRequests');
+      const reqs: MessageRequest[] = reqRaw ? JSON.parse(reqRaw) : [];
+      setRequests(reqs);
+      setLoadError(null);
+    } catch (e) {
+      // A read that failed (or a corrupt entry) is not "no pending requests".
+      setLoadError(e);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const onAccept = async (req: MessageRequest) => {
@@ -184,7 +196,7 @@ export default function MsgRequests() {
         </TouchableOpacity>
         <View style={{flex:1}}>
           <Text style={s.title}>Message Requests</Text>
-          <Text style={s.sub}>{requests.length} PENDING REQUEST{requests.length!==1?'S':''}</Text>
+          {!loading && loadError == null && <Text style={s.sub}>{requests.length} PENDING REQUEST{requests.length!==1?'S':''}</Text>}
         </View>
       </View>
 
@@ -198,7 +210,11 @@ export default function MsgRequests() {
         </Text>
       </View>
 
-      {requests.length === 0
+      {loading
+        ? <View style={s.emptyWrap}><ActivityIndicator color={colors.primary} /></View>
+        : loadError != null && requests.length === 0
+        ? <LoadError style={{flex:1}} error={loadError} fallback="Couldn't load your message requests." onRetry={loadRequests} retrying={loading} />
+        : requests.length === 0
         ? <View style={s.emptyWrap}>
             <Ionicons name="mail-open-outline" size={48} color={colors.textFaint} />
             <Text style={s.emptyTitle}>No pending requests</Text>

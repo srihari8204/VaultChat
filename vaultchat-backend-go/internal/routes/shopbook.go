@@ -1096,10 +1096,25 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		Status string `json:"status"`
 		Reason string `json:"reason"` // rejection code or cancellation text
+		Note   string `json:"note"`   // what the owner typed for reason "other"
 	}
 	_ = httpx.Body(r, &b)
 	if b.Status == "new" { // legacy client alias
 		b.Status = "pending"
+	}
+	// "Other" with the owner's own words: store the words. The app shows an
+	// unrecognised reject_reason as-is, so the customer reads what the owner
+	// wrote instead of the bare label "Other" (the text used to be dropped).
+	rejectReason := b.Reason
+	if note := strings.TrimSpace(b.Note); b.Reason == "other" && note != "" {
+		if rs := []rune(note); len(rs) > 200 {
+			note = string(rs[:200])
+		}
+		rejectReason = note
+	}
+	rejectLabel := sbRejectReasons[b.Reason] // for the timeline + the customer's notification
+	if rejectReason != b.Reason {
+		rejectLabel = rejectReason
 	}
 
 	if b.Status == "rejected" {
@@ -1175,7 +1190,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 		args := []any{finalStatus, orderID, shopID}
 		if b.Status == "rejected" {
 			set = `status=$1, reject_reason=$4, updated_at=NOW()`
-			args = append(args, b.Reason)
+			args = append(args, rejectReason)
 		} else if b.Status == "cancelled" {
 			set = `status=$1, cancel_reason=$4, cancelled_by='owner', updated_at=NOW()`
 			args = append(args, b.Reason)
@@ -1187,7 +1202,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 		for _, ev := range events {
 			note := ""
 			if ev == "rejected" {
-				note = sbRejectReasons[b.Reason]
+				note = rejectLabel
 			} else if ev == "cancelled" {
 				note = b.Reason
 			}
@@ -1225,7 +1240,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 			"ready":     "Your order is ready to collect 🎉",
 			"collected": "Order collected — thank you!",
 			"completed": "Order completed — thank you!",
-			"rejected":  "Your order was rejected: " + sbRejectReasons[b.Reason],
+			"rejected":  "Your order was rejected: " + rejectLabel,
 			"cancelled": "Your order was cancelled: " + b.Reason,
 		}[b.Status]
 		sbNotify(ctx, custID, "Order update", msg,

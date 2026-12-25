@@ -21,6 +21,8 @@ import { getResult } from '../lib/vaultlens/api';
 import { getStrings } from '../lib/vaultlens/strings';
 import { uploadAttachment } from '../lib/chatService';
 import { api } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 const { width: SW } = Dimensions.get('window');
 const haptic = () => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(() => {}); };
@@ -34,11 +36,21 @@ export default function VaultLensResult() {
   const [slow, setSlow] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState<{ url: string | null; status: string } | null>(null);
+  const [hydrateErr, setHydrateErr] = useState<unknown>(null);
+  const [hydrating, setHydrating] = useState(false);
 
   // History items aren't in the live store — hydrate from the server (re-signs URL).
-  useEffect(() => {
-    if (id && !getGen(id)) getResult(id).then((r) => setHydrated({ url: r.url, status: r.status })).catch(() => {});
+  // If that fails there is nothing to wait for, so show a retry instead of the
+  // "Generating…" shimmer (which would never end).
+  const hydrate = useCallback(() => {
+    if (!id || getGen(id)) return;
+    setHydrating(true);
+    getResult(id)
+      .then((r) => { setHydrated({ url: r.url, status: r.status }); setHydrateErr(null); })
+      .catch((e) => setHydrateErr(e ?? true))
+      .finally(() => setHydrating(false));
   }, [id]);
+  useEffect(() => { hydrate(); }, [hydrate]);
 
   const status = gen?.status ?? (hydrated?.status as any) ?? 'queued';
   const url = gen?.url ?? hydrated?.url ?? null;
@@ -74,7 +86,7 @@ export default function VaultLensResult() {
       const up = await uploadAttachment(file, 'vaultlens.jpg', 'image/jpeg');
       await api('/user/profile', { method: 'PUT', json: { photoURL: up.id } });
       Alert.alert(t.title, t.dpUpdated);
-    } catch (e: any) { Alert.alert(t.title, e?.message ?? 'Failed'); }
+    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't set your profile photo.")); }
     finally { setBusy(null); }
   }, [ensureLocal, t]);
 
@@ -87,7 +99,7 @@ export default function VaultLensResult() {
       if (!file) throw new Error('Image not ready');
       await MediaLibrary.saveToLibraryAsync(file);
       Alert.alert(t.title, t.savedGallery);
-    } catch (e: any) { Alert.alert(t.title, e?.message ?? 'Failed'); }
+    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't save the image.")); }
     finally { setBusy(null); }
   }, [ensureLocal, t]);
 
@@ -97,7 +109,7 @@ export default function VaultLensResult() {
       const file = await ensureLocal();
       if (!file) throw new Error('Image not ready');
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file);
-    } catch (e: any) { Alert.alert(t.title, e?.message ?? 'Failed'); }
+    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't share the image.")); }
     finally { setBusy(null); }
   }, [ensureLocal, t]);
 
@@ -118,7 +130,15 @@ export default function VaultLensResult() {
       <Header title="" right={<TouchableOpacity onPress={() => router.replace('/vaultlens' as any)} hitSlop={10}><Ionicons name="grid-outline" size={20} color={colors.text} /></TouchableOpacity>} />
 
       <View style={s.stage}>
-        {status === 'done' && url ? (
+        {hydrateErr && !gen && !hydrated ? (
+          <LoadError
+            style={[s.full, { backgroundColor: colors.bg }]}
+            error={hydrateErr}
+            fallback="Couldn't load this image."
+            onRetry={hydrate}
+            retrying={hydrating}
+          />
+        ) : status === 'done' && url ? (
           <Animated.View entering={FadeIn.duration(450)} style={s.full}>
             <Image source={{ uri: url }} style={s.full} resizeMode="cover" />
           </Animated.View>

@@ -46,9 +46,11 @@ class VaultCallMessagingService : FirebaseMessagingService() {
         const val INCOMING_CHANNEL = "vaultchat_incoming_calls"
         const val MISSED_CHANNEL = "vaultchat_missed_calls"
         const val MESSAGES_CHANNEL = "vaultchat_messages"
+        const val FAMILY_CRITICAL_CHANNEL = "family-critical"   // = FAMILY_CRITICAL_CHANNEL_ID in lib/family/notify.ts
         const val INCOMING_NOTIF_ID = 0xC411
         const val MISSED_NOTIF_ID = 0xC412
         const val MSG_NOTIF_ID = 0xC413
+        const val FAMILY_NOTIF_ID = 0xC414
         const val PREFS = "vaultchat_call_prefs"
         const val KEY_FCM = "fcm_token"
         const val KEY_CHAT_DIR = "chat_dir"          // JSON map chatId → display name (set by JS)
@@ -69,7 +71,53 @@ class VaultCallMessagingService : FirebaseMessagingService() {
             "incoming_call" -> showIncoming(data)
             "call_cancelled" -> handleCancel(data["callId"])
             "message" -> showMessage(data)
+            else -> showExpoPush(data)
         }
+    }
+
+    /**
+     * Pushes sent through Expo's push service also land here, because this
+     * service owns MESSAGING_EVENT — and every one of them used to be dropped
+     * (their fields are title / message / body=<JSON data>, with no top-level
+     * "type"). The one that must not be lost is the Family Space emergency
+     * wake-up: it is the only thing that reaches a guardian whose app is dead.
+     * The push is content-free, so this shows the server's generic text; the
+     * real alert is decrypted when the app opens.
+     */
+    private fun showExpoPush(data: Map<String, String>) {
+        val inner = try { org.json.JSONObject(data["body"] ?: "{}") } catch (_: Throwable) { org.json.JSONObject() }
+        if (inner.optString("type") != "family-emergency") return
+
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && nm.getNotificationChannel(FAMILY_CRITICAL_CHANNEL) == null) {
+            // Same settings as ensureFamilyChannels() in lib/family/notify.ts.
+            nm.createNotificationChannel(NotificationChannel(FAMILY_CRITICAL_CHANNEL, "Family Space emergencies", NotificationManager.IMPORTANCE_HIGH).apply {
+                enableVibration(true)
+                vibrationPattern = longArrayOf(300, 600, 300, 600)
+                setBypassDnd(true)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            })
+        }
+
+        val launch = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        } ?: Intent()
+        val pi = PendingIntent.getActivity(this, 11, launch, piFlags())
+
+        wakeScreen()
+        val n = NotificationCompat.Builder(this, FAMILY_CRITICAL_CHANNEL)
+            .setSmallIcon(applicationInfo.icon)
+            .setContentTitle(data["title"]?.ifBlank { null } ?: "Family Space")
+            .setContentText(data["message"]?.ifBlank { null } ?: "Emergency alert - open VaultChat")
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVibrate(longArrayOf(300, 600, 300, 600))
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        // One per circle: a repeat refreshes the alert instead of stacking.
+        nm.notify(inner.optString("circleId", "family"), FAMILY_NOTIF_ID, n)
     }
 
     /**
@@ -130,6 +178,11 @@ class VaultCallMessagingService : FirebaseMessagingService() {
         nm.notify(chatId, MSG_NOTIF_ID, n)
     }
 
+    /** JS is ringing for a call in its own screen (see CallModule.setInAppRinging). */
+    private fun inAppRinging(): Boolean =
+        isAppForeground() && System.currentTimeMillis() <
+            getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("inapp_ring_until", 0L)
+
     private fun isAppForeground(): Boolean = try {
         val am = getSystemService(Context.ACTIVITY_SERVICE) as android.app.ActivityManager
         am.runningAppProcesses?.any {
@@ -176,6 +229,12 @@ class VaultCallMessagingService : FirebaseMessagingService() {
         val dpUrl = data["callerDpUrl"] ?: ""
         val isVideo = data["isVideo"] == "true"
 
+        // The app is open and its own incoming-call screen is already ringing for
+        // this call (it arrived over the socket too). A second ring from here on
+        // top of it is the "double ring". Without the marker — socket down — this
+        // push is the only signal, so it still rings.
+        if (inAppRinging()) return
+
         // Remember who is ringing so an unanswered cancel becomes a missed call.
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString("ring_callId", callId).putString("ring_name", name)
@@ -192,7 +251,10 @@ class VaultCallMessagingService : FirebaseMessagingService() {
         if (dpUrl.isNotBlank()) {
             thread(name = "vc-dp-load") {
                 val bmp = loadBitmap(absoluteUrl(dpUrl))
-                if (bmp != null) notifyIncoming(callId, callerId, name, isVideo, circleCrop(bmp))
+                // Only refresh a ring that is still ours: a slow photo used to
+                // re-post the ring after it had been answered, declined or cancelled.
+                val still = getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("ring_callId", null) == callId
+                if (bmp != null && still && !inAppRinging()) notifyIncoming(callId, callerId, name, isVideo, circleCrop(bmp))
             }
         }
     }
@@ -367,7 +429,10 @@ class CallActionReceiver : BroadcastReceiver() {
         CallForegroundService.stop(context)
         // Best-effort: persist a "declined" marker the JS reads on next launch to
         // notify the caller over the socket. (A killed app can't open a socket here.)
+        // Also drop the ring marker: it was left behind, so the caller's cancel
+        // push then posted "Missed call" for a call the user had declined.
         context.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
-            .edit().putString("declined_call", intent.getStringExtra("callId")).apply()
+            .edit().putString("declined_call", intent.getStringExtra("callId"))
+            .remove("ring_callId").remove("ring_name").remove("ring_dp").remove("ring_video").apply()
     }
 }

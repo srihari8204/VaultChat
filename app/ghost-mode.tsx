@@ -15,7 +15,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState , useMemo} from 'react';
+import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -32,6 +32,8 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   attachmentUrl,
   clearGhostMode,
@@ -63,30 +65,32 @@ function ListView() {
   const router = useRouter();
   const [rows,    setRows]    = useState<GhostMode[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [retrying, setRetrying] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      // Local-first: paint last-known overrides instantly, then refresh.
-      const cached = await readCache<GhostMode[]>('ghost-mode');
-      if (!cancel && cached) { setRows(cached); setLoading(false); }
-      try {
-        const [list, tok] = await Promise.all([listGhostMode(), getAccessToken()]);
-        if (!cancel) {
-          setRows(list);
-          setAuthHeader(tok ? `Bearer ${tok}` : null);
-        }
-        writeCache('ghost-mode', list);
-      } catch (e: any) {
-        // Keep painted cache for offline read; only surface error when nothing shown.
-        if (!cancel && !cached) Alert.alert('Could not load', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    // Local-first: paint last-known overrides instantly, then refresh.
+    const cached = await readCache<GhostMode[]>('ghost-mode');
+    if (alive.current && cached) { setRows(cached); setLoading(false); }
+    try {
+      const [list, tok] = await Promise.all([listGhostMode(), getAccessToken()]);
+      if (alive.current) {
+        setRows(list);
+        setLoadErr(null);
+        setAuthHeader(tok ? `Bearer ${tok}` : null);
       }
-    })();
-    return () => { cancel = true; };
+      writeCache('ghost-mode', list);
+    } catch (e: any) {
+      // Keep painted cache for offline read; only surface error when nothing shown.
+      if (alive.current && !cached) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, []);
+  useEffect(() => { load(); }, [load]);
 
   if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
@@ -108,11 +112,19 @@ function ListView() {
         </Text>
       </View>
 
-      {rows.length === 0 ? (
+      {loadErr ? (
+        <LoadError
+          style={{ flex: 1 }}
+          error={loadErr}
+          fallback="Couldn't load your Ghost Mode contacts."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No overrides set</Text>
           <Text style={S.emptySub}>
-            Open any chat → tap the ⋮ menu → "Ghost Mode" to hide live signals from that person.
+            Open any chat → tap the ⋮ menu → &quot;Ghost Mode&quot; to hide live signals from that person.
           </Text>
         </View>
       ) : (
@@ -136,7 +148,7 @@ function ListView() {
                     style={S.avatarImg}
                   />
                 ) : (
-                  <Text style={S.avatarTxt}>{(item.name || item.email || '?').trim()[0].toUpperCase()}</Text>
+                  <Text style={S.avatarTxt}>{(item.name?.trim() || item.email?.trim() || '?')[0].toUpperCase()}</Text>
                 )}
               </View>
               <View style={{ flex: 1 }}>
@@ -168,26 +180,27 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
   const router = useRouter();
   const [state,   setState]   = useState<GhostMode | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   const [saving,  setSaving]  = useState<null | keyof GhostMode>(null);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      // Local-first: paint this contact's last-known overrides, then refresh.
-      const cached = await readCache<GhostMode>('ghost-mode:' + targetId);
-      if (!cancel && cached) { setState(cached); setLoading(false); }
-      try {
-        const g = await getGhostMode(targetId);
-        if (!cancel) setState(g);
-        writeCache('ghost-mode:' + targetId, g);
-      } catch (e: any) {
-        if (!cancel && !cached) Alert.alert('Could not load', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
-      }
-    })();
-    return () => { cancel = true; };
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    // Local-first: paint this contact's last-known overrides, then refresh.
+    const cached = await readCache<GhostMode>('ghost-mode:' + targetId);
+    if (alive.current && cached) { setState(cached); setLoading(false); }
+    try {
+      const g = await getGhostMode(targetId);
+      if (alive.current) { setState(g); setLoadErr(null); }
+      writeCache('ghost-mode:' + targetId, g);
+    } catch (e: any) {
+      if (alive.current && !cached) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, [targetId]);
+  useEffect(() => { load(); }, [load]);
 
   const toggle = useCallback(async (key: keyof Pick<GhostMode, 'hideOnline' | 'hideTyping' | 'hideRead' | 'hideLastSeen'>) => {
     if (!state || saving) return;
@@ -198,7 +211,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
       await setGhostMode(targetId, { [key]: next[key] });
     } catch (e: any) {
       setState(state); // rollback
-      Alert.alert('Save failed', e?.message ?? 'Try again');
+      Alert.alert('Save failed', friendlyError(e, "Couldn't save that setting."));
     } finally {
       setSaving(null);
     }
@@ -215,7 +228,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
               await clearGhostMode(targetId);
               router.back();
             } catch (e: any) {
-              Alert.alert('Failed', e?.message ?? 'Try again');
+              Alert.alert('Failed', friendlyError(e, "Couldn't clear Ghost Mode for this contact."));
             }
           }
         },
@@ -223,8 +236,28 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
     );
   }, [targetId, router]);
 
-  if (loading || !state) {
+  if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
+  }
+  if (!state) {
+    // The load failed and nothing is cached — say so instead of spinning forever.
+    return (
+      <View style={S.screen}>
+        <View style={S.header}>
+          <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={S.title}>Ghost Mode</Text>
+        </View>
+        <LoadError
+          style={{ flex: 1 }}
+          error={loadErr}
+          fallback="Couldn't load Ghost Mode for this contact."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      </View>
+    );
   }
 
   const anySet = state.hideOnline || state.hideTyping || state.hideRead || state.hideLastSeen;
@@ -241,7 +274,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
       <View style={S.intro}>
         <Text style={S.introTxt}>
           Hide live signals from <Text style={{ color: colors.primary, fontWeight: '700' }}>{targetName || targetId.slice(0, 8)}</Text>.
-          They stay your contact — they just won't see the chosen indicators in real time.
+          They stay your contact — they just won&apos;t see the chosen indicators in real time.
         </Text>
       </View>
 

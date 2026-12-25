@@ -17,6 +17,7 @@
 // Read receipts:
 //   POST /chats/:id/read with the latest visible message id, debounced.
 
+import { reconcileScheduledCopies } from '../lib/scheduledLocalCopy';
 import { AuroraLight, BRAND_ACCENT, brandAlpha } from '../constants/theme';
 import { Audio, ResizeMode, Video } from 'expo-av';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
@@ -168,6 +169,7 @@ import {
 } from '../lib/voiceRecorder';
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { friendlyError } from '../lib/friendlyError';
 import { useKeyboardInset } from '../lib/useKeyboardInset';
 // Optimistic bubbles carry a few extra fields beyond a server Message.
 type DisplayMessage = Message & {
@@ -187,6 +189,12 @@ function useS() {
   const { colors } = useTheme();
   return useMemo(() => makeStyles(colors), [colors]);
 }
+
+// What a non-text message is called where its content cannot be shown.
+const MEDIA_LABEL: Record<string, string> = {
+  image: 'Photo', video: 'Video', audio: 'Voice message', file: 'File', vaultbeam: 'File',
+  location: 'Location', poll: 'Poll', sticker: 'Sticker',
+};
 
 // Styles for the plain renderWithHighlight helper. Links and mentions take the
 // bubble's own text colour: the fixed pale blue / green they used were
@@ -528,6 +536,9 @@ export default function ChatScreen() {
           .catch(() => {});
         try {
           const msgsRaw = await getMessages(chatId, { limit: PAGE_SIZE });
+          // A scheduled message the server delivered while we were away: file
+          // our saved copy first, or our own message shows as undecryptable.
+          await reconcileScheduledCopies();
           const msgs = await hydrateMessages(chatId, msgsRaw, knownPlain);
           setMessages([...pendingNewestFirst, ...msgs]);
           setHasMore(msgs.length === PAGE_SIZE);
@@ -538,7 +549,7 @@ export default function ChatScreen() {
           // banner already tells the user. A failed background refresh is not an error.
         }
       } catch (e: any) {
-        setError(e?.message ?? 'Failed to load chat');
+        setError(friendlyError(e, 'Failed to load chat'));
       } finally {
         setLoading(false);
       }
@@ -628,6 +639,9 @@ export default function ChatScreen() {
           // Decrypt-on-arrival (WhatsApp-style): decrypt ONCE, then show + cache
           // the PLAINTEXT so re-opens never decrypt it again.
           (async () => {
+            // Our own message arriving from the server (not sent from this
+            // screen) is a scheduled one being delivered — see above.
+            if (m.senderId === meIdRef.current && looksEncrypted(m.content)) await reconcileScheduledCopies();
             const fin = looksEncrypted(m.content) ? (await hydrateMessages(chatId, [m]))[0] ?? m : m;
             setMessages(prev => prev.some(x => x.id === fin.id) ? prev : [fin, ...prev]);
             applyMessage(chatId, fin).catch(() => {}); // persist plaintext to local cache
@@ -999,7 +1013,7 @@ export default function ChatScreen() {
         // The 'sent' / 'failed' queue events update this bubble's state.
       }
     } catch (e: any) {
-      Alert.alert(editingId != null ? 'Edit failed' : 'Send failed', e?.message ?? 'Try again');
+      Alert.alert(editingId != null ? 'Edit failed' : 'Send failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -1058,18 +1072,30 @@ export default function ChatScreen() {
       { key: 'pin',     label: isPinned ? 'Unpin' : 'Pin', icon: 'pin', onPress: async () => {
           const next = isPinned ? null : msg.id;
           setPinnedId(next == null ? null : String(msg.id)); // optimistic
-          try { await pinMessage(chatId, next); } catch (e: any) { Alert.alert('Could not pin', e?.message ?? 'Try again'); }
+          try { await pinMessage(chatId, next); } catch (e: any) { Alert.alert('Could not pin', friendlyError(e, 'Try again')); }
         } },
-      { key: 'forward', label: 'Forward', icon: 'arrow-redo', onPress: () => openForward(msg) },
-      { key: 'copy',    label: 'Copy',    icon: 'copy-outline', onPress: () => copyAndAutoClear(plain) },
-      { key: 'star',    label: 'Star',    icon: 'star-outline', onPress: async () => {
-          try { await addBookmark(msg.id, null); } catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
-        } },
-      { key: 'remind',  label: 'Remind',  icon: 'alarm-outline', onPress: () => router.push({
-          pathname: '/message-reminder' as any,
-          params: { chatId, messageId: String(msg.id), preview: (plain || msg.type).slice(0, 200) },
-        }) },
     ];
+    // View-once media must not leave its bubble: no Forward (a second copy) and
+    // no Star (a permanent shortcut to it).
+    const isViewOnce = !!msg.meta?.viewOnce;
+    // Only text has text to copy. On media `plain` is the attachment's key
+    // envelope, which must never reach the clipboard or a reminder.
+    const hasText = msg.type === 'text' && !!plain && !looksEncrypted(plain);
+    if (!isViewOnce) {
+      acts.push({ key: 'forward', label: 'Forward', icon: 'arrow-redo', onPress: () => openForward(msg) });
+    }
+    if (hasText) {
+      acts.push({ key: 'copy', label: 'Copy', icon: 'copy-outline', onPress: () => copyAndAutoClear(plain) });
+    }
+    if (!isViewOnce) {
+      acts.push({ key: 'star', label: 'Star', icon: 'star-outline', onPress: async () => {
+          try { await addBookmark(msg.id, null); } catch (e: any) { Alert.alert('Could not save', friendlyError(e, 'Please try again.')); }
+        } });
+      acts.push({ key: 'remind', label: 'Remind', icon: 'alarm-outline', onPress: () => router.push({
+          pathname: '/message-reminder' as any,
+          params: { chatId, messageId: String(msg.id), preview: hasText ? plain.slice(0, 200) : MEDIA_LABEL[msg.type] || 'Message' },
+        }) });
+    }
     if (isMine && msg.id > 0 && !msg.deletedAt) {
       acts.push({ key: 'info', label: 'Info', icon: 'information-circle-outline', onPress: () => setInfoMsg(msg) });
     }
@@ -1080,7 +1106,7 @@ export default function ChatScreen() {
     // VaultCheck — authenticity verification on received photos/video. Offered
     // on media you did NOT send (verifying your own file tells you nothing) and
     // only where there are pixels to analyse.
-    if (!isMine && !msg.deletedAt && msg.meta?.attachmentId && !msg.meta?.revoked
+    if (!isMine && !msg.deletedAt && msg.meta?.attachmentId && !msg.meta?.revoked && !isViewOnce
         && (msg.type === 'image' || msg.type === 'video')) {
       acts.push({ key: 'verify', label: 'Verify', icon: 'shield-checkmark-outline', onPress: () => {
           router.push({
@@ -1119,7 +1145,7 @@ export default function ChatScreen() {
                   } catch (e: any) {
                     setMessages(prev => prev.map(x => x.id === msg.id
                       ? { ...x, meta: { ...(x.meta || {}), revoked: false } } : x));
-                    Alert.alert('Could not revoke', e?.message ?? 'Try again when you are back online.');
+                    Alert.alert('Could not revoke', friendlyError(e, 'Try again when you are back online.'));
                     return;
                   }
                   // Wipe our own copies too — revoked means gone on both sides.
@@ -1185,7 +1211,10 @@ export default function ChatScreen() {
   //   block / block_silent → preventScreenCaptureAsync (FLAG_SECURE)
   //   *_notify (and block on iOS) → also listen + report
   const [screenshotBanner, setScreenshotBanner] = useState<{ by: string; at: string } | null>(null);
-  useEffect(() => {
+  // Focus-scoped, not mount-scoped: this screen stays mounted under anything
+  // pushed on top of it (media viewer, contact info, another chat), and a
+  // mount-scoped "allow" left the capture block off for all of those too.
+  useFocusEffect(useCallback(() => {
     if (Platform.OS === 'web' || !chat) return;
     const mode: ScreenshotMode = (chat.screenshotMode as ScreenshotMode) || 'block';
     const allowsCapture = mode === 'allow' || mode === 'allow_notify';
@@ -1218,7 +1247,8 @@ export default function ChatScreen() {
       // Restore the global-block posture (matches _layout.tsx default)
       ScreenCapture.preventScreenCaptureAsync().catch(() => {});
     };
-  }, [chat?.screenshotMode, chatId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat?.screenshotMode, chatId]));
 
   // Auto-dismiss the inbound screenshot banner after 4 seconds.
   useEffect(() => {
@@ -1249,7 +1279,7 @@ export default function ChatScreen() {
             await setScreenshotMode(chatId, o.mode);
           } catch (e: any) {
             setChat(prev => prev ? { ...prev, screenshotMode: current } : prev);
-            Alert.alert('Save failed', e?.message ?? 'Try again');
+            Alert.alert('Save failed', friendlyError(e, 'Try again'));
           }
         },
       })),
@@ -1267,7 +1297,7 @@ export default function ChatScreen() {
         icon: 'musical-note-outline' as const,
         onPress: async () => {
           try { await setChatNotifSound(chatId, ch.id); }
-          catch (e: any) { Alert.alert('Could not update', e?.message ?? 'Try again'); }
+          catch (e: any) { Alert.alert('Could not update', friendlyError(e, 'Try again')); }
         },
       })),
     });
@@ -1293,7 +1323,7 @@ export default function ChatScreen() {
             await setDisappearing(chatId, opt.seconds);
           } catch (e: any) {
             setChat(prev => prev ? { ...prev, disappearingSeconds: current } : prev);
-            Alert.alert('Could not update', e?.message ?? 'Try again');
+            Alert.alert('Could not update', friendlyError(e, 'Try again'));
           }
         },
       })),
@@ -1317,7 +1347,7 @@ export default function ChatScreen() {
           try {
             await muteChat(chatId, !isMuted);
             setChat(prev => prev ? { ...prev, muted: !isMuted } : prev);
-          } catch (e: any) { Alert.alert('Mute failed', e?.message ?? 'Try again'); }
+          } catch (e: any) { Alert.alert('Mute failed', friendlyError(e, 'Try again')); }
         },
       },
       {
@@ -1342,7 +1372,7 @@ export default function ChatScreen() {
             await setVanishMode(chatId, next);
           } catch (e: any) {
             setChat(prev => prev ? { ...prev, vanishMode: !next } : prev);
-            Alert.alert('Could not update Vanish Mode', e?.message ?? 'Try again');
+            Alert.alert('Could not update Vanish Mode', friendlyError(e, 'Try again'));
           }
         },
       },
@@ -1360,7 +1390,7 @@ export default function ChatScreen() {
             await setHidden(chatId, next);
             if (next) { revokeChatAccess(chatId); router.replace('/(tabs)/chats' as any); }
             else setChat(prev => prev ? { ...prev, hidden: next } : prev);
-          } catch (e: any) { Alert.alert('Could not update', e?.message ?? 'Try again'); }
+          } catch (e: any) { Alert.alert('Could not update', friendlyError(e, 'Try again')); }
         },
       },
       {
@@ -1412,7 +1442,7 @@ export default function ChatScreen() {
                 try {
                   await resetChatSession(chatId);
                   Alert.alert('Session reset', 'Send a message to re-establish encryption.');
-                } catch (e: any) { Alert.alert('Reset failed', e?.message ?? 'Try again'); }
+                } catch (e: any) { Alert.alert('Reset failed', friendlyError(e, 'Try again')); }
               } },
           ],
         ),
@@ -1431,7 +1461,7 @@ export default function ChatScreen() {
                   await blockUser(peer.userId);
                   Alert.alert('Blocked', `${peer.name || peer.email || 'User'} can no longer message you.`);
                   router.back();
-                } catch (e: any) { Alert.alert('Block failed', e?.message ?? 'Try again'); }
+                } catch (e: any) { Alert.alert('Block failed', friendlyError(e, 'Try again')); }
               } },
           ],
         ),
@@ -1472,7 +1502,7 @@ export default function ChatScreen() {
       const all = await listChats();
       setForwardChats(all.filter(c => c.id !== chatId));
     } catch (e: any) {
-      Alert.alert('Could not load chats', e?.message ?? 'Try again');
+      Alert.alert('Could not load chats', friendlyError(e, 'Try again'));
       setForwardMsg(null);
     } finally {
       setForwardLoading(false);
@@ -1489,7 +1519,7 @@ export default function ChatScreen() {
         content: m.content, meta: m.meta,
       }, target.id);
     } catch (e: any) {
-      Alert.alert('Forward failed', e?.message ?? 'Try again');
+      Alert.alert('Forward failed', friendlyError(e, 'Try again'));
     }
   }, [forwardMsg]);
 
@@ -1507,7 +1537,7 @@ export default function ChatScreen() {
       setRecElapsedMs(0);
       recTimerRef.current = setInterval(() => setRecElapsedMs(recElapsed()), 200);
     } catch (e: any) {
-      Alert.alert('Cannot record', e?.message ?? 'Microphone unavailable');
+      Alert.alert('Cannot record', friendlyError(e, 'Microphone unavailable'));
     }
   }, [recording, sending, editingId]);
 
@@ -1562,7 +1592,7 @@ export default function ChatScreen() {
       );
       setRecElapsedMs(0);
     } catch (e: any) {
-      Alert.alert('Voice send failed', e?.message ?? 'Try again');
+      Alert.alert('Voice send failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -1698,7 +1728,11 @@ export default function ChatScreen() {
   const consumedCaptureRef = useRef<string | null>(null);
   useEffect(() => {
     const uri = params.capturedUri || '';
-    if (!uri || consumedCaptureRef.current === uri) return;
+    // The camera/editor now return to THIS chat instance instead of opening a
+    // second one, so forget the last capture once its params are cleared —
+    // otherwise picking the same gallery item again would be ignored.
+    if (!uri) { consumedCaptureRef.current = null; return; }
+    if (consumedCaptureRef.current === uri) return;
     consumedCaptureRef.current = uri;
     const rawType = params.capturedType || 'image';
     const isVideo = rawType === 'video' || rawType === 'video-note';
@@ -1792,7 +1826,7 @@ export default function ChatScreen() {
       const mime     = asset.mimeType || 'application/octet-stream';
       await enqueueMediaOptimistic('file', { uri: asset.uri, filename, mime });
     } catch (e: any) {
-      Alert.alert('Upload failed', e?.message ?? 'Try again');
+      Alert.alert('Upload failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -1821,7 +1855,7 @@ export default function ChatScreen() {
       });
       setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [msg, ...prev]);
     } catch (e: any) {
-      Alert.alert('VaultBeam', e?.message ?? 'Could not start the transfer.');
+      Alert.alert('VaultBeam', friendlyError(e, 'Could not start the transfer.'));
     } finally {
       setSending(false);
     }
@@ -1847,7 +1881,7 @@ export default function ChatScreen() {
       const msg = await sendMessage(chatId, '', 'image', { meta: { gifUrl: url, preview } });
       setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [msg, ...prev]);
     } catch (e: any) {
-      Alert.alert('Could not send GIF', e?.message ?? 'Try again');
+      Alert.alert('Could not send GIF', friendlyError(e, 'Try again'));
     }
   }, [chatId]);
 
@@ -2023,7 +2057,7 @@ export default function ChatScreen() {
       if (await verifyAccountPin(hiddenPin)) { grantChatAccess(chatId); setHiddenOk(true); setHiddenPin(''); }
       else { setHiddenPin(''); setHiddenErr('Incorrect PIN'); }
     } catch (e: any) {
-      setHiddenErr(e?.message ?? 'Could not check the PIN. Try again.');
+      setHiddenErr(friendlyError(e, 'Could not check the PIN. Try again.'));
     } finally { setHiddenBusy(false); }
   }, [hiddenBusy, hiddenPin, chatId]);
 
@@ -3313,7 +3347,7 @@ function PollBubble({
       }
     } catch (e: any) {
       // Rollback — server reject means our optimistic state is wrong.
-      Alert.alert('Vote failed', e?.message ?? 'Try again');
+      Alert.alert('Vote failed', friendlyError(e, 'Try again'));
       onChange?.({ counts, mine, total });
     } finally {
       setPending(null);
@@ -3423,7 +3457,7 @@ function FileBubble({
         await Sharing.shareAsync(openUri, { mimeType: mime, dialogTitle: filename });
       }
     } catch (e: any) {
-      Alert.alert('Could not open file', e?.message ?? 'Try again');
+      Alert.alert('Could not open file', friendlyError(e, 'Try again'));
     } finally {
       setBusy(false);
     }
@@ -3521,7 +3555,9 @@ function AudioBubble({
             if (status.didJustFinish) {
               setPlaying(false);
               setPosition(0);
-              soundRef.current?.setPositionAsync(0).catch(() => {});
+              // stopAsync = rewind AND clear shouldPlay. Rewinding alone left
+              // shouldPlay set, so on Android the note started again and looped.
+              soundRef.current?.stopAsync().catch(() => {});
             }
           },
         );
@@ -3532,7 +3568,7 @@ function AudioBubble({
         setPlaying(true);
       }
     } catch (e: any) {
-      Alert.alert('Playback failed', e?.message ?? 'Try again');
+      Alert.alert('Playback failed', friendlyError(e, 'Try again'));
     }
   }, [attachmentId, authHeader, resolvedUri, playing, isMine, mime, encrypted]);
 
@@ -4017,6 +4053,8 @@ function MessageBubble({
     if (viewOnce) {
       params.viewOnce = '1';        // viewer loads to cache + marks viewed after load
       params.chatId = chatId;       // so the protected viewer can alert the sender on capture
+    } else if (msg.meta?.viewOnce) {
+      params.noExport = '1';        // sender's own view-once: viewable, but no Share/Save buttons
     }
     if (msg.meta?.gifUrl) {
       params.mediaUrl = String(msg.meta.gifUrl);                 // external GIF — no auth
@@ -4031,7 +4069,7 @@ function MessageBubble({
       params.mime = String(msg.meta?.mime || '');
     } else { openingRef.current = false; return; }
     bubbleRouter.push({ pathname: '/media-viewer' as any, params });
-  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
+  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, msg.meta?.viewOnce, msg.meta?.mime, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
   const isSticker = msg.type === 'sticker' && !!msg.content;
   const isPoll  = msg.type === 'poll' && Array.isArray(msg.meta?.options);
   const isLocation = msg.type === 'location';

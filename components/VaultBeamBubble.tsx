@@ -7,6 +7,7 @@
 // The card's filename/size come from the E2EE manifest (decrypted `plain`), so
 // the server never sees them. 1:1 only (v1).
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useCallback } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ActivityIndicator, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -56,12 +57,12 @@ export default function VaultBeamBubble({
   const onAccept = useCallback(async () => {
     if (!transferId || !manifest || !msg.senderId) { Alert.alert('Transfer unavailable', 'This transfer can’t be opened yet — try again in a moment.'); return; }
     try { await startReceive({ transferId, manifest, peerId: msg.senderId }); }
-    catch (e: any) { Alert.alert('Download failed', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Download failed', friendlyError(e, 'Try again')); }
   }, [transferId, manifest, msg.senderId]);
 
   const onCancel = useCallback(() => { if (transferId) cancelTransfer(transferId); }, [transferId]);
   const onOpen = useCallback(async () => {
-    if (st?.savedPath) { try { await openSaved(st.savedPath); } catch (e: any) { Alert.alert('Cannot open', e?.message ?? 'No handler for this file type'); } }
+    if (st?.savedPath) { try { await openSaved(st.savedPath); } catch (e: any) { Alert.alert('Cannot open', friendlyError(e, 'No handler for this file type')); } }
   }, [st?.savedPath]);
 
   // Status line + optional trailing action, per role × status.

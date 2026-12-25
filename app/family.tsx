@@ -6,6 +6,7 @@
 // Circle CRUD (rename/roles/remove/leave/delete) lives in the ⋯ manage sheet;
 // all of it rides existing group endpoints. Positions stay E2EE end to end.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, ScrollView, Alert, ActivityIndicator,
@@ -141,7 +142,7 @@ export default function FamilySpaceScreen() {
         // so it ticks wherever Family Space is open — a cold start settles any
         // ladder that came due while away (advance() collapses those).
         if (!cancelled) startEscalationTicker([active.id], me.id);
-      } catch (err: any) { if (!cancelled) Alert.alert('Family Space', err?.message ?? 'Could not start location.'); }
+      } catch (err: any) { if (!cancelled) Alert.alert('Family Space', friendlyError(err, 'Could not start location.')); }
     })();
     return () => { cancelled = true; unsub?.(); stopPresence(); stopEscalationTicker(); };
   }, [active?.id, me?.id]);
@@ -196,8 +197,21 @@ export default function FamilySpaceScreen() {
   const toggleShare = async (v: boolean) => {
     shareRef.current = v;
     setShare(v);
+    try {
+      await setSharing(v);
+    } catch (e) {
+      // The switch must show what is really happening: put it back, and put the
+      // presence module back too (it flips its own flag before doing the work).
+      shareRef.current = !v;
+      setShare(!v);
+      try { await setSharing(!v); } catch {}
+      Alert.alert(
+        v ? "Couldn't start sharing" : "Couldn't stop sharing",
+        friendlyError(e, v ? 'Your location is not being shared. Please try again.' : 'Your location may still be shared. Please try again.'),
+      );
+      return;
+    }
     await setSettings({ sharing: v });
-    try { await setSharing(v); } catch {}
     if (v) await offerBackground();
   };
 
@@ -254,7 +268,7 @@ export default function FamilySpaceScreen() {
     try {
       const code = await circleInviteCode(active.id);
       await Share.share({ message: `Join my Family Space "${active.name}" on VaultChat.\nCode: ${code}` });
-    } catch (e: any) { Alert.alert('Invite', e?.message ?? 'Could not create an invite.'); }
+    } catch (e: any) { Alert.alert('Invite', friendlyError(e, 'Could not create an invite.')); }
   };
 
   // ── SOS: hold-to-activate ────────────────────────────────────────────
@@ -278,7 +292,7 @@ export default function FamilySpaceScreen() {
         { text: 'Also alert trusted contacts', onPress: () => router.push('/emergency-sos' as any) },
         { text: 'OK' },
       ]);
-    } catch (e: any) { Alert.alert('SOS', e?.message ?? 'Could not send SOS.'); }
+    } catch (e: any) { Alert.alert('SOS', friendlyError(e, 'Could not send SOS.')); }
   };
   const sosStart = () => {
     Vibration.vibrate(30);
@@ -303,7 +317,7 @@ export default function FamilySpaceScreen() {
       });
       setNote('');
       setBump((b) => b + 1);
-    } catch (e: any) { Alert.alert('Check-in', e?.message ?? 'Could not send.'); }
+    } catch (e: any) { Alert.alert('Check-in', friendlyError(e, 'Could not send.')); }
   };
 
   // ── Escalation ladder (F6) ───────────────────────────────────────────
@@ -322,7 +336,7 @@ export default function FamilySpaceScreen() {
               meId: me.id, meName: me.name,
             });
             setBump((b) => b + 1);
-          } catch (e: any) { Alert.alert('Check-in', e?.message ?? 'Could not send the request.'); }
+          } catch (e: any) { Alert.alert('Check-in', friendlyError(e, 'Could not send the request.')); }
         } },
       ],
     );
@@ -335,7 +349,7 @@ export default function FamilySpaceScreen() {
     try {
       await confirmImOk(active.id, me.id, me.name);
       setBump((b) => b + 1);
-    } catch (e: any) { Alert.alert('Check-in', e?.message ?? 'Could not send.'); }
+    } catch (e: any) { Alert.alert('Check-in', friendlyError(e, 'Could not send.')); }
   };
 
   // ── Member management (guardians) ────────────────────────────────────
@@ -345,14 +359,14 @@ export default function FamilySpaceScreen() {
       { text: 'Ask to check in', onPress: () => askCheckin(m) },
       { text: m.role === 'guardian' ? 'Make member' : 'Make guardian', onPress: async () => {
         try { await setGuardian(active.id, m.id, m.role !== 'guardian'); refreshMembers(); }
-        catch (e: any) { Alert.alert('Role', e?.message ?? 'Could not change role.'); }
+        catch (e: any) { Alert.alert('Role', friendlyError(e, 'Could not change role.')); }
       } },
       { text: 'Remove from circle', style: 'destructive', onPress: () => {
         Alert.alert('Remove member?', `${m.name} will no longer see or share locations in "${active.name}".`, [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Remove', style: 'destructive', onPress: async () => {
             try { await removeCircleMember(active.id, m.id); refreshMembers(); }
-            catch (e: any) { Alert.alert('Remove', e?.message ?? 'Could not remove.'); }
+            catch (e: any) { Alert.alert('Remove', friendlyError(e, 'Could not remove.')); }
           } },
         ]);
       } },
@@ -377,7 +391,7 @@ export default function FamilySpaceScreen() {
       setActive({ ...active, name });
       setCircles(await listCircles());
       setRenameTxt('');
-    } catch (e: any) { Alert.alert('Rename', e?.message ?? 'Could not rename.'); }
+    } catch (e: any) { Alert.alert('Rename', friendlyError(e, 'Could not rename.')); }
     finally { setBusy(false); }
   };
   const doLeave = () => {
@@ -386,7 +400,7 @@ export default function FamilySpaceScreen() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Leave', style: 'destructive', onPress: async () => {
         try { await leaveCircle(active.id, me.id); await afterCircleGone(); }
-        catch (e: any) { Alert.alert('Could not leave', e?.message ?? 'Check your connection and try again. You are still in this circle.'); }
+        catch (e: any) { Alert.alert('Could not leave', friendlyError(e, 'Check your connection and try again. You are still in this circle.')); }
       } },
     ]);
   };
@@ -397,7 +411,7 @@ export default function FamilySpaceScreen() {
       { text: 'Delete circle', style: 'destructive', onPress: async () => {
         setBusy(true);
         try { await deleteCircle(active.id, me.id); await afterCircleGone(); }
-        catch (e: any) { Alert.alert('Delete', e?.message ?? 'Could not delete the circle.'); }
+        catch (e: any) { Alert.alert('Delete', friendlyError(e, 'Could not delete the circle.')); }
         finally { setBusy(false); }
       } },
     ]);

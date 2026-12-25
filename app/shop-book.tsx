@@ -9,13 +9,13 @@
 //   Owner    : Dashboard, Orders (mark availability / advance status),
 //              Products (add/edit/stock), Khata (per-customer ledger), Settings.
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet,
-  Alert, ActivityIndicator, RefreshControl, Switch, Share, Modal,
+  Alert, ActivityIndicator, RefreshControl, Switch, Share, Modal, BackHandler,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
+import { Stack, useRouter, useLocalSearchParams, useFocusEffect } from 'expo-router';
 import * as Location from 'expo-location';
 import Voice, { type SpeechResultsEvent } from '@react-native-voice/voice';
 import QRCode from 'react-native-qrcode-svg';
@@ -37,7 +37,12 @@ import {
   t, useShopBookLang, initShopBookLang, setShopBookLang, SB_LANGUAGES,
 } from '../lib/shopbookI18n';
 
+import { api } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { useTheme } from '../lib/theme';
+
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { LoadError } from '../components/ui/LoadError';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 // ── palette (green + navy, from the SHOP BOOK poster) ──────────────
 const C = {
@@ -51,7 +56,34 @@ type Mode = 'customer' | 'owner';
 type CustTab = 'shops' | 'orders' | 'profile';
 type OwnerTab = 'dashboard' | 'orders' | 'products' | 'khata';
 
-const num = (s: string) => { const n = Number(s); return Number.isFinite(n) ? n : 0; };
+// Reads a typed amount: "1,200", "1,200.50", "₹ 1 200", "Rs. 450/-". Blank → 0.
+// Anything else → NaN, so the caller can say so instead of silently saving 0.
+// Commas count only as thousands separators (1,200 · 1,00,000); "12,50" is
+// rejected rather than guessed at.
+const num = (s: string): number => {
+  const v = String(s ?? '').replace(/\s/g, '').replace(/^(₹|rs\.?|inr|[$€£¥])/i, '').replace(/\/-$/, '');
+  if (!v) return 0;
+  if (!/^(\d+|\d{1,3}(,\d{2,3})*,\d{3})(\.\d*)?$|^\.\d+$/.test(v)) return NaN;
+  return Number(v.replace(/,/g, ''));
+};
+
+// couponLabel() in utils/shopbook.ts prints ₹; show the shop's own symbol instead.
+const couponText = (c: SB.Coupon, cur: string) => couponLabel(c).split('₹').join(cur);
+
+// <LoadError> takes its text colour from the app theme, but Shop Book is always
+// light — back it so the message stays readable when the app is in dark mode.
+function LoadFailed(props: React.ComponentProps<typeof LoadError>) {
+  const { scheme } = useTheme();
+  return (
+    <LoadError {...props}
+      style={[{ backgroundColor: scheme === 'dark' ? C.navy : C.card, borderRadius: 14, marginVertical: 8 }, props.style]} />
+  );
+}
+
+// Android hardware Back steps out of this screen's own sub-views before the
+// route closes. The sub-view on screen publishes its on-screen back action here
+// (see SubHeader); ShopBookScreen owns the one BackHandler that runs it.
+const BackCtx = createContext<{ current: (() => void) | null } | null>(null);
 
 export default function ShopBookScreen() {
   const router = useRouter();
@@ -61,7 +93,35 @@ export default function ShopBookScreen() {
   const [me, setMe] = useState<{ id: string; name: string } | null>(null);
   const [inbox, setInbox] = useState(false);
   const [unread, setUnread] = useState(0);
+  // The cart lives here so it survives the Customer / Shop Owner toggle and so
+  // leaving can be confirmed. It belongs to the shop it was filled in (cartShop).
+  const [cart, setCart] = useState<CartItem[]>([]);
+  const [cartShop, setCartShop] = useState<SB.Shop | null>(null);
+  const subBack = useRef<(() => void) | null>(null);
   useShopBookLang(); // re-render on language change
+
+  const updateCart = useCallback((items: CartItem[], shop: SB.Shop | null) => {
+    setCart(items); setCartShop(items.length > 0 ? shop : null);
+  }, []);
+
+  // Closing Shop Book empties the cart, so ask first when there is one.
+  const leave = useCallback(() => {
+    if (cart.length === 0) { router.back(); return; }
+    Alert.alert('Leave Shop Book?', `Your cart${cartShop ? ` from ${cartShop.name}` : ''} will be emptied.`, [
+      { text: 'Stay', style: 'cancel' },
+      { text: 'Leave', style: 'destructive', onPress: () => { if (router.canGoBack()) router.back(); else BackHandler.exitApp(); } },
+    ]);
+  }, [cart.length, cartShop, router]);
+
+  // Only while this route is focused — it stays mounted under /navigate (Directions).
+  useFocusEffect(useCallback(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (subBack.current) { subBack.current(); return true; }   // one level back inside the screen
+      if (cart.length === 0) return false;                        // top level, nothing to lose
+      leave(); return true;
+    });
+    return () => sub.remove();
+  }, [cart.length, leave]));
 
   useEffect(() => { (async () => {
     await initShopBookLang();
@@ -74,7 +134,9 @@ export default function ShopBookScreen() {
     return (
       <View style={s.screen}>
         <Stack.Screen options={{ headerShown: false }} />
-        <NotificationCenter onBack={() => setInbox(false)} onRead={() => setUnread(0)} />
+        <BackCtx.Provider value={subBack}>
+          <NotificationCenter onBack={() => setInbox(false)} onRead={() => setUnread(0)} />
+        </BackCtx.Provider>
       </View>
     );
   }
@@ -84,7 +146,7 @@ export default function ShopBookScreen() {
       <Stack.Screen options={{ headerShown: false }} />
       {/* Header + mode toggle */}
       <View style={s.header}>
-        <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={s.hBtn}>
+        <TouchableOpacity onPress={leave} hitSlop={10} style={s.hBtn}>
           <Ionicons name="arrow-back" size={22} color="#fff" />
         </TouchableOpacity>
         <View style={{ flex: 1 }}>
@@ -109,9 +171,11 @@ export default function ShopBookScreen() {
         ))}
       </View>
 
-      {mode === 'customer'
-        ? <CustomerApp me={me} initialShopId={initialShopId} />
-        : <OwnerApp me={me} />}
+      <BackCtx.Provider value={subBack}>
+        {mode === 'customer'
+          ? <CustomerApp me={me} initialShopId={initialShopId} cart={cart} cartShop={cartShop} setCart={updateCart} />
+          : <OwnerApp me={me} />}
+      </BackCtx.Provider>
     </View>
   );
 }
@@ -119,11 +183,13 @@ export default function ShopBookScreen() {
 // ════════════════════════════════════════════════════════════════
 //  CUSTOMER
 // ════════════════════════════════════════════════════════════════
-function CustomerApp({ me, initialShopId }: { me: { id: string; name: string } | null; initialShopId?: string }) {
+function CustomerApp({ me, initialShopId, cart, cartShop, setCart }: {
+  me: { id: string; name: string } | null; initialShopId?: string;
+  cart: CartItem[]; cartShop: SB.Shop | null; setCart: (items: CartItem[], shop: SB.Shop | null) => void;
+}) {
   const [tab, setTab] = useState<CustTab>('shops');
   // drill-down within the Shops tab
   const [selShop, setSelShop] = useState<SB.Shop | null>(null);
-  const [cart, setCart] = useState<CartItem[]>([]);
   const [trackId, setTrackId] = useState<string | null>(null);
   const [ledgerShop, setLedgerShop] = useState<SB.Shop | null>(null);
   const [productSearch, setProductSearch] = useState(false);
@@ -138,7 +204,8 @@ function CustomerApp({ me, initialShopId }: { me: { id: string; name: string } |
   // Deep link / QR: open a specific shop on first mount.
   useEffect(() => { (async () => {
     if (!initialShopId) return;
-    try { const sh = await SB.shopDetails(initialShopId); setTab('shops'); setSelShop(sh); } catch {}
+    try { const sh = await SB.shopDetails(initialShopId); setTab('shops'); setSelShop(sh); }
+    catch (e) { Alert.alert("Couldn't open that shop", friendlyError(e, 'Please try again.')); }
   })(); }, [initialShopId]);
 
   const toggleFav = useCallback(async (shopId: string) => {
@@ -160,14 +227,16 @@ function CustomerApp({ me, initialShopId }: { me: { id: string; name: string } |
           <ProductSearch onBack={() => setProductSearch(false)}
             onOpenShop={async (shopId) => {
               try { const sh = await SB.shopDetails(shopId); setProductSearch(false); setSelShop(sh); }
-              catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not open shop'); }
+              catch (e: any) { Alert.alert("Couldn't open that shop", friendlyError(e, 'Please try again.')); }
             }} />
         )}
+        {/* A cart is only shown in, and ordered from, the shop it was filled in. */}
         {tab === 'shops' && selShop && !ledgerShop && (
           <ShopFlow
-            shop={selShop} cart={cart} setCart={setCart}
+            shop={selShop} cart={cartShop?.id === selShop.id ? cart : []} setCart={(c) => setCart(c, selShop)}
+            cartFrom={cart.length > 0 && cartShop && cartShop.id !== selShop.id ? cartShop.name : undefined}
             onBack={() => setSelShop(null)}
-            onPlaced={(id) => { setSelShop(null); setCart([]); setTab('orders'); openTrack(id); }}
+            onPlaced={(id) => { setSelShop(null); setCart([], null); setTab('orders'); openTrack(id); }}
             onLedger={() => setLedgerShop(selShop)}
             isFav={favIds.has(selShop.id)} onToggleFav={() => toggleFav(selShop.id)}
           />
@@ -208,15 +277,21 @@ function FindShops({ onOpen, favIds, onToggleFav, onProductSearch }: {
   const [cat, setCat] = useState('all');
   const [q, setQ] = useState('');
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  const [err, setErr] = useState<unknown>(null);
+  const [favErr, setFavErr] = useState<unknown>(null);
 
   const load = useCallback(async (category: string, c?: { lat: number; lng: number } | null) => {
     setLoading(true); setErr(null);
     try {
       const list = await SB.nearbyShops(c?.lat, c?.lng, category);
       setShops(list);
-    } catch (e: any) { setErr(e?.message ?? 'Could not load shops'); }
+    } catch (e) { setErr(e); setShops([]); }   // never leave another category's shops under this chip
     finally { setLoading(false); }
+  }, []);
+
+  const loadFavShops = useCallback(async () => {
+    setFavErr(null);
+    try { setFavShops(await SB.favorites()); } catch (e) { setFavErr(e); }
   }, []);
 
   useEffect(() => { (async () => {
@@ -230,8 +305,8 @@ function FindShops({ onOpen, favIds, onToggleFav, onProductSearch }: {
       }
     } catch {}
     load('all', c);
-    try { setFavShops(await SB.favorites()); } catch {}
-  })(); }, [load]);
+    loadFavShops();
+  })(); }, [load, loadFavShops]);
 
   const filtered = useMemo(
     () => shops.filter((sh) => !q.trim() || sh.name.toLowerCase().includes(q.trim().toLowerCase())),
@@ -256,6 +331,9 @@ function FindShops({ onOpen, favIds, onToggleFav, onProductSearch }: {
       )}
 
       {/* favorites strip */}
+      {!!favErr && !q.trim() && (
+        <LoadFailed compact error={favErr} fallback="Couldn't load your favorites." onRetry={loadFavShops} />
+      )}
       {favShops.length > 0 && !q.trim() && (
         <>
           <Text style={s.sectionLabel}>⭐ Favorites</Text>
@@ -281,7 +359,9 @@ function FindShops({ onOpen, favIds, onToggleFav, onProductSearch }: {
       </ScrollView>
 
       {loading && <ActivityIndicator color={C.green} style={{ marginTop: 24 }} />}
-      {err && <Text style={s.error}>{err}</Text>}
+      {!loading && !!err && (
+        <LoadFailed error={err} fallback="Couldn't load shops." onRetry={() => load(cat, coords)} />
+      )}
       {!loading && !err && filtered.length === 0 && (
         <Empty icon="storefront-outline" text="No shops found nearby yet." />
       )}
@@ -332,6 +412,7 @@ function ProductSearch({ onBack, onOpenShop }: { onBack: () => void; onOpenShop:
   const [results, setResults] = useState<SB.ProductHit[]>([]);
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [searched, setSearched] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
 
   useEffect(() => { (async () => {
     try {
@@ -347,11 +428,12 @@ function ProductSearch({ onBack, onOpenShop }: { onBack: () => void; onOpenShop:
 
   const run = async () => {
     if (q.trim().length < 2) return;
-    setLoading(true); setSearched(true);
+    setLoading(true); setSearched(true); setErr(null);
     try {
       setResults(await SB.searchProducts(
         q.trim(), coords?.lat, coords?.lng, sort === 'nearest' ? 'nearest' : 'price'));
-    } catch {} finally { setLoading(false); }
+    } catch (e) { setErr(e); setResults([]); }   // not the previous search's results
+    finally { setLoading(false); }
   };
   // Re-run when the sort changes after a search.
   useEffect(() => { if (searched) run(); /* eslint-disable-line react-hooks/exhaustive-deps */ }, [sort]);
@@ -389,7 +471,8 @@ function ProductSearch({ onBack, onOpenShop }: { onBack: () => void; onOpenShop:
         )}
 
         {loading && <ActivityIndicator color={C.green} style={{ marginTop: 20 }} />}
-        {searched && !loading && results.length === 0 && (
+        {!loading && !!err && <LoadFailed error={err} fallback="Couldn't search products." onRetry={run} />}
+        {searched && !loading && !err && results.length === 0 && (
           <Empty icon="search-outline" text="No shop nearby lists that yet." />
         )}
         {shown.map((h, i) => (
@@ -415,20 +498,29 @@ function ProductSearch({ onBack, onOpenShop }: { onBack: () => void; onOpenShop:
 }
 
 // Shop details → catalog → cart, all in one drill-down.
-function ShopFlow({ shop, cart, setCart, onBack, onPlaced, onLedger, isFav, onToggleFav }: {
-  shop: SB.Shop; cart: CartItem[]; setCart: (c: CartItem[]) => void;
+// `cart` is this shop's cart; `cartFrom` names another shop that currently holds one.
+function ShopFlow({ shop, cart, setCart, cartFrom, onBack, onPlaced, onLedger, isFav, onToggleFav }: {
+  shop: SB.Shop; cart: CartItem[]; setCart: (c: CartItem[]) => void; cartFrom?: string;
   onBack: () => void; onPlaced: (orderId: string) => void; onLedger: () => void;
   isFav: boolean; onToggleFav: () => void;
 }) {
   const [view, setView] = useState<'details' | 'catalog' | 'cart'>('details');
   const [coupons, setCoupons] = useState<SB.Coupon[]>([]);
   const [ratings, setRatings] = useState<SB.Rating[]>([]);
+  const [couponErr, setCouponErr] = useState<unknown>(null);
+  const [ratingErr, setRatingErr] = useState<unknown>(null);
   const st = shopOpenState(shop);
+  const cur = shop.currency || '₹';
 
-  useEffect(() => { (async () => {
-    try { setCoupons(await SB.shopCoupons(shop.id)); } catch {}
-    try { setRatings(await SB.shopRatings(shop.id)); } catch {}
-  })(); }, [shop.id]);
+  const loadCoupons = useCallback(async () => {
+    setCouponErr(null);
+    try { setCoupons(await SB.shopCoupons(shop.id)); } catch (e) { setCouponErr(e); }
+  }, [shop.id]);
+  const loadRatings = useCallback(async () => {
+    setRatingErr(null);
+    try { setRatings(await SB.shopRatings(shop.id)); } catch (e) { setRatingErr(e); }
+  }, [shop.id]);
+  useEffect(() => { loadCoupons(); loadRatings(); }, [loadCoupons, loadRatings]);
 
   return (
     <>
@@ -458,13 +550,16 @@ function ShopFlow({ shop, cart, setCart, onBack, onPlaced, onLedger, isFav, onTo
           </View>
 
           {/* Offers */}
+          {!!couponErr && (
+            <LoadFailed compact error={couponErr} fallback="Couldn't load this shop's offers." onRetry={loadCoupons} />
+          )}
           {coupons.length > 0 && (
             <>
               <Text style={s.sectionLabel}>🏷️ Offers</Text>
               {coupons.map((c2) => (
                 <View key={c2.code} style={s.offerCard}>
                   <View style={s.couponCode}><Text style={s.couponCodeText}>{c2.code}</Text></View>
-                  <Text style={s.offerText}>{couponLabel(c2)}</Text>
+                  <Text style={s.offerText}>{couponText(c2, cur)}</Text>
                 </View>
               ))}
             </>
@@ -495,6 +590,9 @@ function ShopFlow({ shop, cart, setCart, onBack, onPlaced, onLedger, isFav, onTo
           </TouchableOpacity>
 
           {/* Reviews */}
+          {!!ratingErr && (
+            <LoadFailed compact error={ratingErr} fallback="Couldn't load reviews." onRetry={loadRatings} />
+          )}
           {ratings.length > 0 && (
             <>
               <Text style={s.sectionLabel}>Reviews</Text>
@@ -512,20 +610,22 @@ function ShopFlow({ shop, cart, setCart, onBack, onPlaced, onLedger, isFav, onTo
         </ScrollView>
       )}
       {view === 'catalog' && (
-        <Catalog shop={shop} cart={cart} setCart={setCart} onCart={() => setView('cart')} />
+        <Catalog shop={shop} cart={cart} setCart={setCart} cartFrom={cartFrom} onCart={() => setView('cart')} />
       )}
       {view === 'cart' && (
-        <CartView shop={shop} cart={cart} setCart={setCart} onPlaced={onPlaced} coupons={coupons} />
+        <CartView shop={shop} cart={cart} setCart={setCart} onPlaced={onPlaced} coupons={coupons}
+          couponErr={couponErr} onRetryCoupons={loadCoupons} />
       )}
     </>
   );
 }
 
-function Catalog({ shop, cart, setCart, onCart }: {
-  shop: SB.Shop; cart: CartItem[]; setCart: (c: CartItem[]) => void; onCart: () => void;
+function Catalog({ shop, cart, setCart, cartFrom, onCart }: {
+  shop: SB.Shop; cart: CartItem[]; setCart: (c: CartItem[]) => void; cartFrom?: string; onCart: () => void;
 }) {
   const [loading, setLoading] = useState(true);
   const [products, setProducts] = useState<SB.Product[]>([]);
+  const [err, setErr] = useState<unknown>(null);
   const [q, setQ] = useState('');
   // "Type any product" form
   const [tName, setTName] = useState('');
@@ -533,11 +633,14 @@ function Catalog({ shop, cart, setCart, onCart }: {
   const [tQty, setTQty] = useState('1');
   const [tNote, setTNote] = useState('');
   const [listening, setListening] = useState(false);
+  const cur = shop.currency || '₹';
 
-  useEffect(() => { (async () => {
+  const load = useCallback(async () => {
+    setLoading(true); setErr(null);
     try { setProducts(await SB.shopProducts(shop.id)); }
-    catch {} finally { setLoading(false); }
-  })(); }, [shop.id]);
+    catch (e) { setErr(e); } finally { setLoading(false); }
+  }, [shop.id]);
+  useEffect(() => { load(); }, [load]);
 
   // Voice ordering — speak a product name into "Type any product".
   useEffect(() => {
@@ -553,8 +656,17 @@ function Catalog({ shop, cart, setCart, onCart }: {
     } catch { setListening(false); Alert.alert('Voice unavailable', 'Speech input is not available on this device/build.'); }
   };
 
-  const add = (name: string, brand: string, qty: number, price: number, note: string, unit = '', taxPercent = 0) => {
-    setCart([...cart, { key: clientKey(), name, brand, qty, price, note, unit, taxPercent }]);
+  const add = (name: string, brand: string, qty: number, price: number, note: string, unit = '', taxPercent = 0, added?: () => void) => {
+    const item: CartItem = { key: clientKey(), name, brand, qty, price, note, unit, taxPercent };
+    // One order goes to one shop: never mix this shop's items into another shop's cart.
+    if (cartFrom) {
+      Alert.alert('Start a new cart?', `Your cart has items from ${cartFrom}.`, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Start new cart', style: 'destructive', onPress: () => { setCart([item]); added?.(); } },
+      ]);
+      return;
+    }
+    setCart([...cart, item]); added?.();
   };
 
   const filtered = products.filter(
@@ -592,8 +704,10 @@ function Catalog({ shop, cart, setCart, onCart }: {
           value={tNote} onChangeText={setTNote} />
         <TouchableOpacity style={s.primaryBtn} onPress={() => {
           if (!tName.trim()) return;
-          add(tName.trim(), tBrand.trim(), Math.max(1, num(tQty)), 0, tNote.trim());
-          setTName(''); setTBrand(''); setTQty('1'); setTNote('');
+          const qty = num(tQty);
+          if (Number.isNaN(qty)) { Alert.alert('Check the quantity', 'Enter the quantity as a number, e.g. 2.'); return; }
+          add(tName.trim(), tBrand.trim(), Math.max(1, qty), 0, tNote.trim(), '', 0,
+            () => { setTName(''); setTBrand(''); setTQty('1'); setTNote(''); });
         }}>
           <Ionicons name="add" size={18} color="#fff" />
           <Text style={s.primaryBtnText}>Add to Order</Text>
@@ -602,13 +716,14 @@ function Catalog({ shop, cart, setCart, onCart }: {
 
       <Text style={s.sectionLabel}>Catalog</Text>
       {loading && <ActivityIndicator color={C.green} style={{ marginTop: 16 }} />}
-      {!loading && filtered.length === 0 && <Empty icon="pricetags-outline" text="No listed products. Use “Type any product” above." />}
+      {!loading && !!err && <LoadFailed error={err} fallback="Couldn't load this shop's catalog." onRetry={load} />}
+      {!loading && !err && filtered.length === 0 && <Empty icon="pricetags-outline" text="No listed products. Use “Type any product” above." />}
       {filtered.map((p) => (
         <View key={p.id} style={s.card}>
           <View style={{ flex: 1 }}>
             <Text style={s.cardTitle}>{p.name}{p.unit ? ` · ${p.unit}` : ''}</Text>
             <Text style={s.cardSub}>{[p.brand, p.category].filter(Boolean).join(' · ')}</Text>
-            <Text style={s.price}>{formatINR(p.price)}{!p.inStock ? '  ·  Out of stock' : ''}</Text>
+            <Text style={s.price}>{formatMoney(p.price, cur)}{!p.inStock ? '  ·  Out of stock' : ''}</Text>
           </View>
           <TouchableOpacity style={[s.addBtn, !p.inStock && { opacity: 0.4 }]} disabled={!p.inStock}
             onPress={() => add(p.name, p.brand, 1, p.price, '', p.unit, p.taxPercent)}>
@@ -620,26 +735,31 @@ function Catalog({ shop, cart, setCart, onCart }: {
       {cart.length > 0 && (
         <TouchableOpacity style={s.stickyCart} onPress={onCart}>
           <Text style={s.stickyCartText}>View Cart ({cart.length})</Text>
-          <Text style={s.stickyCartText}>{formatINR(cartTotal(cart))}</Text>
+          <Text style={s.stickyCartText}>{formatMoney(cartTotal(cart), cur)}</Text>
         </TouchableOpacity>
       )}
     </ScrollView>
   );
 }
 
-function CartView({ shop, cart, setCart, onPlaced, coupons }: {
+function CartView({ shop, cart, setCart, onPlaced, coupons, couponErr, onRetryCoupons }: {
   shop: SB.Shop; cart: CartItem[]; setCart: (c: CartItem[]) => void;
   onPlaced: (id: string) => void; coupons: SB.Coupon[];
+  couponErr?: unknown; onRetryCoupons?: () => void;
 }) {
   const [note, setNote] = useState('');
   const [placing, setPlacing] = useState(false);
   const [couponInput, setCouponInput] = useState('');
   const [applied, setApplied] = useState<SB.Coupon | null>(null);
   const [couponMsg, setCouponMsg] = useState('');
+  const cur = shop.currency || '₹';
 
   const setQty = (key: string, d: number) =>
     setCart(cart.map((it) => it.key === key ? { ...it, qty: Math.max(1, it.qty + d) } : it));
-  const remove = (key: string) => setCart(cart.filter((it) => it.key !== key));
+  const remove = (it: CartItem) => Alert.alert('Remove this item?', `${it.name} will be taken out of your cart.`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Remove', style: 'destructive', onPress: () => setCart(cart.filter((x) => x.key !== it.key)) },
+  ]);
 
   const subtotal = cartTotal(cart);
   const discount = couponDiscount(subtotal, applied);
@@ -648,15 +768,16 @@ function CartView({ shop, cart, setCart, onPlaced, coupons }: {
   const applyCoupon = () => {
     const code = couponInput.trim().toUpperCase();
     const found = coupons.find((c2) => c2.code.toUpperCase() === code);
-    if (!found) { setCouponMsg('Invalid code'); setApplied(null); return; }
-    if (subtotal < found.minOrder) { setCouponMsg(`Min order ${formatINR(found.minOrder)}`); setApplied(null); return; }
-    setApplied(found); setCouponMsg(`Applied · ${couponLabel(found)}`);
+    if (!found) { setCouponMsg(couponErr ? "Coupons couldn't be loaded — try again above" : 'Invalid code'); setApplied(null); return; }
+    if (subtotal < found.minOrder) { setCouponMsg(`Min order ${formatMoney(found.minOrder, cur)}`); setApplied(null); return; }
+    setApplied(found); setCouponMsg(`Applied · ${couponText(found, cur)}`);
   };
 
   const place = async () => {
-    if (cart.length === 0) return;
+    if (cart.length === 0 || placing) return;
     setPlacing(true);
     try {
+      // `cart` is this shop's own cart — CustomerApp never hands in another shop's.
       const res = await SB.placeOrder(
         shop.id,
         cart.map((it) => ({
@@ -668,7 +789,7 @@ function CartView({ shop, cart, setCart, onPlaced, coupons }: {
       );
       onPlaced(res.id);
     } catch (e: any) {
-      Alert.alert('Could not place order', e?.message ?? 'Try again.');
+      Alert.alert('Could not place order', friendlyError(e, 'Please try again.'));
     } finally { setPlacing(false); }
   };
 
@@ -680,13 +801,13 @@ function CartView({ shop, cart, setCart, onPlaced, coupons }: {
           <View style={{ flex: 1 }}>
             <Text style={s.cardTitle}>{it.name}{it.brand ? ` (${it.brand})` : ''}</Text>
             {!!it.note && <Text style={s.cardSub}>📝 {it.note}</Text>}
-            <Text style={s.price}>{it.price > 0 ? formatINR(it.price) : 'Price on confirm'}</Text>
+            <Text style={s.price}>{it.price > 0 ? formatMoney(it.price, cur) : 'Price on confirm'}</Text>
           </View>
           <View style={s.qtyRow}>
             <TouchableOpacity style={s.qtyBtn} onPress={() => setQty(it.key, -1)}><Text style={s.qtyBtnText}>−</Text></TouchableOpacity>
             <Text style={s.qtyText}>{it.qty}</Text>
             <TouchableOpacity style={s.qtyBtn} onPress={() => setQty(it.key, 1)}><Text style={s.qtyBtnText}>+</Text></TouchableOpacity>
-            <TouchableOpacity onPress={() => remove(it.key)} style={{ marginLeft: 8 }}>
+            <TouchableOpacity onPress={() => remove(it)} style={{ marginLeft: 8 }}>
               <Ionicons name="trash-outline" size={18} color={C.danger} />
             </TouchableOpacity>
           </View>
@@ -697,6 +818,9 @@ function CartView({ shop, cart, setCart, onPlaced, coupons }: {
       {cart.length > 0 && (
         <>
           {/* Coupon */}
+          {!!couponErr && (
+            <LoadFailed compact error={couponErr} fallback="Couldn't load this shop's coupons." onRetry={onRetryCoupons} />
+          )}
           <View style={{ flexDirection: 'row', gap: 8, marginTop: 4 }}>
             <TextInput style={[s.input, { flex: 1, marginBottom: 0 }]} placeholder="Coupon code" placeholderTextColor={C.sub}
               autoCapitalize="characters" value={couponInput} onChangeText={setCouponInput} />
@@ -711,10 +835,10 @@ function CartView({ shop, cart, setCart, onPlaced, coupons }: {
 
           {/* Totals */}
           <View style={s.panel}>
-            <Row label="Subtotal" value={formatINR(subtotal)} />
-            {discount > 0 && <Row label={`Discount (${applied?.code})`} value={`− ${formatINR(discount)}`} tone={C.green} />}
+            <Row label="Subtotal" value={formatMoney(subtotal, cur)} />
+            {discount > 0 && <Row label={`Discount (${applied?.code})`} value={`− ${formatMoney(discount, cur)}`} tone={C.green} />}
             <View style={{ height: 1, backgroundColor: C.border, marginVertical: 6 }} />
-            <Row label="Total" value={formatINR(total)} bold />
+            <Row label="Total" value={formatMoney(total, cur)} bold />
           </View>
 
           <TouchableOpacity style={[s.primaryBtn, placing && { opacity: 0.6 }]} disabled={placing} onPress={place}>
@@ -741,9 +865,10 @@ function Row({ label, value, tone, bold }: { label: string; value: string; tone?
 function MyOrders({ onOpen }: { onOpen: (id: string) => void }) {
   const [loading, setLoading] = useState(true);
   const [orders, setOrders] = useState<SB.OrderSummary[]>([]);
+  const [err, setErr] = useState<unknown>(null);
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setOrders(await SB.myOrders()); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setOrders(await SB.myOrders()); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
@@ -752,7 +877,10 @@ function MyOrders({ onOpen }: { onOpen: (id: string) => void }) {
       refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor={C.green} />}>
       <Text style={s.sectionLabel}>My Orders</Text>
       {loading && <ActivityIndicator color={C.green} style={{ marginTop: 16 }} />}
-      {!loading && orders.length === 0 && <Empty icon="receipt-outline" text="No orders yet." />}
+      {!loading && !!err && (
+        <LoadFailed error={err} fallback="Couldn't load your orders." onRetry={load} compact={orders.length > 0} />
+      )}
+      {!loading && !err && orders.length === 0 && <Empty icon="receipt-outline" text="No orders yet." />}
       {orders.map((o) => (
         <TouchableOpacity key={o.id} style={s.card} onPress={() => onOpen(o.id)}>
           <View style={{ flex: 1 }}>
@@ -776,21 +904,31 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
   const [cancelAsk, setCancelAsk] = useState(false);
   const [invoice, setInvoice] = useState(false);
 
+  const [err, setErr] = useState<unknown>(null);
+  const money = (n: number) => formatMoney(n, order?.currency || '₹');
+
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setOrder(await SB.orderDetails(orderId)); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setOrder(await SB.orderDetails(orderId)); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, [orderId]);
   useEffect(() => { load(); }, [load]);
 
   const decide = async (itemId: string, accept: boolean) => {
+    if (busy) return;
+    setBusy(true);
     try { await SB.decideAlternative(orderId, itemId, accept); load(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't save your choice. Please try again.")); }
+    finally { setBusy(false); }
   };
+  const declineAlt = (it: SB.OrderItem) => Alert.alert('Remove this item?', `${it.name} will be taken off this order.`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Remove', style: 'destructive', onPress: () => decide(it.id, false) },
+  ]);
 
   const cancelOrder = async (reason: string) => {
     setBusy(true);
     try { await SB.cancelOrder(orderId, reason); load(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't cancel the order. Please try again.")); }
     finally { setBusy(false); }
   };
 
@@ -798,11 +936,11 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
     if (stars < 1) { Alert.alert('Tap a star to rate'); return; }
     setBusy(true);
     try { await SB.rateOrder(orderId, stars, review.trim()); load(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't submit your rating. Please try again.")); }
     finally { setBusy(false); }
   };
 
-  const repeat = async () => {
+  const placeRepeat = async () => {
     if (!order) return;
     setBusy(true);
     try {
@@ -813,15 +951,22 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
         })),
         'Repeat order');
       Alert.alert('Order placed', 'Your repeat order was sent to the shop.');
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Could not place order', friendlyError(e, 'Please try again.')); }
     finally { setBusy(false); }
+  };
+  const repeat = () => {
+    if (!order) return;
+    Alert.alert('Repeat this order?', `The same ${order.items.length} item(s) will be sent to the shop as a new order.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Repeat', onPress: placeRepeat },
+    ]);
   };
 
   const share = async () => {
     if (!order) return;
     const lines = order.items.map((it) => `• ${it.name}${it.brand ? ` (${it.brand})` : ''} × ${it.qty}`);
     await Share.share({
-      message: `🛍️ Shop Book order ${order.id.slice(0, 8).toUpperCase()}\n${lines.join('\n')}\nTotal: ${formatINR(order.total)}`,
+      message: `🛍️ Shop Book order ${order.id.slice(0, 8).toUpperCase()}\n${lines.join('\n')}\nTotal: ${money(order.total)}`,
     }).catch(() => {});
   };
 
@@ -830,7 +975,7 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
     const rows = order.items.map((it) =>
       `<tr><td style="padding:6px 0">${it.name}${it.brand ? ` (${it.brand})` : ''}</td>
        <td style="text-align:center">${it.qty}</td>
-       <td style="text-align:right">${it.price > 0 ? formatINR(it.price * it.qty) : '—'}</td></tr>`).join('');
+       <td style="text-align:right">${it.price > 0 ? money(it.price * it.qty) : '—'}</td></tr>`).join('');
     const html = `<html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
       <body style="font-family:-apple-system,Roboto,sans-serif;color:#111;padding:28px">
         <h2 style="color:#0B7A3B;margin:0">🛍️ Shop Book — Receipt</h2>
@@ -840,19 +985,18 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
           <tbody>${rows}</tbody>
         </table>
         <hr style="margin:16px 0;border:none;border-top:1px solid #eee"/>
-        ${order.discount > 0 ? `<p style="text-align:right;color:#0B7A3B;margin:4px 0">Discount (${order.couponCode}): − ${formatINR(order.discount)}</p>` : ''}
-        <h3 style="text-align:right;margin:8px 0">Total: ${formatINR(order.total)}</h3>
+        ${order.discount > 0 ? `<p style="text-align:right;color:#0B7A3B;margin:4px 0">Discount (${order.couponCode}): − ${money(order.discount)}</p>` : ''}
+        <h3 style="text-align:right;margin:8px 0">Total: ${money(order.total)}</h3>
         <p style="color:#888;font-size:13px">Status: ${orderStatusLabel(order.status)}</p>
       </body></html>`;
     try {
       const { uri } = await Print.printToFileAsync({ html });
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: 'Order receipt' });
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not create the bill'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't create the bill.")); }
   };
 
   if (invoice) return <InvoiceView orderId={orderId} onBack={() => setInvoice(false)} />;
 
-  const money = (n: number) => formatMoney(n, order?.currency || '₹');
   const failed = order && (order.status === 'cancelled' || order.status === 'rejected');
   return (
     <>
@@ -863,6 +1007,9 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
       <ScrollView contentContainerStyle={s.body}
         refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor={C.green} />}>
         {loading && !order && <ActivityIndicator color={C.green} style={{ marginTop: 24 }} />}
+        {!loading && !!err && (
+          <LoadFailed error={err} fallback="Couldn't load this order." onRetry={load} compact={!!order} />
+        )}
         {order && (
           <>
             <StatusPill status={order.status} big />
@@ -917,12 +1064,12 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
                   <AvailabilityTag a={it.availability} altName={it.altName} />
                   {it.availability === 'alternative' && (
                     <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                      <TouchableOpacity style={s.smallGreen} onPress={() => decide(it.id, true)}>
+                      <TouchableOpacity style={s.smallGreen} disabled={busy} onPress={() => decide(it.id, true)}>
                         <Text style={s.smallGreenText}>
                           {t('orders.acceptAlt')} {it.altName}{it.altPrice > 0 ? ` (${money(it.altPrice)})` : ''}
                         </Text>
                       </TouchableOpacity>
-                      <TouchableOpacity style={s.smallOutline} onPress={() => decide(it.id, false)}>
+                      <TouchableOpacity style={s.smallOutline} disabled={busy} onPress={() => declineAlt(it)}>
                         <Text style={s.smallOutlineText}>{t('orders.rejectAlt')}</Text>
                       </TouchableOpacity>
                     </View>
@@ -990,25 +1137,32 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
 function CustomerLedgerView({ shop, onBack }: { shop: SB.Shop; onBack: () => void }) {
   const [loading, setLoading] = useState(true);
   const [ledger, setLedger] = useState<SB.Ledger | null>(null);
-  useEffect(() => { (async () => {
-    try { setLedger(await SB.customerLedger(shop.id)); } catch {} finally { setLoading(false); }
-  })(); }, [shop.id]);
+  const [err, setErr] = useState<unknown>(null);
+  const cur = shop.currency || '₹';
+  const load = useCallback(async () => {
+    setLoading(true); setErr(null);
+    try { setLedger(await SB.customerLedger(shop.id)); } catch (e) { setErr(e); } finally { setLoading(false); }
+  }, [shop.id]);
+  useEffect(() => { load(); }, [load]);
 
   return (
     <>
       <SubHeader title={`Ledger · ${shop.name}`} onBack={onBack} />
       <ScrollView contentContainerStyle={s.body}>
         {loading && <ActivityIndicator color={C.green} style={{ marginTop: 24 }} />}
+        {!loading && !!err && (
+          <LoadFailed error={err} fallback="Couldn't load your ledger with this shop." onRetry={load} compact={!!ledger} />
+        )}
         {ledger && (
           <>
             <View style={{ flexDirection: 'row', gap: 10 }}>
-              <StatCard label="Total Pending" value={formatINR(ledger.pending)} tone="danger" />
-              <StatCard label="Total Paid" value={formatINR(ledger.totalPaid)} tone="green" />
+              <StatCard label="Total Pending" value={formatMoney(ledger.pending, cur)} tone="danger" />
+              <StatCard label="Total Paid" value={formatMoney(ledger.totalPaid, cur)} tone="green" />
             </View>
             <Text style={s.sectionLabel}>Transactions</Text>
             {ledger.entries.length === 0 && <Empty icon="book-outline" text="No transactions yet." />}
             {ledger.entries.map((e) => (
-              <LedgerRow key={e.id} entry={e} />
+              <LedgerRow key={e.id} entry={e} currency={cur} />
             ))}
           </>
         )}
@@ -1024,26 +1178,45 @@ function CustomerProfile({ me }: { me: { id: string; name: string } | null }) {
   const [newItems, setNewItems] = useState('');
   const [adding, setAdding] = useState(false);
   const [ledgers, setLedgers] = useState<SB.LedgerSummary[]>([]);
+  const [loyaltyErr, setLoyaltyErr] = useState<unknown>(null);
+  const [ledgersErr, setLedgersErr] = useState<unknown>(null);
+  const [listsErr, setListsErr] = useState<unknown>(null);
+  const [saving, setSaving] = useState(false);
   const lang = useShopBookLang();
 
   const loadLists = useCallback(async () => {
     if (!me) return;
-    try { setLists(await listShopLists(me.id)); } catch {}
+    setListsErr(null);
+    try { setLists(await listShopLists(me.id)); } catch (e) { setListsErr(e); }
   }, [me]);
+  const loadLoyalty = useCallback(async () => {
+    setLoyaltyErr(null);
+    try { setLoyalty(await SB.loyalty()); } catch (e) { setLoyaltyErr(e); }
+  }, []);
+  const loadLedgers = useCallback(async () => {
+    setLedgersErr(null);
+    try { setLedgers((await SB.myLedgers()).ledgers); } catch (e) { setLedgersErr(e); }
+  }, []);
 
-  useEffect(() => { (async () => {
-    try { setLoyalty(await SB.loyalty()); } catch {}
-    try { setLedgers((await SB.myLedgers()).ledgers); } catch {}
-    loadLists();
-  })(); }, [loadLists]);
+  useEffect(() => { loadLoyalty(); loadLedgers(); loadLists(); }, [loadLoyalty, loadLedgers, loadLists]);
 
   const addList = async () => {
-    if (!me || !newName.trim()) return;
-    await saveShopList({ user_id: me.id, name: newName.trim(), items: newItems.trim() });
-    setNewName(''); setNewItems(''); setAdding(false); loadLists();
+    if (!me || !newName.trim() || saving) return;
+    setSaving(true);
+    try {
+      await saveShopList({ user_id: me.id, name: newName.trim(), items: newItems.trim() });
+      setNewName(''); setNewItems(''); setAdding(false); loadLists();
+    } catch (e) { Alert.alert("Couldn't save the list", friendlyError(e, 'Please try again.')); }
+    finally { setSaving(false); }
   };
 
-  const removeList = async (id: string) => { await deleteShopList(id); loadLists(); };
+  const removeList = (l: ShopList) => Alert.alert('Delete this list?', `“${l.name}” will be removed from this device.`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: async () => {
+      try { await deleteShopList(l.id); loadLists(); }
+      catch (e) { Alert.alert("Couldn't delete the list", friendlyError(e, 'Please try again.')); }
+    } },
+  ]);
 
   const shareList = async (l: ShopList) => {
     await Share.share({ message: `🛒 ${l.name}\n${l.items}` }).catch(() => {});
@@ -1059,20 +1232,27 @@ function CustomerProfile({ me }: { me: { id: string; name: string } | null }) {
         </View>
       </View>
 
-      {/* Loyalty */}
-      <View style={s.loyaltyCard}>
-        <View style={{ flex: 1 }}>
-          <Text style={s.loyaltyPoints}>{loyalty?.points ?? 0} pts</Text>
-          <Text style={s.loyaltyTier}>{loyaltyTier(loyalty?.points ?? 0)} member</Text>
+      {/* Loyalty — a failed load must not read as "0 pts" */}
+      {!!loyaltyErr && !loyalty ? (
+        <LoadFailed compact error={loyaltyErr} fallback="Couldn't load your loyalty points." onRetry={loadLoyalty} />
+      ) : (
+        <View style={s.loyaltyCard}>
+          <View style={{ flex: 1 }}>
+            <Text style={s.loyaltyPoints}>{loyalty?.points ?? 0} pts</Text>
+            <Text style={s.loyaltyTier}>{loyaltyTier(loyalty?.points ?? 0)} member</Text>
+          </View>
+          <View style={{ alignItems: 'flex-end' }}>
+            <Text style={s.loyaltySub}>{loyalty?.completedOrders ?? 0} orders</Text>
+            <Text style={s.loyaltySub}>Spent {formatINR(loyalty?.totalSpent ?? 0)}</Text>
+          </View>
         </View>
-        <View style={{ alignItems: 'flex-end' }}>
-          <Text style={s.loyaltySub}>{loyalty?.completedOrders ?? 0} orders</Text>
-          <Text style={s.loyaltySub}>Spent {formatINR(loyalty?.totalSpent ?? 0)}</Text>
-        </View>
-      </View>
+      )}
       <Text style={s.hint}>Earn 1 point for every ₹100 spent on completed orders.</Text>
 
       {/* Pending across shops (spec: customer-accounts / dashboard) */}
+      {!!ledgersErr && (
+        <LoadFailed compact error={ledgersErr} fallback="Couldn't load your pending balances." onRetry={loadLedgers} />
+      )}
       {ledgers.some((l) => l.pending > 0) && (
         <>
           <Text style={s.sectionLabel}>💰 {t('profile.pendingAcross')}</Text>
@@ -1113,10 +1293,15 @@ function CustomerProfile({ me }: { me: { id: string; name: string } | null }) {
           <TextInput style={[s.input, { height: 90, textAlignVertical: 'top' }]} multiline
             placeholder={'Items, one per line:\nAtta 5kg\nSugar 1kg\nOil 1L'} placeholderTextColor={C.sub}
             value={newItems} onChangeText={setNewItems} />
-          <TouchableOpacity style={s.primaryBtn} onPress={addList}><Text style={s.primaryBtnText}>Save List</Text></TouchableOpacity>
+          <TouchableOpacity style={[s.primaryBtn, saving && { opacity: 0.6 }]} disabled={saving} onPress={addList}>
+            <Text style={s.primaryBtnText}>Save List</Text>
+          </TouchableOpacity>
         </View>
       )}
-      {lists.length === 0 && !adding && <Empty icon="list-outline" text="No saved lists yet." />}
+      {!!listsErr && (
+        <LoadFailed compact error={listsErr} fallback="Couldn't load your shopping lists." onRetry={loadLists} />
+      )}
+      {!listsErr && lists.length === 0 && !adding && <Empty icon="list-outline" text="No saved lists yet." />}
       {lists.map((l) => (
         <View key={l.id} style={s.card}>
           <View style={{ flex: 1 }}>
@@ -1126,7 +1311,7 @@ function CustomerProfile({ me }: { me: { id: string; name: string } | null }) {
           <TouchableOpacity onPress={() => shareList(l)} hitSlop={8} style={{ padding: 4 }}>
             <Ionicons name="share-social-outline" size={20} color={C.green} />
           </TouchableOpacity>
-          <TouchableOpacity onPress={() => removeList(l.id)} hitSlop={8} style={{ padding: 4 }}>
+          <TouchableOpacity onPress={() => removeList(l)} hitSlop={8} style={{ padding: 4 }}>
             <Ionicons name="trash-outline" size={20} color={C.danger} />
           </TouchableOpacity>
         </View>
@@ -1144,14 +1329,22 @@ function OwnerApp({ me }: { me: { id: string; name: string } | null }) {
   const [shop, setShop] = useState<SB.Shop | null>(null);
   const [settings, setSettings] = useState(false);
   const [sub, setSub] = useState<'coupons' | 'suppliers' | 'plans' | 'reports' | null>(null);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setShop(await SB.myShop()); } catch {} finally { setLoading(false); }
+    setLoading(true); setLoadErr(null);
+    try { setShop((await SB.myShop()) ?? null); }
+    catch (e: any) {
+      // Only "the server says there is no shop" may lead to the create form.
+      // Saving that form upserts, so showing it after a failed load (offline,
+      // timeout, 5xx) would overwrite the owner's real shop.
+      if (e?.status === 404) setShop(null); else setLoadErr(e);
+    } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
   if (loading) return <ActivityIndicator color={C.green} style={{ marginTop: 40 }} />;
+  if (loadErr) return <LoadFailed error={loadErr} fallback="Couldn't load your shop." onRetry={load} style={{ margin: 14 }} />;
 
   // No shop yet → force settings/create.
   if (!shop || settings) {
@@ -1163,7 +1356,7 @@ function OwnerApp({ me }: { me: { id: string; name: string } | null }) {
     );
   }
 
-  if (sub === 'coupons') return <OwnerCoupons onBack={() => setSub(null)} />;
+  if (sub === 'coupons') return <OwnerCoupons currency={shop.currency} onBack={() => setSub(null)} />;
   if (sub === 'suppliers') return <OwnerSuppliers onBack={() => setSub(null)} />;
   if (sub === 'plans') return <OwnerPlans plan={shop.plan} onBack={() => setSub(null)} onChanged={() => { setSub(null); load(); }} />;
   if (sub === 'reports') return <OwnerReports plan={shop.plan} currency={shop.currency} onBack={() => setSub(null)} onUpgrade={() => setSub('plans')} />;
@@ -1176,9 +1369,9 @@ function OwnerApp({ me }: { me: { id: string; name: string } | null }) {
             onCoupons={() => setSub('coupons')} onSuppliers={() => setSub('suppliers')}
             onPlans={() => setSub('plans')} onReports={() => setSub('reports')} />
         )}
-        {tab === 'orders' && <OwnerOrders />}
+        {tab === 'orders' && <OwnerOrders currency={shop.currency} />}
         {tab === 'products' && <OwnerProducts shop={shop} />}
-        {tab === 'khata' && <OwnerKhata />}
+        {tab === 'khata' && <OwnerKhata currency={shop.currency} />}
       </KeyboardAvoid>
       <TabBar
         tabs={[
@@ -1201,10 +1394,11 @@ function OwnerDashboard({ shop, onSettings, onCoupons, onSuppliers, onPlans, onR
   const [loading, setLoading] = useState(true);
   const [d, setD] = useState<SB.Dashboard | null>(null);
   const [qr, setQr] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
   const deepLink = `vaultchat://shop-book?shop=${shop.id}`;
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setD(await SB.dashboard()); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setD(await SB.dashboard()); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
   const st = shopOpenState(shop);
@@ -1269,12 +1463,18 @@ function OwnerDashboard({ shop, onSettings, onCoupons, onSuppliers, onPlans, onR
         </TouchableOpacity>
       )}
 
-      <View style={s.statGrid}>
-        <StatCard label="Today's Orders" value={String(d?.todayOrders ?? 0)} tone="navy" />
-        <StatCard label="Today's Sales" value={formatMoney(d?.todaySales ?? 0, shop.currency)} tone="green" />
-        <StatCard label="Pending Orders" value={String(d?.pendingOrders ?? 0)} tone="amber" />
-        <StatCard label="Total Pending" value={formatMoney(d?.totalPending ?? 0, shop.currency)} tone="danger" />
-      </View>
+      {/* a failed load must not read as a day of zeros */}
+      {!loading && !!err && (
+        <LoadFailed compact error={err} fallback="Couldn't load today's numbers." onRetry={load} />
+      )}
+      {(!!d || !err) && (
+        <View style={s.statGrid}>
+          <StatCard label="Today's Orders" value={String(d?.todayOrders ?? 0)} tone="navy" />
+          <StatCard label="Today's Sales" value={formatMoney(d?.todaySales ?? 0, shop.currency)} tone="green" />
+          <StatCard label="Pending Orders" value={String(d?.pendingOrders ?? 0)} tone="amber" />
+          <StatCard label="Total Pending" value={formatMoney(d?.totalPending ?? 0, shop.currency)} tone="danger" />
+        </View>
+      )}
       {(d?.lowStock ?? 0) > 0 && (
         <View style={[s.panel, { borderColor: C.amber }]}>
           <Text style={{ color: C.amber, fontWeight: '700' }}>⚠️ {d?.lowStock} product(s) out of stock</Text>
@@ -1313,9 +1513,13 @@ function OwnerPlans({ plan, onBack, onChanged }: {
   const change = async (next: 'free' | 'pro') => {
     setBusy(true);
     try { await SB.setPlan(next); onChanged(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't change your plan. Please try again.")); }
     finally { setBusy(false); }
   };
+  const downgrade = () => Alert.alert('Downgrade to Free?', 'Your shop will move from Pro to the Free plan.', [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Downgrade', style: 'destructive', onPress: () => change('free') },
+  ]);
   const FREE = ['1 shop', 'Up to 300 customers', 'Basic ledger (khata)', 'Order management', 'Pending tracking', 'Push notifications'];
   const PRO = ['Unlimited customers', 'Product & inventory management', 'Daily reports & analytics', 'Coupons & offers', 'Payment tracking & reminders', 'Priority support'];
   return (
@@ -1327,7 +1531,7 @@ function OwnerPlans({ plan, onBack, onChanged }: {
           {FREE.map((f) => <Text key={f} style={s.planFeat}>✓ {f}</Text>)}
           {plan === 'free'
             ? <View style={[s.btn2Tag]}><Text style={s.btn2TagText}>Current plan</Text></View>
-            : <TouchableOpacity style={[s.outlineBtn, busy && { opacity: .6 }]} disabled={busy} onPress={() => change('free')}><Text style={s.outlineBtnText}>Downgrade</Text></TouchableOpacity>}
+            : <TouchableOpacity style={[s.outlineBtn, busy && { opacity: .6 }]} disabled={busy} onPress={downgrade}><Text style={s.outlineBtnText}>Downgrade</Text></TouchableOpacity>}
         </View>
         <View style={[s.planCard, s.planCardPro, plan === 'pro' && s.planCardActive]}>
           <View style={s.row}><Text style={[s.planName, { color: C.navy }]}>Pro ⭐</Text><Text style={[s.planPrice, { color: C.navy }]}>₹499<Text style={s.planPer}>/mo</Text></Text></View>
@@ -1351,13 +1555,17 @@ function OwnerReports({ plan, currency, onBack, onUpgrade }: {
   const [scope, setScope] = useState<'basic' | 'advanced'>('basic');
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<SB.Reports | null>(null);
+  const [err, setErr] = useState<unknown>(null);
   const money = (n: number) => formatMoney(n, currency || '₹');
 
-  useEffect(() => { (async () => {
+  const load = useCallback(async () => {
     if (scope === 'advanced' && plan !== 'pro') { setData(null); return; }
-    setLoading(true);
-    try { setData(await SB.reports(scope)); } catch {} finally { setLoading(false); }
-  })(); }, [scope, plan]);
+    setLoading(true); setErr(null);
+    try { setData(await SB.reports(scope)); }
+    catch (e) { setErr(e); setData(null); }   // not the other tab's figures
+    finally { setLoading(false); }
+  }, [scope, plan]);
+  useEffect(() => { load(); }, [load]);
 
   const Bars = ({ title, rows }: { title: string; rows: SB.ReportDay[] }) => {
     const max = Math.max(1, ...rows.map((d) => d.sales));
@@ -1399,6 +1607,7 @@ function OwnerReports({ plan, currency, onBack, onUpgrade }: {
       ) : (
         <ScrollView contentContainerStyle={s.body}>
           {loading && <ActivityIndicator color={C.green} style={{ marginTop: 20 }} />}
+          {!loading && !!err && <LoadFailed error={err} fallback="Couldn't load your reports." onRetry={load} />}
           {data && scope === 'basic' && (
             <>
               <View style={{ flexDirection: 'row', gap: 10 }}>
@@ -1464,7 +1673,8 @@ function OwnerReports({ plan, currency, onBack, onUpgrade }: {
   );
 }
 
-function OwnerCoupons({ onBack }: { onBack: () => void }) {
+function OwnerCoupons({ currency, onBack }: { currency?: string; onBack: () => void }) {
+  const cur = currency || '₹';
   const [loading, setLoading] = useState(true);
   const [coupons, setCoupons] = useState<SB.Coupon[]>([]);
   const [code, setCode] = useState('');
@@ -1473,23 +1683,36 @@ function OwnerCoupons({ onBack }: { onBack: () => void }) {
   const [minOrder, setMinOrder] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const [err, setErr] = useState<unknown>(null);
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setCoupons(await SB.ownerCoupons()); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setCoupons(await SB.ownerCoupons()); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
   const add = async () => {
-    if (!code.trim() || num(value) <= 0) { Alert.alert('Enter code and value'); return; }
+    const v = num(value), min = num(minOrder);
+    if (!code.trim() || !(v > 0)) { Alert.alert('Enter code and value', 'The value must be a number, e.g. 10 or 1,200.'); return; }
+    if (Number.isNaN(min)) { Alert.alert('Check the minimum order', 'Enter it as a number, e.g. 500 — or leave it blank.'); return; }
     setBusy(true);
     try {
-      await SB.saveCoupon({ code: code.trim(), kind, value: num(value), minOrder: num(minOrder), active: true });
+      await SB.saveCoupon({ code: code.trim(), kind, value: v, minOrder: min, active: true });
       setCode(''); setValue(''); setMinOrder(''); load();
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't add the coupon. Please try again.")); }
     finally { setBusy(false); }
   };
 
-  const remove = async (id?: string) => { if (!id) return; await SB.deleteCoupon(id); load(); };
+  const remove = (c2: SB.Coupon) => {
+    const id = c2.id;
+    if (!id) return;
+    Alert.alert('Delete this coupon?', `${c2.code} will stop working for customers.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => {
+        try { await SB.deleteCoupon(id); load(); }
+        catch (e) { Alert.alert('Error', friendlyError(e, "Couldn't delete the coupon. Please try again.")); }
+      } },
+    ]);
+  };
 
   return (
     <>
@@ -1505,13 +1728,13 @@ function OwnerCoupons({ onBack }: { onBack: () => void }) {
               <Text style={[s.statusBtnText, kind === 'percent' && { color: '#fff' }]}>% Percent</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[s.statusBtn, kind === 'flat' && s.statusBtnActive]} onPress={() => setKind('flat')}>
-              <Text style={[s.statusBtnText, kind === 'flat' && { color: '#fff' }]}>₹ Flat</Text>
+              <Text style={[s.statusBtnText, kind === 'flat' && { color: '#fff' }]}>{cur} Flat</Text>
             </TouchableOpacity>
           </View>
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <TextInput style={[s.input, { flex: 1 }]} placeholder={kind === 'percent' ? 'Percent off' : 'Rupees off'}
+            <TextInput style={[s.input, { flex: 1 }]} placeholder={kind === 'percent' ? 'Percent off' : `Amount off (${cur})`}
               placeholderTextColor={C.sub} keyboardType="numeric" value={value} onChangeText={setValue} />
-            <TextInput style={[s.input, { flex: 1 }]} placeholder="Min order ₹" placeholderTextColor={C.sub}
+            <TextInput style={[s.input, { flex: 1 }]} placeholder={`Min order ${cur}`} placeholderTextColor={C.sub}
               keyboardType="numeric" value={minOrder} onChangeText={setMinOrder} />
           </View>
           <TouchableOpacity style={[s.primaryBtn, busy && { opacity: 0.6 }]} disabled={busy} onPress={add}>
@@ -1521,15 +1744,18 @@ function OwnerCoupons({ onBack }: { onBack: () => void }) {
 
         <Text style={s.sectionLabel}>Active coupons</Text>
         {loading && <ActivityIndicator color={C.green} />}
-        {!loading && coupons.length === 0 && <Empty icon="pricetag-outline" text="No coupons yet." />}
+        {!loading && !!err && (
+          <LoadFailed error={err} fallback="Couldn't load your coupons." onRetry={load} compact={coupons.length > 0} />
+        )}
+        {!loading && !err && coupons.length === 0 && <Empty icon="pricetag-outline" text="No coupons yet." />}
         {coupons.map((c2) => (
           <View key={c2.id} style={s.card}>
             <View style={s.couponCode}><Text style={s.couponCodeText}>{c2.code}</Text></View>
             <View style={{ flex: 1 }}>
-              <Text style={s.cardTitle}>{couponLabel(c2)}</Text>
+              <Text style={s.cardTitle}>{couponText(c2, cur)}</Text>
               <Text style={s.cardSub}>{c2.active ? 'Active' : 'Inactive'}</Text>
             </View>
-            <TouchableOpacity onPress={() => remove(c2.id)} hitSlop={8} style={{ padding: 4 }}>
+            <TouchableOpacity onPress={() => remove(c2)} hitSlop={8} style={{ padding: 4 }}>
               <Ionicons name="trash-outline" size={20} color={C.danger} />
             </TouchableOpacity>
           </View>
@@ -1548,9 +1774,10 @@ function OwnerSuppliers({ onBack }: { onBack: () => void }) {
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
 
+  const [err, setErr] = useState<unknown>(null);
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setSuppliers(await SB.suppliers()); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setSuppliers(await SB.suppliers()); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
@@ -1560,11 +1787,21 @@ function OwnerSuppliers({ onBack }: { onBack: () => void }) {
     try {
       await SB.saveSupplier({ name: name.trim(), phone: phone.trim(), items: items.trim(), note: note.trim() });
       setName(''); setPhone(''); setItems(''); setNote(''); load();
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't add the supplier. Please try again.")); }
     finally { setBusy(false); }
   };
 
-  const remove = async (id?: string) => { if (!id) return; await SB.deleteSupplier(id); load(); };
+  const remove = (sup: SB.Supplier) => {
+    const id = sup.id;
+    if (!id) return;
+    Alert.alert('Delete this supplier?', `${sup.name} will be removed from your suppliers.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => {
+        try { await SB.deleteSupplier(id); load(); }
+        catch (e) { Alert.alert('Error', friendlyError(e, "Couldn't delete the supplier. Please try again.")); }
+      } },
+    ]);
+  };
 
   return (
     <>
@@ -1588,7 +1825,10 @@ function OwnerSuppliers({ onBack }: { onBack: () => void }) {
 
         <Text style={s.sectionLabel}>My suppliers</Text>
         {loading && <ActivityIndicator color={C.green} />}
-        {!loading && suppliers.length === 0 && <Empty icon="cube-outline" text="No suppliers yet." />}
+        {!loading && !!err && (
+          <LoadFailed error={err} fallback="Couldn't load your suppliers." onRetry={load} compact={suppliers.length > 0} />
+        )}
+        {!loading && !err && suppliers.length === 0 && <Empty icon="cube-outline" text="No suppliers yet." />}
         {suppliers.map((sup) => (
           <View key={sup.id} style={s.card}>
             <View style={s.shopIcon}><Ionicons name="cube" size={20} color={C.green} /></View>
@@ -1597,7 +1837,7 @@ function OwnerSuppliers({ onBack }: { onBack: () => void }) {
               {!!sup.phone && <Text style={s.cardSub}>📞 {sup.phone}</Text>}
               {!!sup.items && <Text style={s.cardSub}>{sup.items}</Text>}
             </View>
-            <TouchableOpacity onPress={() => remove(sup.id)} hitSlop={8} style={{ padding: 4 }}>
+            <TouchableOpacity onPress={() => remove(sup)} hitSlop={8} style={{ padding: 4 }}>
               <Ionicons name="trash-outline" size={20} color={C.danger} />
             </TouchableOpacity>
           </View>
@@ -1614,15 +1854,18 @@ const OWNER_ORDER_TABS: { id: string; label: string }[] = [
   { id: 'all', label: 'All' },
 ];
 
-function OwnerOrders() {
+function OwnerOrders({ currency }: { currency?: string }) {
   const [filter, setFilter] = useState('pending');
   const [loading, setLoading] = useState(true);
   const [orders, setOrders] = useState<SB.OrderSummary[]>([]);
   const [open, setOpen] = useState<string | null>(null);
+  const [err, setErr] = useState<unknown>(null);
 
   const load = useCallback(async (f: string) => {
-    setLoading(true);
-    try { setOrders(await SB.ownerOrders(f)); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setOrders(await SB.ownerOrders(f)); }
+    catch (e) { setErr(e); setOrders([]); }   // never leave another tab's orders under this one
+    finally { setLoading(false); }
   }, []);
   useEffect(() => { load(filter); }, [filter, load]);
 
@@ -1640,12 +1883,13 @@ function OwnerOrders() {
       <ScrollView contentContainerStyle={s.body}
         refreshControl={<RefreshControl refreshing={loading} onRefresh={() => load(filter)} tintColor={C.green} />}>
         {loading && <ActivityIndicator color={C.green} style={{ marginTop: 16 }} />}
-        {!loading && orders.length === 0 && <Empty icon="receipt-outline" text={`No ${filter} orders.`} />}
+        {!loading && !!err && <LoadFailed error={err} fallback="Couldn't load orders." onRetry={() => load(filter)} />}
+        {!loading && !err && orders.length === 0 && <Empty icon="receipt-outline" text={`No ${filter} orders.`} />}
         {orders.map((o) => (
           <TouchableOpacity key={o.id} style={s.card} onPress={() => setOpen(o.id)}>
             <View style={{ flex: 1 }}>
               <Text style={s.cardTitle}>{o.customerName || 'Customer'}</Text>
-              <Text style={s.cardSub}>{o.id.slice(0, 8).toUpperCase()} · {formatINR(o.total)}</Text>
+              <Text style={s.cardSub}>{o.id.slice(0, 8).toUpperCase()} · {formatMoney(o.total, currency || '₹')}</Text>
               <StatusPill status={o.status} />
             </View>
             <Ionicons name="chevron-forward" size={20} color={C.sub} />
@@ -1665,28 +1909,38 @@ function OwnerOrderDetail({ orderId, onBack }: { orderId: string; onBack: () => 
   const [altFor, setAltFor] = useState<string | null>(null);
   const [altName, setAltName] = useState('');
   const [altPrice, setAltPrice] = useState('');
+  const [err, setErr] = useState<unknown>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setOrder(await SB.orderDetails(orderId)); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setOrder(await SB.orderDetails(orderId)); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, [orderId]);
   useEffect(() => { load(); }, [load]);
 
   const setAvail = async (itemId: string, a: ItemAvailability, name = '', price = 0) => {
     try { await SB.setItemAvailability(orderId, itemId, a, name, price); load(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't update the item. Please try again.")); }
   };
 
   const submitAlt = () => {
     if (!altFor || !altName.trim()) { Alert.alert(t('owner.suggestAlt'), 'Enter the alternative product'); return; }
-    setAvail(altFor, 'alternative', altName.trim(), num(altPrice));
+    const price = num(altPrice);
+    if (Number.isNaN(price)) { Alert.alert(t('owner.suggestAlt'), 'Enter the price as a number, e.g. 120 — or leave it blank.'); return; }
+    setAvail(altFor, 'alternative', altName.trim(), price);
     setAltFor(null); setAltName(''); setAltPrice('');
   };
 
-  const setStatus = async (status: OrderStatus, reason = '') => {
+  const setStatus = async (status: OrderStatus, reason = '', note = '') => {
     setBusy(true);
-    try { await SB.setOrderStatus(orderId, status, reason); load(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    try {
+      // The server only accepts the six reason codes in `reason`, and
+      // SB.setOrderStatus() sends nothing else — so what the owner typed under
+      // "Other" travels as `note` on the same endpoint.
+      if (note) await api(`/shopbook/my-shop/orders/${orderId}/status`, { method: 'POST', json: { status, reason, note } });
+      else await SB.setOrderStatus(orderId, status, reason);
+      load();
+    }
+    catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't update the order. Please try again.")); }
     finally { setBusy(false); }
   };
 
@@ -1699,7 +1953,7 @@ function OwnerOrderDetail({ orderId, onBack }: { orderId: string; onBack: () => 
     <>
       <SubHeader title={t('owner.newOrder')} onBack={onBack} />
       <ReasonModal visible={rejectAsk} title={t('owner.rejectReason')} codes={REJECT_REASONS}
-        onSubmit={(text, code) => setStatus('rejected', code === 'other' ? 'other' : code ?? 'other')}
+        onSubmit={(text, code) => setStatus('rejected', code ?? 'other', code === 'other' ? text : '')}
         onClose={() => setRejectAsk(false)} />
       <ReasonModal visible={cancelAsk} title={t('orders.cancelReason')}
         onSubmit={(reason) => setStatus('cancelled', reason)} onClose={() => setCancelAsk(false)} />
@@ -1723,6 +1977,9 @@ function OwnerOrderDetail({ orderId, onBack }: { orderId: string; onBack: () => 
       </Modal>
       <ScrollView contentContainerStyle={s.body}
         refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor={C.green} />}>
+        {!loading && !!err && (
+          <LoadFailed error={err} fallback="Couldn't load this order." onRetry={load} compact={!!order} />
+        )}
         {order && (
           <>
             <StatusPill status={order.status} big />
@@ -1810,10 +2067,11 @@ function OwnerProducts({ shop }: { shop: SB.Shop }) {
   const [products, setProducts] = useState<SB.Product[]>([]);
   const [edit, setEdit] = useState<SB.Product | 'new' | 'bulk' | null>(null);
   const [seeding, setSeeding] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setProducts(await SB.ownerProducts()); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setProducts(await SB.ownerProducts()); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
@@ -1829,11 +2087,11 @@ function OwnerProducts({ shop }: { shop: SB.Shop }) {
       await SB.bulkAddProducts(fresh.map((it) => ({ name: it.name, unit: it.unit, price: 0 })));
       Alert.alert(t('owner.starterCatalog'), t('owner.starterLoaded'));
       load();
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't load the starter catalog. Please try again.")); }
     finally { setSeeding(false); }
   };
 
-  if (edit === 'bulk') return <BulkAdd onDone={() => { setEdit(null); load(); }} />;
+  if (edit === 'bulk') return <BulkAdd currency={shop.currency} onDone={() => { setEdit(null); load(); }} />;
   if (edit) return <ProductEditor product={edit === 'new' ? null : edit} currency={shop.currency} onDone={() => { setEdit(null); load(); }} />;
 
   return (
@@ -1854,7 +2112,10 @@ function OwnerProducts({ shop }: { shop: SB.Shop }) {
         <Text style={s.outlineBtnText}>{t('owner.starterCatalog')} · {categoryLabel(shop.category)}</Text>
       </TouchableOpacity>
       {loading && <ActivityIndicator color={C.green} style={{ marginTop: 16 }} />}
-      {!loading && products.length === 0 && <Empty icon="pricetags-outline" text="No products yet." />}
+      {!loading && !!err && (
+        <LoadFailed error={err} fallback="Couldn't load your products." onRetry={load} compact={products.length > 0} />
+      )}
+      {!loading && !err && products.length === 0 && <Empty icon="pricetags-outline" text="No products yet." />}
       {products.map((p) => (
         <TouchableOpacity key={p.id} style={s.card} onPress={() => setEdit(p)}>
           <View style={{ flex: 1 }}>
@@ -1884,23 +2145,32 @@ function ProductEditor({ product, currency, onDone }: {
 
   const save = async () => {
     if (!name.trim()) { Alert.alert('Name required'); return; }
+    const priceNum = num(price), taxNum = num(taxPercent);
+    if (Number.isNaN(priceNum)) { Alert.alert('Check the price', 'Enter the price as a number, e.g. 285 or 1,200.50.'); return; }
+    if (Number.isNaN(taxNum)) { Alert.alert('Check the tax %', 'Enter the tax as a number, e.g. 5 — or leave it blank.'); return; }
     setBusy(true);
     try {
       await SB.saveProduct({
         id: product?.id, name: name.trim(), brand: brand.trim(), category: category.trim(),
-        unit: unit.trim(), price: num(price), taxPercent: num(taxPercent), inStock, enabled,
+        unit: unit.trim(), price: priceNum, taxPercent: taxNum, inStock, enabled,
       });
       onDone();
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't save the product. Please try again.")); }
     finally { setBusy(false); }
   };
 
-  const del = async () => {
+  const del = () => {
     if (!product) return;
-    setBusy(true);
-    try { await SB.deleteProduct(product.id); onDone(); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
-    finally { setBusy(false); }
+    const id = product.id;
+    Alert.alert('Delete this product?', `${product.name} will be removed from your catalog.`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Delete', style: 'destructive', onPress: async () => {
+        setBusy(true);
+        try { await SB.deleteProduct(id); onDone(); }
+        catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't delete the product. Please try again.")); }
+        finally { setBusy(false); }
+      } },
+    ]);
   };
 
   return (
@@ -1928,7 +2198,7 @@ function ProductEditor({ product, currency, onDone }: {
   );
 }
 
-function BulkAdd({ onDone }: { onDone: () => void }) {
+function BulkAdd({ currency, onDone }: { currency?: string; onDone: () => void }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const parsed = useMemo(() => parseBulkProducts(text), [text]);
@@ -1940,7 +2210,7 @@ function BulkAdd({ onDone }: { onDone: () => void }) {
       const res = await SB.bulkAddProducts(parsed.map((p) => ({ name: p.name, brand: p.brand, unit: p.unit, price: p.price })));
       Alert.alert('Added', `${res.added} product(s) added to your catalog.`);
       onDone();
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't add the products. Please try again.")); }
     finally { setBusy(false); }
   };
 
@@ -1966,7 +2236,7 @@ function BulkAdd({ onDone }: { onDone: () => void }) {
                   <View style={{ flex: 1 }}>
                     <Text style={s.cardTitle}>{p.name}{p.unit ? ` · ${p.unit}` : ''}{p.brand ? ` (${p.brand})` : ''}</Text>
                   </View>
-                  <Text style={s.price}>{formatINR(p.price)}</Text>
+                  <Text style={s.price}>{formatMoney(p.price, currency || '₹')}</Text>
                 </View>
               ))}
               {parsed.length > 8 && <Text style={s.hint}>…and {parsed.length - 8} more</Text>}
@@ -1981,32 +2251,36 @@ function BulkAdd({ onDone }: { onDone: () => void }) {
   );
 }
 
-function OwnerKhata() {
+function OwnerKhata({ currency }: { currency?: string }) {
   const [loading, setLoading] = useState(true);
   const [customers, setCustomers] = useState<SB.CustomerPending[]>([]);
   const [sel, setSel] = useState<SB.CustomerPending | null>(null);
+  const [err, setErr] = useState<unknown>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setCustomers(await SB.ownerLedgerSummary()); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setCustomers(await SB.ownerLedgerSummary()); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
-  if (sel) return <KhataDetail customer={sel} onBack={() => { setSel(null); load(); }} />;
+  if (sel) return <KhataDetail customer={sel} currency={currency} onBack={() => { setSel(null); load(); }} />;
 
   return (
     <ScrollView contentContainerStyle={s.body}
       refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor={C.green} />}>
       <Text style={s.sectionLabel}>Customer Khata</Text>
       {loading && <ActivityIndicator color={C.green} style={{ marginTop: 16 }} />}
-      {!loading && customers.length === 0 && <Empty icon="people-outline" text="No customer ledgers yet." />}
+      {!loading && !!err && (
+        <LoadFailed error={err} fallback="Couldn't load your customer khata." onRetry={load} compact={customers.length > 0} />
+      )}
+      {!loading && !err && customers.length === 0 && <Empty icon="people-outline" text="No customer ledgers yet." />}
       {customers.map((c) => (
         <TouchableOpacity key={c.customerId} style={s.card} onPress={() => setSel(c)}>
           <View style={s.shopIcon}><Ionicons name="person" size={20} color={C.green} /></View>
           <View style={{ flex: 1 }}>
             <Text style={s.cardTitle}>{c.customerName || 'Customer'}</Text>
             <Text style={[s.price, { color: c.pending > 0 ? C.danger : C.green }]}>
-              {c.pending > 0 ? `Pending ${formatINR(c.pending)}` : 'Settled'}
+              {c.pending > 0 ? `Pending ${formatMoney(c.pending, currency || '₹')}` : 'Settled'}
             </Text>
           </View>
           <Ionicons name="chevron-forward" size={20} color={C.sub} />
@@ -2016,27 +2290,29 @@ function OwnerKhata() {
   );
 }
 
-function KhataDetail({ customer, onBack }: { customer: SB.CustomerPending; onBack: () => void }) {
+function KhataDetail({ customer, currency, onBack }: { customer: SB.CustomerPending; currency?: string; onBack: () => void }) {
+  const cur = currency || '₹';
   const [loading, setLoading] = useState(true);
   const [ledger, setLedger] = useState<SB.Ledger | null>(null);
   const [amount, setAmount] = useState('');
   const [remark, setRemark] = useState('');
   const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<unknown>(null);
 
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setLedger(await SB.ownerCustomerLedger(customer.customerId)); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setLedger(await SB.ownerCustomerLedger(customer.customerId)); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, [customer.customerId]);
   useEffect(() => { load(); }, [load]);
 
   const add = async (type: 'purchase' | 'payment') => {
     const amt = num(amount);
-    if (amt <= 0) { Alert.alert('Enter an amount'); return; }
+    if (!(amt > 0)) { Alert.alert('Enter an amount', 'Type the amount as a number, e.g. 250 or 1,200.'); return; }
     setBusy(true);
     try {
       await SB.addLedgerEntry(customer.customerId, type, amt, remark.trim());
       setAmount(''); setRemark(''); load();
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't save the entry. Please try again.")); }
     finally { setBusy(false); }
   };
 
@@ -2046,7 +2322,7 @@ function KhataDetail({ customer, onBack }: { customer: SB.CustomerPending; onBac
       const res = await SB.sendReminder(customer.customerId);
       Alert.alert(res.sent ? 'Reminder sent' : 'Nothing to remind',
         res.sent ? 'A payment reminder was pushed to the customer.' : 'This customer has no pending balance.');
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't send the reminder. Please try again.")); }
     finally { setBusy(false); }
   };
 
@@ -2055,10 +2331,13 @@ function KhataDetail({ customer, onBack }: { customer: SB.CustomerPending; onBac
       <SubHeader title={customer.customerName || 'Customer'} onBack={onBack} />
       <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled"
         refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor={C.green} />}>
+        {!loading && !!err && (
+          <LoadFailed compact error={err} fallback="Couldn't load this customer's ledger." onRetry={load} />
+        )}
         {ledger && (
           <View style={{ flexDirection: 'row', gap: 10 }}>
-            <StatCard label="Pending" value={formatINR(ledger.pending)} tone="danger" />
-            <StatCard label="Paid" value={formatINR(ledger.totalPaid)} tone="green" />
+            <StatCard label="Pending" value={formatMoney(ledger.pending, cur)} tone="danger" />
+            <StatCard label="Paid" value={formatMoney(ledger.totalPaid, cur)} tone="green" />
           </View>
         )}
         {(ledger?.pending ?? 0) > 0 && (
@@ -2069,7 +2348,7 @@ function KhataDetail({ customer, onBack }: { customer: SB.CustomerPending; onBac
         )}
         <View style={s.panel}>
           <Text style={s.panelTitle}>Add entry</Text>
-          <TextInput style={s.input} placeholder="Amount (₹)" placeholderTextColor={C.sub}
+          <TextInput style={s.input} placeholder={`Amount (${cur})`} placeholderTextColor={C.sub}
             keyboardType="numeric" value={amount} onChangeText={setAmount} />
           <TextInput style={s.input} placeholder="Remark (optional)" placeholderTextColor={C.sub}
             value={remark} onChangeText={setRemark} />
@@ -2084,7 +2363,7 @@ function KhataDetail({ customer, onBack }: { customer: SB.CustomerPending; onBac
         </View>
         <Text style={s.sectionLabel}>History</Text>
         {ledger?.entries.length === 0 && <Empty icon="book-outline" text="No transactions yet." />}
-        {ledger?.entries.map((e) => <LedgerRow key={e.id} entry={e} />)}
+        {ledger?.entries.map((e) => <LedgerRow key={e.id} entry={e} currency={cur} />)}
       </ScrollView>
     </>
   );
@@ -2115,15 +2394,18 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
   const [countryList, setCountryList] = useState<SB.CountryConfig[]>([]);
   const [country, setCountry] = useState(shop?.country ?? 'IN');
   const [taxConfig, setTaxConfig] = useState<Record<string, string | boolean>>(shop?.taxConfig ?? {});
-  useEffect(() => { (async () => {
-    try { setCountryList(await SB.countries()); } catch {}
-  })(); }, []);
+  const [countryErr, setCountryErr] = useState<unknown>(null);
+  const loadCountries = useCallback(async () => {
+    setCountryErr(null);
+    try { setCountryList(await SB.countries()); } catch (e) { setCountryErr(e); }
+  }, []);
+  useEffect(() => { loadCountries(); }, [loadCountries]);
   const countryCfg = countryList.find((c2) => c2.code === country);
 
   // Capture the shop's GPS location. `silent` skips the success alert (used for
   // the frictionless auto-capture when a new shop form first opens). Returns the
   // captured coords (or null) so the caller can use them without waiting on state.
-  const useLocation = async (silent = false): Promise<{ lat: number; lng: number } | null> => {
+  const captureLocation = async (silent = false): Promise<{ lat: number; lng: number } | null> => {
     setLocating(true);
     try {
       const { status: perm } = await Location.requestForegroundPermissionsAsync();
@@ -2150,34 +2432,40 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
   // Auto-capture location the first time a new shop is being created, so most
   // owners never have to think about it — location is required to save.
   useEffect(() => {
-    if (!shop && !coords) { useLocation(true); }
+    if (!shop && !coords) { captureLocation(true); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const save = async () => {
+    if (busy) return;
     if (!name.trim()) { Alert.alert('Shop name required'); return; }
+    const prepMins = num(prep);
+    if (Number.isNaN(prepMins)) { Alert.alert('Check the prep time', 'Enter the minutes as a number, e.g. 20.'); return; }
+    // Busy from here, not after the location lookup — a second tap during the
+    // lookup would otherwise start a second save.
+    setBusy(true);
     // Location is mandatory — it's what powers nearby discovery + distance.
     let loc = coords;
     if (!loc) {
-      loc = await useLocation();
+      loc = await captureLocation();
       if (!loc) {
+        setBusy(false);
         Alert.alert('Shop location required', 'Tap “Use current location” to set where your shop is, then save.');
         return;
       }
     }
-    setBusy(true);
     try {
       await SB.saveShop({
         name: name.trim(), category, address: address.trim(), phone: phone.trim(),
         openTime: openTime.trim(), closeTime: closeTime.trim(), status,
-        pickup, prepMins: num(prep), weeklyHoliday,
+        pickup, prepMins, weeklyHoliday,
         lunchStart: lunchStart.trim(), lunchEnd: lunchEnd.trim(),
         lat: loc.lat, lng: loc.lng,
         country, taxConfig,
       });
       const fresh = await SB.myShop();
       if (fresh) onSaved(fresh);
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Try again'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't save your shop. Please try again.")); }
     finally { setBusy(false); }
   };
 
@@ -2232,6 +2520,9 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
 
           {/* Country + tax engine */}
           <Text style={s.fieldLabel}>{t('owner.country')}</Text>
+          {!!countryErr && (
+            <LoadFailed compact error={countryErr} fallback="Couldn't load the country list." onRetry={loadCountries} />
+          )}
           <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 8 }}>
             {countryList.map((c2) => (
               <Chip key={c2.code} label={`${c2.name} (${c2.currencySymbol})`} icon="🌍"
@@ -2258,7 +2549,7 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
           )}
 
           <Text style={s.fieldLabel}>Shop location (required)</Text>
-          <TouchableOpacity style={[s.outlineBtn, locating && { opacity: 0.6 }]} disabled={locating} onPress={() => useLocation()}>
+          <TouchableOpacity style={[s.outlineBtn, locating && { opacity: 0.6 }]} disabled={locating} onPress={() => captureLocation()}>
             {locating
               ? <ActivityIndicator color={C.green} />
               : <Ionicons name={coords ? 'checkmark-circle' : 'location'} size={18} color={C.green} />}
@@ -2285,14 +2576,16 @@ function ShopSettings({ shop, me, onSaved, onCancel }: {
 function NotificationCenter({ onBack, onRead }: { onBack: () => void; onRead: () => void }) {
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState<SB.Notification[]>([]);
+  const [err, setErr] = useState<unknown>(null);
   const load = useCallback(async () => {
-    setLoading(true);
-    try { setItems((await SB.notifications()).notifications); } catch {} finally { setLoading(false); }
+    setLoading(true); setErr(null);
+    try { setItems((await SB.notifications()).notifications); } catch (e) { setErr(e); } finally { setLoading(false); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
   const markAll = async () => {
-    try { await SB.markNotificationsRead(); onRead(); load(); } catch {}
+    try { await SB.markNotificationsRead(); onRead(); load(); }
+    catch (e) { Alert.alert('Error', friendlyError(e, "Couldn't mark your notifications as read.")); }
   };
 
   return (
@@ -2301,7 +2594,10 @@ function NotificationCenter({ onBack, onRead }: { onBack: () => void; onRead: ()
         right={{ icon: 'checkmark-done-outline', onPress: markAll }} />
       <ScrollView contentContainerStyle={s.body}
         refreshControl={<RefreshControl refreshing={loading} onRefresh={load} tintColor={C.green} />}>
-        {!loading && items.length === 0 && <Empty icon="notifications-off-outline" text={t('notif.empty')} />}
+        {!loading && !!err && (
+          <LoadFailed error={err} fallback="Couldn't load your notifications." onRetry={load} compact={items.length > 0} />
+        )}
+        {!loading && !err && items.length === 0 && <Empty icon="notifications-off-outline" text={t('notif.empty')} />}
         {items.map((n) => (
           <View key={n.id} style={[s.card, !n.read && { borderColor: C.green }]}>
             <View style={{ flex: 1 }}>
@@ -2375,11 +2671,14 @@ function ReasonModal({ visible, title, codes, placeholder, onSubmit, onClose }: 
 function InvoiceView({ orderId, onBack }: { orderId: string; onBack: () => void }) {
   const [inv, setInv] = useState<SB.Invoice | null>(null);
   const [loading, setLoading] = useState(true);
-  useEffect(() => { (async () => {
+  const [err, setErr] = useState<unknown>(null);
+  const load = useCallback(async () => {
+    setLoading(true); setErr(null);
     try { setInv(await SB.orderInvoice(orderId)); }
-    catch (e: any) { Alert.alert('Invoice', e?.message ?? 'Not available yet'); }
+    catch (e) { setErr(e); }
     finally { setLoading(false); }
-  })(); }, [orderId]);
+  }, [orderId]);
+  useEffect(() => { load(); }, [load]);
 
   const sharePdf = async () => {
     if (!inv) return;
@@ -2413,7 +2712,7 @@ function InvoiceView({ orderId, onBack }: { orderId: string; onBack: () => void 
     try {
       const { uri } = await Print.printToFileAsync({ html });
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: inv.invoiceNo });
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not create the invoice PDF'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, "Couldn't create the invoice PDF.")); }
   };
 
   const money = (n: number) => formatMoney(n, inv?.currency ?? '₹');
@@ -2423,6 +2722,7 @@ function InvoiceView({ orderId, onBack }: { orderId: string; onBack: () => void 
         right={inv ? { icon: 'share-social-outline', onPress: sharePdf } : undefined} />
       <ScrollView contentContainerStyle={s.body}>
         {loading && <ActivityIndicator color={C.green} style={{ marginTop: 24 }} />}
+        {!loading && !!err && <LoadFailed error={err} fallback="Couldn't load this invoice." onRetry={load} />}
         {inv && (
           <>
             <View style={s.panel}>
@@ -2481,6 +2781,13 @@ function SubHeader({ title, onBack, right }: {
   title: string; onBack?: () => void;
   right?: { icon: keyof typeof Ionicons.glyphMap; badge?: number; onPress: () => void };
 }) {
+  // Hardware Back does what the arrow does (see BackCtx).
+  const subBack = useContext(BackCtx);
+  useEffect(() => {
+    if (!subBack || !onBack) return;
+    subBack.current = onBack;
+    return () => { if (subBack.current === onBack) subBack.current = null; };
+  }, [subBack, onBack]);
   return (
     <View style={s.subHeader}>
       {onBack ? (
@@ -2577,7 +2884,7 @@ function AvailabilityTag({ a, altName }: { a: ItemAvailability; altName: string 
   return <Text style={[s.availTag, { color: C.amber }]}>🔁 Alternative: {altName}</Text>;
 }
 
-function LedgerRow({ entry }: { entry: SB.LedgerEntry }) {
+function LedgerRow({ entry, currency }: { entry: SB.LedgerEntry; currency?: string }) {
   const isPay = entry.type === 'payment';
   return (
     <View style={s.card}>
@@ -2586,7 +2893,7 @@ function LedgerRow({ entry }: { entry: SB.LedgerEntry }) {
         <Text style={s.cardSub}>{new Date(entry.createdAt).toLocaleDateString('en-IN')}{entry.remark ? ` · ${entry.remark}` : ''}</Text>
       </View>
       <Text style={[s.price, { color: isPay ? C.green : C.danger }]}>
-        {isPay ? '−' : '+'}{formatINR(entry.amount)}
+        {isPay ? '−' : '+'}{formatMoney(entry.amount, currency || '₹')}
       </Text>
     </View>
   );
@@ -2640,7 +2947,6 @@ const s = StyleSheet.create({
   },
   searchInput: { flex: 1, paddingVertical: 11, color: C.text, fontSize: 14 },
   hint: { color: C.sub, fontSize: 12.5, marginVertical: 8, lineHeight: 18 },
-  error: { color: C.danger, textAlign: 'center', marginTop: 16 },
 
   chip: {
     flexDirection: 'row', alignItems: 'center', gap: 5, backgroundColor: C.card,

@@ -1,6 +1,7 @@
 // components/MediaMessage.tsx
 // Renders image, video thumbnail, audio player, GIF, file attachment
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useState } from 'react';
 import { View, Text, Image, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } from 'react-native';
 import { Audio, AVPlaybackStatus } from 'expo-av';
@@ -63,7 +64,7 @@ function AudioMsg({ url, duration }: { url: string; duration?: number }) {
       );
       setSound(s);
       setPlaying(true);
-    } catch (e: any) { Alert.alert('Playback error', e.message); }
+    } catch (e: any) { Alert.alert('Playback error', friendlyError(e, 'Could not play this.')); }
   };
 
   const fmt = (ms: number) => {

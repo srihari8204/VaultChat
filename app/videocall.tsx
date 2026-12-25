@@ -6,6 +6,7 @@
 //   * Remote video via large <RTCView>
 //   * Extra control: switch camera (front <-> back)
 
+import { friendlyError } from '../lib/friendlyError';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import InCallManager from 'react-native-incall-manager';
 import { setActiveCall, clearActiveCall, getActiveCall, type ActiveCall } from '../lib/callState';
@@ -204,9 +205,22 @@ function VideoCallEngine() {
 
   useEffect(() => { if (status === 'connected') engine.onConnected(); }, [status]);
 
+  // back() closes whatever is on top. If a second call is ringing in over this
+  // one when it ends, that would close the ringing screen and strand this dead
+  // one — so only leave while in front, otherwise leave on the next focus.
+  const focusedRef = useRef(true);
+  const leaveOnFocusRef = useRef(false);
+  useFocusEffect(useCallback(() => {
+    focusedRef.current = true;
+    if (leaveOnFocusRef.current) { leaveOnFocusRef.current = false; router.back(); }
+    return () => { focusedRef.current = false; };
+  }, [router]));
+
   useEffect(() => {
     if (status !== 'ended') return;
-    const t = setTimeout(() => router.back(), 200);
+    const t = setTimeout(() => {
+      if (focusedRef.current) router.back(); else leaveOnFocusRef.current = true;
+    }, 200);
     return () => clearTimeout(t);
   }, [status, router]);
 
@@ -350,6 +364,7 @@ function VideoCallLegacy() {
   const loggedRef       = useRef(false);
   const endedRef        = useRef(false);   // endCall runs once per call
   const backPendingRef  = useRef(false);   // ended while behind another call → pop on focus
+  const focusedRef      = useRef(true);    // is this screen the one in front?
   const dropTimerRef    = useRef<any>(null);
 
   useEffect(() => { if (state === 'connected') connectedRef.current = true; }, [state]);
@@ -394,8 +409,10 @@ function VideoCallLegacy() {
     const other = getActiveCall();
     const behind = !!other && other !== meRef.current;
     teardown(notify, behind);
+    // Same when a second call is only RINGING on top: back() would close its
+    // screen instead of this one.
     if (behind) backPendingRef.current = true;
-    else setTimeout(() => router.back(), 200);
+    else setTimeout(() => { if (focusedRef.current) router.back(); else backPendingRef.current = true; }, 200);
   }, [teardown, router, peerUid, peerName, isIncoming]);
 
   // ── call-waiting / hold registration (pause mic + camera on hold) ──
@@ -429,8 +446,10 @@ function VideoCallLegacy() {
 
   useFocusEffect(useCallback(() => {
     // The held call ended while the other call was on top → leave now.
-    if (backPendingRef.current) { backPendingRef.current = false; router.back(); return; }
-    if (heldRef.current && meRef.current) { meRef.current.resume(); setActiveCall(meRef.current); }
+    focusedRef.current = true;
+    if (backPendingRef.current) { backPendingRef.current = false; router.back(); }
+    else if (heldRef.current && meRef.current) { meRef.current.resume(); setActiveCall(meRef.current); }
+    return () => { focusedRef.current = false; };
   }, [router]));
 
   // Keep audio+camera alive in the background + clear the native ring on connect.
@@ -656,7 +675,7 @@ function VideoCallLegacy() {
         }
       } catch (e: any) {
         if (cancelled) return;
-        setError(e?.message ?? 'Call failed');
+        setError(friendlyError(e, 'Call failed'));
         endCall(true);
       }
     };

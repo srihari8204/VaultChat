@@ -23,8 +23,11 @@ import { readCache, writeCache } from '../lib/localCache';
 import {
   cancelScheduledMessage,
   listScheduledMessages,
+  looksEncrypted,
   type ScheduledMessageRow,
 } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { SCHEDULED_LOCAL } from '../constants/flags';
 import { listScheduled, cancelScheduled } from '../lib/scheduledQueue';
 import { cancelTrigger } from '../lib/scheduledRunner';
@@ -44,7 +47,7 @@ export default function ScheduledScreen() {
   const [rows,       setRows]       = useState<ScheduledMessageRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error,      setError]      = useState<string | null>(null);
+  const [error,      setError]      = useState<unknown>(null);
 
   const load = useCallback(async () => {
     try {
@@ -59,11 +62,12 @@ export default function ScheduledScreen() {
       } else {
         list = await listScheduledMessages();
         // Server holds E2E-ciphertext; show the sender's own local plaintext copy.
+        // A row with no local copy keeps its envelope and is rendered through
+        // previewText(), pending or delivered alike.
         list = await Promise.all(list.map(async r => {
           if (r.type === 'text') {
             const plain = await getScheduledCopy(String(r.id));
             if (plain != null) return { ...r, content: plain };
-            if (!r.sentAt) return { ...r, content: '🔒 Encrypted scheduled message' };
           }
           return r;
         }));
@@ -72,11 +76,9 @@ export default function ScheduledScreen() {
       setError(null);
       writeCache(CACHE_KEY, list);
     } catch (e: any) {
-      // Keep cached rows if we have them; only surface the error on a cold load.
-      setRows(prev => {
-        if (prev.length === 0) setError(e?.message ?? 'Failed to load');
-        return prev;
-      });
+      // Cached rows stay on screen; the error is shown only when the list is
+      // empty (see render), where it replaces "No scheduled messages".
+      setError(e);
     }
   }, []);
 
@@ -109,16 +111,16 @@ export default function ScheduledScreen() {
         try {
           await removeRow(row);
           router.push({ pathname: '/schedule-message', params: { chatId: (row as any).chatId, peerName: row.chatName, initial: row.content || '' } } as any);
-        } catch (e: any) { Alert.alert('Could not edit', e?.message ?? 'Try again'); }
+        } catch (e: any) { Alert.alert('Could not edit', friendlyError(e, 'Couldn’t open this message for editing.')); }
       }});
     }
     buttons.push({ text: 'Cancel message', style: 'destructive', onPress: async () => {
-      try { await removeRow(row); } catch (e: any) { Alert.alert('Could not cancel', e?.message ?? 'Try again'); }
+      try { await removeRow(row); } catch (e: any) { Alert.alert('Could not cancel', friendlyError(e, 'Couldn’t cancel this scheduled message.')); }
     }});
     buttons.push({ text: 'Keep', style: 'cancel' });
     Alert.alert(
       SCHEDULED_LOCAL ? 'Scheduled message' : 'Cancel scheduled message?',
-      `"${(row.content || '').slice(0, 80) || row.type}" — scheduled for ${new Date(row.sendAt).toLocaleString()}.`,
+      `"${previewText(row).slice(0, 80) || row.type}" — scheduled for ${new Date(row.sendAt).toLocaleString()}.`,
       buttons,
     );
   }, [removeRow, router]);
@@ -139,9 +141,15 @@ export default function ScheduledScreen() {
         <Text style={S.title}>Scheduled</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
-
-      {rows.length === 0 ? (
+      {rows.length === 0 && error != null ? (
+        <LoadError
+          error={error}
+          fallback="Couldn't load your scheduled messages."
+          onRetry={onRefresh}
+          retrying={refreshing}
+          style={{ flex: 1 }}
+        />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No scheduled messages</Text>
           <Text style={S.emptySub}>
@@ -174,7 +182,7 @@ export default function ScheduledScreen() {
                   {r.sentAt && <Text style={S.deliveredTag}>  · ✓ delivered</Text>}
                 </Text>
                 <Text style={S.rowContent} numberOfLines={2}>
-                  {r.type === 'text' ? (r.content || '(empty)') : `${typeLabel(r.type)}${r.content ? ' · ' + r.content : ''}`}
+                  {r.type === 'text' ? (previewText(r) || '(empty)') : `${typeLabel(r.type)}${r.content && !looksEncrypted(r.content) ? ' · ' + r.content : ''}`}
                 </Text>
                 <Text style={S.rowWhen}>
                   {r.sentAt
@@ -189,6 +197,14 @@ export default function ScheduledScreen() {
       )}
     </View>
   );
+}
+
+// The server only holds the E2EE envelope of a scheduled message, and a sender
+// cannot decrypt their own ciphertext. The local copy saved when it was
+// scheduled is the only readable text; without it (scheduled on another device,
+// or after a reinstall) say so rather than print the envelope.
+function previewText(r: ScheduledMessageRow): string {
+  return looksEncrypted(r.content) ? 'Encrypted message' : (r.content || '');
 }
 
 function typeLabel(t: ScheduledMessageRow['type']): string {
@@ -225,7 +241,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },
 
-  errorTxt:      { color: c.danger, paddingHorizontal: 16, paddingVertical: 8, fontSize: 12 },
   emptyTitle:    { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 8, textAlign: 'center' },
   emptySub:      { color: c.textDim, fontSize: 13, lineHeight: 18, textAlign: 'center' },
 

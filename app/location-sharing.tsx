@@ -14,13 +14,22 @@ import * as Location from 'expo-location';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
-  ActivityIndicator, Alert, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View,
+  ActivityIndicator, Alert, Linking, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getSocket } from '../lib/socket';
 import { sendMessage } from '../lib/chatService';
 import { newLiveKey, encryptPosition } from '../lib/liveLocationCrypto';
+import { friendlyError } from '../lib/friendlyError';
+
+// A GPS fix can take forever (indoors, GPS off): give a fresh one 10 s, then
+// settle for the last known position. null = no position at all.
+async function currentPosition(accuracy: Location.Accuracy): Promise<Location.LocationObject | null> {
+  const fresh = Location.getCurrentPositionAsync({ accuracy }).catch(() => null);
+  const timeout = new Promise<null>(r => setTimeout(() => r(null), 10000));
+  return (await Promise.race([fresh, timeout])) ?? (await Location.getLastKnownPositionAsync().catch(() => null));
+}
 
 const DURATIONS = [
   { val: 15, label: '15 min' }, { val: 30, label: '30 min' }, { val: 60, label: '1 hr' },
@@ -52,6 +61,8 @@ export default function LocationSharingScreen() {
   const [loading, setLoading] = useState(false);
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [address, setAddress] = useState('Getting your location…');
+  // Why there is no position: permission refused, or no GPS fix.
+  const [locError, setLocError] = useState<null | 'denied' | 'gps'>(null);
 
   const watchRef = useRef<Location.LocationSubscription | null>(null);
   const socketRef = useRef<any>(null);
@@ -59,24 +70,39 @@ export default function LocationSharingScreen() {
 
   const chatIdRef = useRef(chatId);
   chatIdRef.current = chatId;
-  useEffect(() => {
-    let mounted = true;
-    (async () => {
+  const mountedRef = useRef(true);
+
+  // Also the Retry action: asks for permission again and looks for a position.
+  const locate = useCallback(async () => {
+    setLocError(null);
+    setAddress('Getting your location…');
+    try {
       const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') { Alert.alert('Permission needed', 'Location access is required.'); return; }
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-      if (!mounted) return;
+      if (!mountedRef.current) return;
+      if (status !== 'granted') { setLocError('denied'); return; }
+      const loc = await currentPosition(Location.Accuracy.High);
+      if (!mountedRef.current) return;
+      if (!loc) { setLocError('gps'); return; }
       setCoords({ lat: loc.coords.latitude, lng: loc.coords.longitude });
+      // Coordinates first, so a slow address lookup never reads as "still locating".
+      setAddress(`${loc.coords.latitude.toFixed(5)}, ${loc.coords.longitude.toFixed(5)}`);
       try {
         const geo = await Location.reverseGeocodeAsync({ latitude: loc.coords.latitude, longitude: loc.coords.longitude });
-        if (mounted && geo[0]) {
+        if (mountedRef.current && geo[0]) {
           const g = geo[0];
           setAddress([g.name, g.street, g.city, g.region].filter(Boolean).join(', ') || 'Located');
         }
-      } catch { if (mounted) setAddress(`${loc.coords.latitude.toFixed(5)}, ${loc.coords.longitude.toFixed(5)}`); }
-    })();
+      } catch { /* keep the coordinates */ }
+    } catch {
+      if (mountedRef.current) setLocError('gps');
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    locate();
     return () => {
-      mounted = false;
+      mountedRef.current = false;
       // Leaving the screen ends this share. Tell the peer too — the watcher was
       // removed silently and their chat kept showing "sharing live" for good.
       if (watchRef.current) {
@@ -85,7 +111,7 @@ export default function LocationSharingScreen() {
         if (chatIdRef.current) { try { socketRef.current?.emit('live_location_stop', { chatId: chatIdRef.current }); } catch {} }
       }
     };
-  }, []);
+  }, [locate]);
 
   const cleanup = useCallback(() => {
     watchRef.current?.remove();
@@ -107,7 +133,11 @@ export default function LocationSharingScreen() {
 
   const startSharing = async (m: Mode, durMin: number | null) => {
     if (!chatId) { Alert.alert('No chat', 'Open from a chat to share location.'); return; }
-    if (!coords) { Alert.alert('Waiting', 'Getting your location, please wait…'); return; }
+    if (!coords) {
+      if (locError) Alert.alert('Location unavailable', locError === 'denied' ? 'Location permission is off for VaultChat.' : "We couldn't get your location. Tap Try again.");
+      else Alert.alert('Waiting', 'Getting your location, please wait…');
+      return;
+    }
     setLoading(true);
     try {
       const isLive = m !== 'current';
@@ -141,7 +171,7 @@ export default function LocationSharingScreen() {
       setTimeLeft(durMin ? durMin * 60 : 99999);
       setScreen('active');
     } catch (e: any) {
-      Alert.alert('Error', e?.message || 'Could not start sharing');
+      Alert.alert('Could not share', friendlyError(e, "Couldn't start sharing your location."));
     } finally {
       setLoading(false);
     }
@@ -234,10 +264,30 @@ export default function LocationSharingScreen() {
         </TouchableOpacity>
         <Text style={s.lbl}>LOCATION SHARING</Text>
         <Text style={s.heading}>Share Location</Text>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 16 }}>
-          <Ionicons name="location-outline" size={13} color={colors.textDim} />
-          <Text style={s.sub}>{address}</Text>
-        </View>
+        {locError ? (
+          <View style={s.locErr}>
+            <Text style={[s.sub, { color: colors.text }]}>
+              {locError === 'denied'
+                ? 'Location permission is off. Allow location access for VaultChat, then try again.'
+                : "Couldn't get your location. Check that GPS / Location is turned on, then try again."}
+            </Text>
+            <View style={{ flexDirection: 'row', gap: 20, marginTop: 10 }}>
+              <TouchableOpacity onPress={locate} hitSlop={8}>
+                <Text style={{ color: C.link, fontSize: 14, fontWeight: '700' }}>Try again</Text>
+              </TouchableOpacity>
+              {locError === 'denied' && (
+                <TouchableOpacity onPress={() => Linking.openSettings()} hitSlop={8}>
+                  <Text style={{ color: C.link, fontSize: 14, fontWeight: '700' }}>Open settings</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          </View>
+        ) : (
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 16 }}>
+            <Ionicons name="location-outline" size={13} color={colors.textDim} />
+            <Text style={s.sub}>{address}</Text>
+          </View>
+        )}
         {!chatId && <Text style={[s.sub, { color: C.live, marginBottom: 12 }]}>Open this from a chat to share.</Text>}
 
         {([
@@ -265,6 +315,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   heading: { fontSize: 22, fontWeight: '900', color: c.text, marginBottom: 6 },
   sub: { fontSize: 12, color: c.textDim, lineHeight: 18 },
   lbl: { fontSize: 9, fontWeight: '700', color: c.textFaint, letterSpacing: 2, marginBottom: 8 },
+  locErr: { marginBottom: 16, padding: 12, borderRadius: 12, borderWidth: 1, borderColor: c.danger + '55', backgroundColor: c.danger + '14' },
   modeCard: { flexDirection: 'row', alignItems: 'center', gap: 14, padding: 16, borderRadius: 18, backgroundColor: c.card, borderWidth: 1, borderColor: c.border, marginBottom: 12 },
   modeIcon: { width: 52, height: 52, borderRadius: 14, alignItems: 'center', justifyContent: 'center', backgroundColor: c.surface },
   optTitle: { fontSize: 15, fontWeight: '800', color: c.text },

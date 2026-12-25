@@ -28,6 +28,8 @@ import { Stack, useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
 import { decryptNotes, encryptNotes } from '../lib/notesCrypto';
+import { hasBiometric, verifyBiometric } from '../lib/chatLock';
+import { friendlyError } from '../lib/friendlyError';
 import 'react-native-get-random-values';
 import { randomBytes } from '@noble/hashes/utils.js';
 
@@ -124,7 +126,15 @@ export default function EncryptedNotesScreen() {
     await AsyncStorage.setItem(STORAGE_KEY, await encryptNotes(JSON.stringify(updated)));
   };
 
-  const openEditor = (note?: Note) => {
+  const openEditor = async (note?: Note) => {
+    // Per-note lock: the note's content is only put on screen after the phone
+    // has confirmed who is holding it.
+    if (note?.isLocked && !(await verifyBiometric('Unlock note'))) {
+      if (!(await hasBiometric())) {
+        Alert.alert('Locked note', 'Set up fingerprint or face unlock on this phone to open this note.');
+      }
+      return;
+    }
     if (note) {
       setEditNote(note);
       setEdTitle(note.title);
@@ -161,7 +171,7 @@ export default function EncryptedNotesScreen() {
       const att = await addAttachment(a.uri, a.fileName ?? `image_${Date.now()}.jpg`, a.mimeType ?? 'image/jpeg');
       setEdAttachments(prev => [...prev, att]);
     } catch (e: any) {
-      Alert.alert('Could not attach', e?.message ?? 'Try again');
+      Alert.alert('Could not attach', friendlyError(e, 'Could not attach that file. Try again.'));
     } finally { setAttaching(false); }
   };
 
@@ -174,7 +184,7 @@ export default function EncryptedNotesScreen() {
       const att = await addAttachment(a.uri, a.name, a.mimeType ?? 'application/octet-stream');
       setEdAttachments(prev => [...prev, att]);
     } catch (e: any) {
-      Alert.alert('Could not attach', e?.message ?? 'Try again');
+      Alert.alert('Could not attach', friendlyError(e, 'Could not attach that file. Try again.'));
     } finally { setAttaching(false); }
   };
 
@@ -213,6 +223,16 @@ export default function EncryptedNotesScreen() {
     const { start } = edSel;
     const lineStart = edContent.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
     setEdContent(edContent.slice(0, lineStart) + prefix + edContent.slice(lineStart));
+  };
+
+  // A lock that can never be opened is worse than none: only allow turning it
+  // on when the phone can actually do the check.
+  const toggleLock = async () => {
+    if (!edLocked && !(await hasBiometric())) {
+      Alert.alert('Biometric lock', 'Set up fingerprint or face unlock on this phone first.');
+      return;
+    }
+    setEdLocked(l => !l);
   };
 
   const saveNote = async () => {
@@ -284,7 +304,8 @@ export default function EncryptedNotesScreen() {
     if (activeCategory && n.category !== activeCategory) return false;
     if (search) {
       const q = search.toLowerCase();
-      return n.title.toLowerCase().includes(q) || n.content.toLowerCase().includes(q) || n.tags.some(t => t.toLowerCase().includes(q));
+      // A locked note's body is not searched — a hit would reveal what it says.
+      return n.title.toLowerCase().includes(q) || (!n.isLocked && n.content.toLowerCase().includes(q)) || n.tags.some(t => t.toLowerCase().includes(q));
     }
     return true;
   });
@@ -304,7 +325,7 @@ export default function EncryptedNotesScreen() {
         </TouchableOpacity>
         <View style={{ flex: 1 }}>
           <Text style={s.headerTitle}>{'\uD83D\uDCDD'} Encrypted Notes</Text>
-          <Text style={s.headerSub}>AES-256-GCM {'\u2022'} Biometric locked {'\u2022'} On-device only</Text>
+          <Text style={s.headerSub}>AES-256-GCM {'\u2022'} Per-note biometric lock {'\u2022'} On-device only</Text>
         </View>
         <TouchableOpacity onPress={() => setShowTrash(true)} style={s.trashBtn}>
           <Ionicons name="trash-outline" size={18} color={colors.text} />
@@ -351,7 +372,7 @@ export default function EncryptedNotesScreen() {
                 {!!n.attachments?.length && <Text style={{ fontSize: 13 }}>{'\uD83D\uDCCE'}{n.attachments.length}</Text>}
               </View>
               <Text style={s.notePreview} numberOfLines={2}>
-                {n.isSensitive && hideSensitive ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022' : n.content}
+                {n.isLocked ? 'Locked \u2014 tap to unlock' : n.isSensitive && hideSensitive ? '\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022' : n.content}
               </Text>
               <View style={s.noteFooter}>
                 <Text style={s.noteDate}>{new Date(n.updatedAt).toLocaleDateString()}</Text>
@@ -388,7 +409,7 @@ export default function EncryptedNotesScreen() {
       </TouchableOpacity>
 
       {/* Note Editor Modal */}
-      <Modal visible={showEditor} animationType="slide">
+      <Modal visible={showEditor} animationType="slide" onRequestClose={() => setShowEditor(false)}>
         <View style={s.editorScreen}>
           <View style={s.editorHeader}>
             <TouchableOpacity onPress={() => setShowEditor(false)}>
@@ -507,7 +528,7 @@ export default function EncryptedNotesScreen() {
                 <Text style={s.edToggleIcon}>{edSensitive ? '\uD83D\uDC41' : '\uD83D\uDE48'}</Text>
                 <Text style={s.edToggleTxt}>Sensitive Field {edSensitive ? '(ON)' : '(OFF)'}</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={s.edToggle} onPress={() => setEdLocked(l => !l)}>
+              <TouchableOpacity style={s.edToggle} onPress={toggleLock}>
                 <Text style={s.edToggleIcon}>{edLocked ? '\uD83D\uDD12' : '\uD83D\uDD13'}</Text>
                 <Text style={s.edToggleTxt}>Biometric Lock {edLocked ? '(ON)' : '(OFF)'}</Text>
               </TouchableOpacity>
@@ -524,7 +545,7 @@ export default function EncryptedNotesScreen() {
       </Modal>
 
       {/* Password Generator Modal */}
-      <Modal visible={showPassGen} transparent animationType="fade">
+      <Modal visible={showPassGen} transparent animationType="fade" onRequestClose={() => setShowPassGen(false)}>
         <View style={s.passModal}>
           <View style={s.passCard}>
             <Text style={s.passTitle}>{'\uD83D\uDD11'} Password Generator</Text>
@@ -557,7 +578,7 @@ export default function EncryptedNotesScreen() {
       </Modal>
 
       {/* Secure Trash Modal */}
-      <Modal visible={showTrash} animationType="slide">
+      <Modal visible={showTrash} animationType="slide" onRequestClose={() => setShowTrash(false)}>
         <View style={s.editorScreen}>
           <View style={s.editorHeader}>
             <TouchableOpacity onPress={() => setShowTrash(false)} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>

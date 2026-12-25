@@ -22,6 +22,8 @@ export async function deviceSecurityAvailable(): Promise<boolean> {
 
 // Prompt biometric, store the device token, mirror to the server. Returns false
 // if the device has no enrolled security or the user dismisses the prompt.
+// THROWS when the change could not be made (storage or server); MFA is then
+// left OFF on this device, so the caller's switch must stay off too.
 export async function enableMfa(): Promise<boolean> {
   if (!(await deviceSecurityAvailable())) return false;
   const r = await LocalAuthentication.authenticateAsync({ promptMessage: 'Confirm to enable VaultChat MFA' });
@@ -30,13 +32,29 @@ export async function enableMfa(): Promise<boolean> {
   const token = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
   markUnlocked();   // just authenticated — turning the lock on must not lock the user out mid-screen
   await SecureStore.setItemAsync(MFA_TOKEN_KEY, token);
-  await configureMfa(true);
+  try {
+    await configureMfa(true);
+  } catch (e) {
+    // The token alone turns the launch lock on. Take it back out, or the device
+    // would be locked while the switch (and the server) still say "off".
+    await SecureStore.deleteItemAsync(MFA_TOKEN_KEY).catch(() => {});
+    throw e;
+  }
   return true;
 }
 
+// THROWS when the change could not be made; MFA is then still ON on this
+// device (check isMfaEnabled() for the state to show).
 export async function disableMfa(): Promise<void> {
-  try { await SecureStore.deleteItemAsync(MFA_TOKEN_KEY); } catch { /* ignore */ }
+  // Server first: if it cannot be reached nothing has changed locally.
   await configureMfa(false);
+  try {
+    await SecureStore.deleteItemAsync(MFA_TOKEN_KEY);
+  } catch (e) {
+    // The lock is still on here — put the server mirror back to match.
+    configureMfa(true).catch(() => {});
+    throw e;
+  }
 }
 
 // Launch-gate biometric prompt (no enrollment side effects).

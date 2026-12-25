@@ -10,6 +10,7 @@
 // presence.ts fills from already-decrypted pings), so the screen works without
 // having to re-plumb the parent's live subscription through navigation params.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { View, Text, StyleSheet, TouchableOpacity, ScrollView, Alert, ActivityIndicator } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
@@ -111,7 +112,7 @@ export default function FamilyMemberScreen() {
         ? { pathname: '/chat' as any, params: { id: chat.id } }
         : { pathname: '/voicecall' as any, params: { chatId: chat.id, peerUid: userId, peerName: name } });
     } catch (e: any) {
-      Alert.alert(target === 'chat' ? 'Message' : 'Call', e?.message ?? 'Could not open a direct chat.');
+      Alert.alert(target === 'chat' ? 'Message' : 'Call', friendlyError(e, 'Could not open a direct chat.'));
     } finally { setOpening(false); }
   };
 

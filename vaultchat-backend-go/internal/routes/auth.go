@@ -1237,7 +1237,7 @@ func authLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows, err := db.Pool.Query(ctx,
-		`SELECT id, email_lookup, phone_lookup FROM users
+		`SELECT id, email_lookup, phone_lookup, onboarding_complete FROM users
 	     WHERE (email_lookup = $1 OR phone_lookup = $2) AND is_deleted = FALSE LIMIT 2`,
 		el, pl)
 	if err != nil {
@@ -1246,14 +1246,15 @@ func authLookup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type hit struct {
-		id string
-		el *string
-		pl *string
+		id   string
+		el   *string
+		pl   *string
+		done bool
 	}
 	hits := []hit{}
 	for rows.Next() {
 		var h hit
-		if err := rows.Scan(&h.id, &h.el, &h.pl); err != nil {
+		if err := rows.Scan(&h.id, &h.el, &h.pl, &h.done); err != nil {
 			rows.Close()
 			authEnvErr(w, 500, "server_error", "Lookup failed")
 			return
@@ -1266,7 +1267,11 @@ func authLookup(w http.ResponseWriter, r *http.Request) {
 	for _, h := range hits {
 		if h.el != nil && *h.el == el && h.pl != nil && *h.pl == pl {
 			authAudit(ctx, &h.id, ip, "lookup", true)
-			httpx.JSON(w, 200, map[string]any{"exists": true, "userId": h.id})
+			// onboardingComplete=false: the account row exists but sign-up was
+			// never finished (no MPIN). The app sends that person back through
+			// sign-up, which /auth/profile/init resumes, instead of to an MPIN
+			// prompt nobody can answer.
+			httpx.JSON(w, 200, map[string]any{"exists": true, "userId": h.id, "onboardingComplete": h.done})
 			return
 		}
 	}
@@ -1345,17 +1350,43 @@ func authProfileInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var one int
-	err = db.Pool.QueryRow(ctx,
-		`SELECT 1 FROM users WHERE (email_lookup = $1 OR phone_lookup = $2) AND is_deleted = FALSE LIMIT 1`,
-		el, pl).Scan(&one)
-	if err == nil {
-		authEnvErr(w, http.StatusConflict, "already_exists", "An account already exists for this email or mobile")
-		return
-	}
-	if !db.NoRows(err) {
-		authEnvErr(w, 500, "server_error", "Could not create profile")
-		return
+	// An account that already holds this email or mobile blocks a new one —
+	// except the caller's OWN unfinished sign-up (same email AND mobile, no MPIN
+	// yet). They have just re-proved the email, so carry on with that row; it
+	// used to answer "already exists" for ever and strand them.
+	resumeID := ""
+	{
+		rows, qerr := db.Pool.Query(ctx,
+			`SELECT id, email_lookup, phone_lookup, onboarding_complete FROM users
+		     WHERE (email_lookup = $1 OR phone_lookup = $2) AND is_deleted = FALSE LIMIT 2`,
+			el, pl)
+		if qerr != nil {
+			authEnvErr(w, 500, "server_error", "Could not create profile")
+			return
+		}
+		n := 0
+		for rows.Next() {
+			var id string
+			var rel, rpl *string
+			var done bool
+			if err := rows.Scan(&id, &rel, &rpl, &done); err != nil {
+				rows.Close()
+				authEnvErr(w, 500, "server_error", "Could not create profile")
+				return
+			}
+			n++
+			if !done && rel != nil && *rel == el && rpl != nil && *rpl == pl {
+				resumeID = id
+			}
+		}
+		rows.Close()
+		if n > 1 {
+			resumeID = ""
+		}
+		if n > 0 && resumeID == "" {
+			authEnvErr(w, http.StatusConflict, "already_exists", "An account already exists for this email or mobile")
+			return
+		}
 	}
 
 	emailC, err := vault.Encrypt(email)
@@ -1403,20 +1434,102 @@ func authProfileInit(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var userID string
-	err = db.Pool.QueryRow(ctx,
-		`INSERT INTO users
-	       (email_lookup, phone_lookup, email_cipher, phone_cipher,
-	        first_name_cipher, last_name_cipher, dob_cipher, status_cipher,
-	        photo_url, phone_hash, auth_provider, email_verified_at, onboarding_complete)
-	     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'google',NOW(),FALSE)
-	     RETURNING id`,
-		el, pl, emailC, phoneC, firstC, lastC, dobC, statusC,
-		profilePicUrl, phoneHash).Scan(&userID)
+	if resumeID != "" {
+		// Same person, second attempt: keep the row, take the details as typed now.
+		err = db.Pool.QueryRow(ctx,
+			`UPDATE users SET
+			   first_name_cipher = $1, last_name_cipher = $2, dob_cipher = $3, status_cipher = $4,
+			   photo_url = COALESCE($5, photo_url), email_verified_at = NOW(), updated_at = NOW()
+			 WHERE id = $6 AND onboarding_complete = FALSE AND is_deleted = FALSE
+			 RETURNING id`,
+			firstC, lastC, dobC, statusC, profilePicUrl, resumeID).Scan(&userID)
+		if err != nil {
+			if db.NoRows(err) { // finished elsewhere between the two statements
+				authEnvErr(w, http.StatusConflict, "already_exists", "An account already exists for this email or mobile")
+			} else {
+				authEnvErr(w, 500, "server_error", "Could not create profile")
+			}
+			return
+		}
+	} else {
+		err = db.Pool.QueryRow(ctx,
+			`INSERT INTO users
+		       (email_lookup, phone_lookup, email_cipher, phone_cipher,
+		        first_name_cipher, last_name_cipher, dob_cipher, status_cipher,
+		        photo_url, phone_hash, auth_provider, email_verified_at, onboarding_complete)
+		     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'google',NOW(),FALSE)
+		     RETURNING id`,
+			el, pl, emailC, phoneC, firstC, lastC, dobC, statusC,
+			profilePicUrl, phoneHash).Scan(&userID)
+		if err != nil {
+			authEnvErr(w, 500, "server_error", "Could not create profile")
+			return
+		}
+	}
+	// Proof, for the two steps that follow, that this caller is the one who
+	// verified the email and created (or resumed) this account.
+	ticket, err := vault.SignTicket("onboard:"+userID, authOnboardTicketTTLSec)
 	if err != nil {
 		authEnvErr(w, 500, "server_error", "Could not create profile")
 		return
 	}
-	httpx.JSON(w, 200, map[string]any{"userId": userID})
+	httpx.JSON(w, 200, map[string]any{"userId": userID, "onboardTicket": ticket, "resumed": resumeID != ""})
+}
+
+// ── Finishing sign-up: who may set the first MPIN / recovery answers ───
+//
+// /auth/security-questions/save and /auth/mpin/set are called before the user
+// has any token, so they take a bare userId. They used to accept ANY userId —
+// including a finished account's — which let whoever knew a user's id replace
+// that person's MPIN and recovery answers and then sign in as them. They now
+// work only while sign-up is unfinished, and only for the caller holding the
+// onboarding ticket /auth/profile/init issued. (A finished account changes its
+// MPIN through /auth/security-questions/verify → /auth/mpin/recover.)
+
+const authOnboardTicketTTLSec = 3600
+
+// authOnboardGate writes the refusal and returns false when the caller may not
+// finish setting up userID.
+func authOnboardGate(w http.ResponseWriter, r *http.Request, userID, ticket, failMsg string) bool {
+	var done, fresh bool
+	err := db.Pool.QueryRow(r.Context(),
+		`SELECT onboarding_complete,
+		        COALESCE(email_verified_at > NOW() - INTERVAL '30 minutes', FALSE)
+		   FROM users WHERE id = $1 AND is_deleted = FALSE`, userID).Scan(&done, &fresh)
+	if err != nil {
+		if db.NoRows(err) {
+			authEnvErr(w, 404, "not_found", "User not found")
+		} else {
+			authEnvErr(w, 500, "server_error", failMsg)
+		}
+		return false
+	}
+	if done {
+		authEnvErr(w, 403, "already_set_up", "This account is already set up. Sign in, or use Forgot MPIN to change it.")
+		return false
+	}
+	if ticket != "" {
+		if !vault.VerifyTicket(ticket, "onboard:"+userID) {
+			authEnvErr(w, 401, "onboard_ticket_invalid", "Your sign-up session expired. Please start again.")
+			return false
+		}
+		return true
+	}
+	// App builds released before the ticket existed send none. For them the
+	// proof is weaker: /auth/profile/init must have verified this account's
+	// email within the last 30 minutes (those builds call the three steps back
+	// to back), so an old or abandoned account can't be claimed this way. Set
+	// VAULTCHAT_REQUIRE_ONBOARD_TICKET=1 once those builds are retired to close
+	// that half-hour window too.
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("VAULTCHAT_REQUIRE_ONBOARD_TICKET"))); v == "1" || v == "true" {
+		authEnvErr(w, 401, "onboard_ticket_required", "Please update VaultChat to finish signing up.")
+		return false
+	}
+	if !fresh {
+		authEnvErr(w, 401, "onboard_ticket_required", "Your sign-up session expired. Please start again.")
+		return false
+	}
+	return true
 }
 
 // ── POST /auth/security-questions/save ─────────────────────────────────
@@ -1429,8 +1542,9 @@ type authAnswerBody struct {
 func authSecurityQuestionsSave(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var b struct {
-		UserID  any              `json:"userId"`
-		Answers []authAnswerBody `json:"answers"`
+		UserID        any              `json:"userId"`
+		Answers       []authAnswerBody `json:"answers"`
+		OnboardTicket any              `json:"onboardTicket"`
 	}
 	_ = httpx.Body(r, &b)
 	userID := authStr(b.UserID)
@@ -1458,15 +1572,7 @@ func authSecurityQuestionsSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var one string
-	err := db.Pool.QueryRow(ctx,
-		`SELECT id FROM users WHERE id = $1 AND is_deleted = FALSE`, userID).Scan(&one)
-	if err != nil {
-		if db.NoRows(err) {
-			authEnvErr(w, 404, "not_found", "User not found")
-		} else {
-			authEnvErr(w, 500, "server_error", "Could not save security questions")
-		}
+	if !authOnboardGate(w, r, userID, authStr(b.OnboardTicket), "Could not save security questions") {
 		return
 	}
 
@@ -1493,8 +1599,9 @@ func authSecurityQuestionsSave(w http.ResponseWriter, r *http.Request) {
 func authMpinSet(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var b struct {
-		UserID any `json:"userId"`
-		Mpin   any `json:"mpin"`
+		UserID        any `json:"userId"`
+		Mpin          any `json:"mpin"`
+		OnboardTicket any `json:"onboardTicket"`
 	}
 	_ = httpx.Body(r, &b)
 	userID := authStr(b.UserID)
@@ -1507,15 +1614,7 @@ func authMpinSet(w http.ResponseWriter, r *http.Request) {
 		authEnvErr(w, 400, "weak_mpin", "Choose a less predictable MPIN")
 		return
 	}
-	var one string
-	err := db.Pool.QueryRow(ctx,
-		`SELECT id FROM users WHERE id = $1 AND is_deleted = FALSE`, userID).Scan(&one)
-	if err != nil {
-		if db.NoRows(err) {
-			authEnvErr(w, 404, "not_found", "User not found")
-		} else {
-			authEnvErr(w, 500, "server_error", "Could not set MPIN")
-		}
+	if !authOnboardGate(w, r, userID, authStr(b.OnboardTicket), "Could not set MPIN") {
 		return
 	}
 
@@ -1524,10 +1623,17 @@ func authMpinSet(w http.ResponseWriter, r *http.Request) {
 		authEnvErr(w, 500, "server_error", "Could not set MPIN")
 		return
 	}
-	if _, err := db.Pool.Exec(ctx,
-		`UPDATE users SET mpin_hash = $1, onboarding_complete = TRUE, updated_at = NOW() WHERE id = $2`,
-		hash, userID); err != nil {
+	// The WHERE repeats the gate so two racing calls cannot both set it.
+	tag, err := db.Pool.Exec(ctx,
+		`UPDATE users SET mpin_hash = $1, onboarding_complete = TRUE, updated_at = NOW()
+		  WHERE id = $2 AND onboarding_complete = FALSE AND is_deleted = FALSE`,
+		hash, userID)
+	if err != nil {
 		authEnvErr(w, 500, "server_error", "Could not set MPIN")
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		authEnvErr(w, 403, "already_set_up", "This account is already set up. Sign in, or use Forgot MPIN to change it.")
 		return
 	}
 	httpx.JSON(w, 200, map[string]any{"ok": true})

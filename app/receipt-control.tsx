@@ -8,7 +8,7 @@
 // Contacts are the people you already have a direct chat with (GET /chats).
 // Defaults to "everything visible" when no rule exists for a contact.
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, FlatList, ActivityIndicator, TextInput,
 } from 'react-native';
@@ -17,6 +17,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { type Palette, brandAlpha } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { listChats, listGhostMode, setGhostMode, type GhostMode } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 interface Contact { userId: string; name: string }
 type Field = 'read' | 'typing' | 'lastSeen';
@@ -35,32 +37,34 @@ export default function ReceiptControlScreen() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // the list itself could not be loaded
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const [chats, ghost] = await Promise.all([listChats(), listGhostMode()]);
-        const seen = new Map<string, Contact>();
-        for (const c of chats) {
-          if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
-            seen.set(c.peerUserId, { userId: c.peerUserId, name: c.peerName || c.name || 'User' });
-          }
+  const active = useRef(true);
+  useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [chats, ghost] = await Promise.all([listChats(), listGhostMode()]);
+      const seen = new Map<string, Contact>();
+      for (const c of chats) {
+        if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
+          seen.set(c.peerUserId, { userId: c.peerUserId, name: c.peerName || c.name || 'User' });
         }
-        const rmap: Record<string, GhostMode> = {};
-        for (const g of ghost) rmap[g.targetId] = g;
-        if (active) {
-          setContacts(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
-          setRules(rmap);
-        }
-      } catch (e: any) {
-        if (active) setError(e?.message ?? 'Failed to load contacts');
-      } finally {
-        if (active) setLoading(false);
       }
-    })();
-    return () => { active = false; };
+      const rmap: Record<string, GhostMode> = {};
+      for (const g of ghost) rmap[g.targetId] = g;
+      if (active.current) {
+        setContacts(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
+        setRules(rmap);
+        setLoadErr(null);
+      }
+    } catch (e: any) {
+      if (active.current) setLoadErr(e ?? true);
+    } finally {
+      if (active.current) setLoading(false);
+    }
   }, []);
+  useEffect(() => { load(); }, [load]);
 
   // "Shown" state for a contact (defaults to all visible when no rule exists).
   const shownFor = useCallback((userId: string) => {
@@ -88,7 +92,7 @@ export default function ReceiptControlScreen() {
       await setGhostMode(userId, { [hideKey]: !nextShown } as any);
     } catch (e: any) {
       setRules(prev);
-      setError(e?.message ?? 'Failed to update');
+      setError(friendlyError(e, "Couldn't save that change."));
     }
   }, [rules, shownFor]);
 
@@ -144,7 +148,10 @@ export default function ReceiptControlScreen() {
 
         {error && <View style={s.errorBar}><Text style={s.errorTxt}>{error}</Text></View>}
 
-        {loading ? (
+        {loadErr ? (
+          // A failed load is not "No contacts yet" — say so and offer a retry.
+          <LoadError error={loadErr} fallback="Couldn't load your contacts." onRetry={load} retrying={loading} />
+        ) : loading ? (
           <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
         ) : (
           <FlatList

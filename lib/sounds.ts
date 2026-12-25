@@ -16,6 +16,10 @@ import { Vibration, Platform, NativeModules } from 'react-native';
 // Native device-default ringtone (Android) — matches the killed-app ring.
 const VaultCalls: any = NativeModules.VaultCalls ?? null;
 const nativeRingAvailable = () => Platform.OS === 'android' && !!VaultCalls?.playSystemRingtone;
+// True where an incoming call rings with the phone's own ringtone, so the
+// RINGTONES choice below is not used (see startRingtone). The settings screen
+// reads this so it does not offer a choice that would be ignored.
+export const usesSystemRingtone = (): boolean => nativeRingAvailable();
 
 export interface SoundPrefs {
   messageSounds: boolean;   // play sent/received tones while app is open

@@ -26,6 +26,7 @@ import {
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
 
 const STORAGE_KEY = 'vc_message_reminders_v1';
 
@@ -125,7 +126,9 @@ function Composer({
       const id = await Notifications.scheduleNotificationAsync({
         content: {
           title: '🔖 Message reminder',
-          body:  preview ? `"${preview.slice(0, 140)}"` : 'You wanted a reminder about this message.',
+          // Generic on purpose: a notification is readable on the lock screen,
+          // so the decrypted message text stays inside the app (Reminders list).
+          body:  'You asked to be reminded about a message.',
           // Root layout's attachTapHandler reads data.chatId and routes
           // to /chat?id=<chatId> when the user taps the notification.
           data:  { chatId, messageId },
@@ -144,7 +147,7 @@ function Composer({
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
-      Alert.alert('Could not schedule', e?.message ?? 'Try again');
+      Alert.alert('Could not schedule', friendlyError(e, 'Couldn’t set this reminder.'));
     } finally {
       setBusy(false);
     }
@@ -193,7 +196,7 @@ function Composer({
 
         <Text style={S.note}>
           Reminders are device-only — they fire as a local notification at the
-          chosen time and tap-open the chat. See all pending at <Text style={{ color: colors.primary }}>/message-reminder</Text>.
+          chosen time and tap-open the chat. See all pending in <Text style={{ color: colors.primary }}>Settings → Message reminders</Text>.
         </Text>
       </ScrollView>
     </View>

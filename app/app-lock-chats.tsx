@@ -3,6 +3,7 @@
  * Per-Chat App Lock — lock individual chats with biometric/PIN.
  */
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
@@ -26,7 +27,7 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { listChats } from '../lib/chatService';
 import {
-  getAllLocks, setChatLock, removeChatLock, verifyBiometric, hasBiometric,
+  getAllLocks, setChatLock, removeChatLock, verifyBiometric, verifyPin, hasBiometric,
   type LockedChat, type LockMethod, type AutoLockTimer,
 } from '../lib/chatLock';
 
@@ -69,6 +70,10 @@ export default function AppLockChatsScreen() {
   const [bioAvailable, setBioAvailable] = useState(false);
   const [configMethod, setConfigMethod] = useState<LockMethod>('biometric');
   const [configTimer, setConfigTimer] = useState<AutoLockTimer>(0);
+  // Removing a PIN lock asks for that chat's PIN first.
+  const [unlockChat, setUnlockChat] = useState<string | null>(null);
+  const [unlockPin, setUnlockPin] = useState('');
+  const [unlockErr, setUnlockErr] = useState(false);
 
   const fadeIn = useRef(new Animated.Value(0)).current;
 
@@ -89,12 +94,26 @@ export default function AppLockChatsScreen() {
   const toggleLock = async (chat: ChatItem) => {
     const existing = lockedChats[chat.id];
     if (existing?.locked) {
-      // Verify before unlocking. Biometric is required when the device has it
-      // enrolled; PIN-only locks are still enforced at the chat gate on open.
-      const ok = bioAvailable ? await verifyBiometric('Verify to unlock this chat') : true;
-      if (!ok) return;
-      await removeChatLock(chat.id);
-      await reloadLocks();
+      // Removing a lock needs the same proof as opening the chat. It used to
+      // need none at all on a phone without fingerprint/face, so anyone holding
+      // the phone could strip a PIN lock from this screen.
+      const wantsBio = existing.lockMethod === 'biometric' || existing.lockMethod === 'both';
+      const hasPin = (existing.lockMethod === 'pin' || existing.lockMethod === 'both') && !!existing.pinHash;
+      if (wantsBio && bioAvailable && await verifyBiometric('Verify to remove this lock')) {
+        await removeChatLock(chat.id);
+        await reloadLocks();
+        return;
+      }
+      if (hasPin) { setUnlockPin(''); setUnlockErr(false); setUnlockChat(chat.id); return; }
+      if (wantsBio && !bioAvailable) {
+        // Fingerprint/face was removed from the phone since the lock was set:
+        // fall back to the phone's own screen lock.
+        let ok = false;
+        try { ok = (await LocalAuthentication.authenticateAsync({ promptMessage: 'Verify to remove this lock' })).success; } catch {}
+        if (!ok) { Alert.alert("Couldn't verify", "Unlock with this phone's screen lock to remove the chat lock."); return; }
+        await removeChatLock(chat.id);
+        await reloadLocks();
+      }
     } else {
       const ex = lockedChats[chat.id];
       setConfigMethod(ex?.lockMethod || (bioAvailable ? 'biometric' : 'pin'));
@@ -115,6 +134,49 @@ export default function AppLockChatsScreen() {
     setPinInput('');
   };
 
+  const submitUnlockPin = async () => {
+    const lock = unlockChat ? lockedChats[unlockChat] : null;
+    if (!unlockChat || !lock) { setUnlockChat(null); return; }
+    if (!verifyPin(lock, unlockPin)) { setUnlockErr(true); setUnlockPin(''); return; }
+    await removeChatLock(unlockChat);
+    await reloadLocks();
+    setUnlockChat(null); setUnlockPin(''); setUnlockErr(false);
+  };
+
+  const renderUnlockPanel = () => {
+    if (!unlockChat) return null;
+    const chat = chats.find(c => c.id === unlockChat);
+    return (
+      <KeyboardAvoid style={s.overlay}>
+        <View style={s.configPanel}>
+          <Text style={s.configTitle}>Remove lock from &quot;{chat?.name ?? lockedChats[unlockChat]?.chatName ?? 'Chat'}&quot;</Text>
+          <Text style={s.configLabel}>Enter this chat&apos;s PIN</Text>
+          <TextInput
+            style={s.pinInput}
+            value={unlockPin}
+            onChangeText={(t) => { setUnlockPin(t); setUnlockErr(false); }}
+            keyboardType="number-pad"
+            secureTextEntry
+            autoFocus
+            maxLength={8}
+            placeholderTextColor={colors.textFaint}
+            placeholder="PIN"
+            onSubmitEditing={submitUnlockPin}
+          />
+          {unlockErr && <Text style={{ color: colors.danger, fontSize: 13, marginTop: 8 }}>Wrong PIN. Try again.</Text>}
+          <View style={s.configActions}>
+            <TouchableOpacity style={s.cancelBtn} onPress={() => { setUnlockChat(null); setUnlockPin(''); setUnlockErr(false); }}>
+              <Text style={s.cancelBtnText}>Cancel</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={[s.cancelBtn, { flex: 2, borderColor: colors.danger }]} onPress={submitUnlockPin}>
+              <Text style={[s.cancelBtnText, { color: colors.danger }]}>Remove lock</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </KeyboardAvoid>
+    );
+  };
+
   // ── Config modal for a chat ──
   const renderConfigPanel = () => {
     if (!configChat) return null;
@@ -125,7 +187,7 @@ export default function AppLockChatsScreen() {
     const setTimer = setConfigTimer;
 
     return (
-      <View style={s.overlay}>
+      <KeyboardAvoid style={s.overlay}>
         <View style={s.configPanel}>
           <Text style={s.configTitle}>Lock &quot;{chat?.name}&quot;</Text>
 
@@ -195,7 +257,7 @@ export default function AppLockChatsScreen() {
             </TouchableOpacity>
           </View>
         </View>
-      </View>
+      </KeyboardAvoid>
     );
   };
 
@@ -250,7 +312,7 @@ export default function AppLockChatsScreen() {
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <LinearGradient colors={[colors.bg, '#F9FAFB', colors.bg]} style={StyleSheet.absoluteFill} />
+      <LinearGradient colors={[colors.bg, colors.surfaceSolid, colors.bg]} style={StyleSheet.absoluteFill} />
 
       <Animated.View style={{ flex: 1, opacity: fadeIn }}>
         {/* Header */}
@@ -285,6 +347,7 @@ export default function AppLockChatsScreen() {
       </Animated.View>
 
       {configChat && renderConfigPanel()}
+      {unlockChat && renderUnlockPanel()}
     </View>
   );
 }

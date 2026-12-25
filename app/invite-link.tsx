@@ -15,6 +15,8 @@ import QRCode from 'react-native-qrcode-svg';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { listInviteLinks, createInviteLink, revokeInviteLink, type InviteLink } from '../lib/chatService';
 
 const JOIN_BASE = 'https://vaultchat.app/join/';
@@ -38,13 +40,14 @@ export default function InviteLinkScreen() {
   const [links, setLinks] = useState<InviteLink[]>([]);
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [qrCode, setQrCode] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!chatId) { setLoading(false); return; }
-    try { setLinks(await listInviteLinks(chatId)); setError(null); }
-    catch (e: any) { setError(e?.message ?? 'Failed to load links'); }
+    setLoading(true);
+    try { setLinks(await listInviteLinks(chatId)); setLoadError(null); }
+    catch (e) { setLoadError(e); }
     finally { setLoading(false); }
   }, [chatId]);
 
@@ -58,7 +61,7 @@ export default function InviteLinkScreen() {
       setLinks(prev => [link, ...prev]);
       Alert.alert('Link created', JOIN_BASE + link.code);
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not create link');
+      Alert.alert('Error', friendlyError(e, 'Could not create the link.'));
     } finally {
       setCreating(false);
     }
@@ -79,7 +82,7 @@ export default function InviteLinkScreen() {
         const prev = links;
         setLinks(list => list.map(l => l.id === link.id ? { ...l, revoked: true } : l));
         try { await revokeInviteLink(chatId!, link.id); }
-        catch (e: any) { setLinks(prev); Alert.alert('Error', e?.message ?? 'Revoke failed'); }
+        catch (e: any) { setLinks(prev); Alert.alert('Error', friendlyError(e, 'Could not revoke the link.')); }
       } },
     ]);
   };
@@ -88,7 +91,11 @@ export default function InviteLinkScreen() {
     if (!iso) return 'Never expires';
     const d = new Date(iso);
     if (d.getTime() < Date.now()) return 'Expired';
-    const hrs = Math.round((d.getTime() - Date.now()) / 3600000);
+    // Under an hour is shown in minutes: rounding to hours read "0h remaining"
+    // for a link that still had up to half an hour left.
+    const mins = Math.ceil((d.getTime() - Date.now()) / 60000);
+    if (mins < 60) return `${mins}m remaining`;
+    const hrs = Math.round(mins / 60);
     return hrs < 24 ? `${hrs}h remaining` : `${Math.round(hrs / 24)}d remaining`;
   };
 
@@ -115,8 +122,6 @@ export default function InviteLinkScreen() {
           </View>
         </View>
 
-        {error && <View style={s.errorBar}><Text style={s.errorTxt}>{error}</Text></View>}
-
         <Text style={s.sectionTitle}>CREATE NEW LINK</Text>
         <View style={s.createRow}>
           {EXPIRY_OPTS.map(opt => (
@@ -127,9 +132,14 @@ export default function InviteLinkScreen() {
         </View>
         {creating && <ActivityIndicator color={colors.primary} style={{ marginTop: 12 }} />}
 
-        <Text style={[s.sectionTitle, { marginTop: 16 }]}>ACTIVE LINKS ({activeCount})</Text>
-        {loading ? (
+        <Text style={[s.sectionTitle, { marginTop: 16 }]}>ACTIVE LINKS{loadError != null && links.length === 0 ? '' : ` (${activeCount})`}</Text>
+        {loadError != null && links.length > 0 && (
+          <LoadError compact error={loadError} fallback="Couldn't refresh the invite links." onRetry={load} retrying={loading} style={{ paddingHorizontal: 0 }} />
+        )}
+        {loading && links.length === 0 ? (
           <ActivityIndicator color={colors.primary} style={{ marginTop: 20 }} />
+        ) : loadError != null && links.length === 0 ? (
+          <LoadError error={loadError} fallback="Couldn't load the invite links." onRetry={load} retrying={loading} />
         ) : (
           <FlatList
             data={links}

@@ -2,15 +2,19 @@
 //
 // Controls in-app message tones, call ringtone (with preview) and call
 // vibration. Theme-aware (light + dark). Prefs persist via lib/sounds.
+//
+// Only what the platform really honours is offered: on Android a call rings
+// with the phone's own ringtone (natively, so it also works when the app is
+// closed), and the vibration switch only has an effect on Android.
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ScrollView, Switch } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, ScrollView, Switch, Platform } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import {
-  getSoundPrefs, setSoundPrefs, previewRingtone, stopRingtone, RINGTONES, type SoundPrefs,
+  getSoundPrefs, setSoundPrefs, previewRingtone, stopRingtone, usesSystemRingtone, RINGTONES, type SoundPrefs,
 } from '../lib/sounds';
 
 export default function NotificationSoundsScreen() {
@@ -62,21 +66,32 @@ export default function NotificationSoundsScreen() {
 
         {/* Calls */}
         <Text style={s.section}>CALLS</Text>
-        <View style={s.row}>
-          <Ionicons name="phone-portrait-outline" size={22} color={colors.text} />
-          <View style={s.rowBody}>
-            <Text style={s.rowTitle}>Vibrate on incoming call</Text>
+        {Platform.OS === 'android' && (
+          <View style={s.row}>
+            <Ionicons name="phone-portrait-outline" size={22} color={colors.text} />
+            <View style={s.rowBody}>
+              <Text style={s.rowTitle}>Vibrate on incoming call</Text>
+              <Text style={s.rowSub}>For calls that arrive while VaultChat is open. When it is closed, your phone’s own settings decide.</Text>
+            </View>
+            <Switch
+              value={prefs.vibrate}
+              onValueChange={(v) => patch({ vibrate: v })}
+              trackColor={{ true: colors.primary, false: colors.border }}
+              thumbColor="#fff"
+            />
           </View>
-          <Switch
-            value={prefs.vibrate}
-            onValueChange={(v) => patch({ vibrate: v })}
-            trackColor={{ true: colors.primary, false: colors.border }}
-            thumbColor="#fff"
-          />
-        </View>
+        )}
 
         <Text style={[s.section, { marginTop: 18 }]}>RINGTONE</Text>
-        {RINGTONES.map(rt => {
+        {usesSystemRingtone() ? (
+          <View style={s.row}>
+            <Ionicons name="musical-note-outline" size={22} color={colors.text} />
+            <View style={s.rowBody}>
+              <Text style={s.rowTitle}>Your phone’s ringtone</Text>
+              <Text style={s.rowSub}>Incoming calls ring with the ringtone set on this phone. To change it, use your phone’s sound settings.</Text>
+            </View>
+          </View>
+        ) : RINGTONES.map(rt => {
           const on = prefs.ringtone === rt.id;
           return (
             <TouchableOpacity key={rt.id} style={s.row} onPress={() => pickRingtone(rt.id)} activeOpacity={0.7}>
@@ -90,8 +105,8 @@ export default function NotificationSoundsScreen() {
         })}
 
         <Text style={s.note}>
-          Notifications when the app is closed use your phone’s system notification sound. A custom
-          per-chat notification sound is coming in a future build.
+          Notifications when the app is closed use your phone’s system notification sound.
+          {Platform.OS === 'android' ? ' To give one chat a different sound, open that chat’s menu and choose “Notification sound”.' : ''}
         </Text>
       </ScrollView>
     </View>

@@ -1,7 +1,7 @@
 // app/finance/chitti/[id].tsx — Chitti group detail: Members + manual Collections.
 // v1 (no auctions): add members, and mark each installment paid/pending/overdue.
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, TextInput, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
@@ -14,6 +14,7 @@ import {
   markCollection, listCollections, recordAuction, listAuctions, deleteAuction,
   type ChittiGroup, type ChittiMember, type ChittiCollection, type CollectionStatus, type ChittiAuction,
 } from '../../../db/chitti';
+import { friendlyError } from '../../../lib/friendlyError';
 
 type Tab = 'members' | 'collections' | 'auctions';
 const CYCLE: CollectionStatus[] = ['pending', 'paid', 'overdue'];
@@ -38,6 +39,8 @@ export default function ChittiDetail() {
   const [winnerId, setWinnerId] = useState<string | null>(null);
   const [bid, setBid] = useState('');
   const [commission, setCommission] = useState('');
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
 
   const reload = useCallback(() => {
     if (!id) return;
@@ -60,21 +63,30 @@ export default function ChittiDetail() {
 
   if (!g) return <View style={s.screen}><FinHeader title="Chitti Group" /></View>;
 
-  const addMember = async () => {
+  // One write at a time: a double-tap must not add a member or record an auction twice.
+  const guard = async (fn: () => Promise<void>) => {
+    if (lock.current) return;
+    lock.current = true; setBusy(true);
+    try { await fn(); }
+    catch (e) { Alert.alert('Could not save', friendlyError(e, "Couldn't save that change. Please try again.")); }
+    finally { lock.current = false; setBusy(false); }
+  };
+
+  const addMember = () => guard(async () => {
     if (!newMember.trim()) return;
     await insertMember({ group_id: g.id, name: newMember.trim(), phone: null, number: members.length + 1 });
     setNewMember('');
     reload();
-  };
+  });
 
-  const cycleStatus = async (m: ChittiMember) => {
+  const cycleStatus = (m: ChittiMember) => guard(async () => {
     const cur = statusFor(m.id);
     const next = CYCLE[(CYCLE.indexOf(cur) + 1) % CYCLE.length];
     await markCollection(g.id, m.id, month, g.installment, next);
     reload();
-  };
+  });
 
-  const submitAuction = async () => {
+  const submitAuction = () => guard(async () => {
     const b = num(bid), c = num(commission) || 0;
     if (!winnerId) return Alert.alert('Winner', 'Select the winning member.');
     if (!(b > 0)) return Alert.alert('Winning bid', 'Enter the winning bid amount.');
@@ -82,7 +94,7 @@ export default function ChittiDetail() {
     await recordAuction(g, month, winnerId, winner?.name ?? '—', b, c);
     setBid(''); setCommission(''); setWinnerId(null);
     reload();
-  };
+  });
   const previewDividend = () => {
     const b = num(bid), c = num(commission) || 0;
     if (!(b > 0)) return 0;
@@ -92,6 +104,16 @@ export default function ChittiDetail() {
   const onDelete = () => Alert.alert('Delete group?', `Delete ${g.name} and all its members/collections?`, [
     { text: 'Cancel', style: 'cancel' },
     { text: 'Delete', style: 'destructive', onPress: () => deleteGroup(g.id).then(() => router.back()) },
+  ]);
+
+  const onDeleteMember = (m: ChittiMember) => Alert.alert('Remove member?', `Remove ${m.name} from ${g.name}?`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: () => guard(async () => { await deleteMember(m.id); reload(); }) },
+  ]);
+
+  const onDeleteAuction = (a: ChittiAuction) => Alert.alert('Delete auction?', `Delete the month ${a.month} auction won by ${a.winner_name}?`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: () => guard(async () => { await deleteAuction(a.id); reload(); }) },
   ]);
 
   const nextAuction = g.start_date + (month) * 30 * 86400000;
@@ -132,7 +154,7 @@ export default function ChittiDetail() {
               <View key={m.id} style={s.memRow}>
                 <View style={s.memNum}><Text style={s.memNumTxt}>{m.number}</Text></View>
                 <Text style={s.memName}>{m.name}</Text>
-                <TouchableOpacity onPress={() => deleteMember(m.id).then(reload)} hitSlop={8}>
+                <TouchableOpacity onPress={() => onDeleteMember(m)} hitSlop={8}>
                   <Ionicons name="close" size={16} color={FIN.faint} />
                 </TouchableOpacity>
               </View>
@@ -190,7 +212,7 @@ export default function ChittiDetail() {
                   <View style={{ flex: 1 }}><Text style={s.formLabel}>Commission</Text><Field value={commission} onChangeText={setCommission} placeholder="₹ 0" keyboardType="numeric" /></View>
                 </View>
                 <Text style={s.dividendHint}>Dividend / member ≈ {formatINR(previewDividend())}</Text>
-                <View style={{ marginTop: 10 }}><Btn label="Record Auction" icon="hammer-outline" onPress={submitAuction} wide /></View>
+                <View style={{ marginTop: 10 }}><Btn label="Record Auction" icon="hammer-outline" onPress={submitAuction} wide disabled={busy} /></View>
               </View>
             )}
 
@@ -203,7 +225,7 @@ export default function ChittiDetail() {
                   <Text style={s.aSub}>Bid {formatINR(a.winning_bid)} · Commission {formatINR(a.commission)}</Text>
                   <Text style={s.aDiv}>Dividend/member {formatINR(a.dividend)}</Text>
                 </View>
-                <TouchableOpacity onPress={() => deleteAuction(a.id).then(reload)} hitSlop={8}><Ionicons name="close" size={16} color={FIN.faint} /></TouchableOpacity>
+                <TouchableOpacity onPress={() => onDeleteAuction(a)} hitSlop={8}><Ionicons name="close" size={16} color={FIN.faint} /></TouchableOpacity>
               </View>
             ))}
           </>

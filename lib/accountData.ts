@@ -47,6 +47,41 @@ const SECURE_ACCOUNT_KEYS = [
 
 const quiet = async (fn: () => any) => { try { await fn(); } catch {} };
 
+// Folders the capture / pick / edit / print libraries leave their output in,
+// under the cache directory. All of it is the signed-in person's own media.
+const CACHE_OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
+
+/**
+ * Remove the previous account's readable media from the cache directory:
+ * decrypted copies of received photos, videos and files (dec_*), viewer and
+ * share copies, interrupted uploads, and camera / picker / editor output.
+ * Sign-out used to leave all of it on disk. Everything here is re-creatable.
+ * Library-owned folders we don't recognise are left alone (deleting a disk
+ * cache out from under a running library is not safe); the image library's own
+ * cache is emptied through its API instead.
+ */
+async function purgeCacheFiles(): Promise<void> {
+  const dir = (FileSystem as any).cacheDirectory as string | null;
+  if (dir) {
+    let names: string[] = [];
+    try { names = await FileSystem.readDirectoryAsync(dir); } catch {}
+    for (const name of names) {
+      await quiet(async () => {
+        const uri = dir + name;
+        const info = await FileSystem.getInfoAsync(uri);
+        if (!info.exists) return;
+        if (info.isDirectory && !CACHE_OUTPUT_DIRS.test(name)) return;
+        await FileSystem.deleteAsync(uri, { idempotent: true });
+      });
+    }
+  }
+  await quiet(async () => {
+    const { Image } = require('expo-image');
+    await Image.clearMemoryCache();
+    await Image.clearDiskCache();
+  });
+}
+
 /** Stop everything still acting for the signed-in account. Needs no network. */
 export async function quiesceAccount(): Promise<void> {
   // Location: family sharing and the location lock run as OS background tasks
@@ -117,6 +152,7 @@ export async function purgeAccountData(): Promise<void> {
       await quiet(() => FileSystem.deleteAsync(doc + dir, { idempotent: true }));
     }
   }
+  await purgeCacheFiles();
 
   // Key-value stores.
   await quiet(async () => {

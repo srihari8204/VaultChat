@@ -12,6 +12,7 @@
 //   * edit an existing place (rename / re-radius) instead of delete-and-redo.
 //   * any radius, not just the three hardcoded presets.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useEffect, useState } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ActivityIndicator,
@@ -109,7 +110,7 @@ export default function FamilyPlacesScreen() {
       await persist([g, ...places]);
       setName(''); setWhere('');
     } catch (e: any) {
-      Alert.alert('Could not add place', e?.message ?? 'Try again.');
+      Alert.alert('Could not add place', friendlyError(e, 'Try again.'));
     } finally { setBusy(false); }
   };
 

@@ -17,15 +17,63 @@ import {
   Text,
   TouchableOpacity,
   View,
+  type StyleProp,
+  type TextStyle,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import {
+  ensureChatKnown,
+  hydrateMessages,
   listBookmarks,
+  looksEncrypted,
   removeBookmark,
   type BookmarkRow,
 } from '../lib/chatService';
 import { readCache, writeCache } from '../lib/localCache';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
+
+type BookmarkedMessage = NonNullable<BookmarkRow['message']>;
+
+// Types whose content is text meant to be read. (Media content is the envelope
+// that carries the per-file key, so it is never printed — the type is shown.)
+const TEXTUAL = new Set<string>(['text', 'sticker', 'poll']);
+
+// The server only holds message text as an E2EE envelope, so each row opens its
+// own text the way a chat bubble does: hydrateMessages, which reads this
+// device's plaintext cache first. What can't be opened here is shown as
+// "Encrypted message" — the envelope itself is never printed. The decrypted
+// text stays in memory; the 'bookmarks' screen cache keeps the server rows
+// because it is not encrypted at rest.
+function BookmarkPreview({ m, style }: { m: BookmarkedMessage; style: StyleProp<TextStyle> }) {
+  const sealed = TEXTUAL.has(m.type) && looksEncrypted(m.content);
+  // undefined = still opening, null = can't be opened on this device.
+  const [text, setText] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    if (!sealed) return;
+    let cancel = false;
+    (async () => {
+      let out: string | null = null;
+      try {
+        // A group envelope only opens once the chat is known to be a group.
+        if (m.chatType === 'group') await ensureChatKnown(m.chatId);
+        const [h] = await hydrateMessages(m.chatId, [m as any]);
+        if (h?.content && !looksEncrypted(h.content)) out = h.content;
+      } catch { /* stays null */ }
+      if (!cancel) setText(out);
+    })();
+    return () => { cancel = true; };
+    // Keyed on the message, not the row object: a refresh hands every row a new
+    // object, and the text only needs reopening when the message itself changed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sealed, m.id, m.chatId, m.content]);
+
+  let shown: string;
+  if (sealed) shown = text === undefined ? '…' : (text ?? 'Encrypted message');
+  else shown = (!looksEncrypted(m.content) && m.content) || typeLabel(m.type);
+  return <Text style={style} numberOfLines={2}>{shown}</Text>;
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -39,7 +87,7 @@ export default function BookmarksScreen() {
   const [rows,       setRows]       = useState<BookmarkRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error,      setError]      = useState<string | null>(null);
+  const [error,      setError]      = useState<unknown>(null);
 
   const load = useCallback(async () => {
     // Local-first: paint cached bookmarks instantly, then fetch fresh.
@@ -51,8 +99,9 @@ export default function BookmarksScreen() {
       writeCache('bookmarks', fresh);
       setError(null);
     } catch (e: any) {
-      // Keep cached rows for offline read; only surface if nothing painted.
-      if (!cached) setError(e?.message ?? 'Failed to load bookmarks');
+      // Cached rows stay readable offline; the error is shown only when the
+      // list is empty (see render), where it replaces "No bookmarks yet".
+      setError(e);
     }
   }, []);
 
@@ -89,7 +138,7 @@ export default function BookmarksScreen() {
                 return next;
               });
             } catch (e: any) {
-              Alert.alert('Failed', e?.message ?? 'Try again');
+              Alert.alert('Failed', friendlyError(e, 'Couldn’t remove this bookmark.'));
             }
           }
         },
@@ -110,9 +159,15 @@ export default function BookmarksScreen() {
         <Text style={S.title}>Bookmarks</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
-
-      {rows.length === 0 ? (
+      {rows.length === 0 && error != null ? (
+        <LoadError
+          error={error}
+          fallback="Couldn't load your bookmarks."
+          onRetry={onRefresh}
+          retrying={refreshing}
+          style={{ flex: 1 }}
+        />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No bookmarks yet</Text>
           <Text style={S.emptySub}>
@@ -140,13 +195,13 @@ export default function BookmarksScreen() {
                     || (b.message?.chatType === 'group' ? 'Group' : 'Direct chat')
                     || '(deleted chat)'}
                 </Text>
-                <Text style={S.rowContent} numberOfLines={2}>
-                  {b.message
-                    ? b.message.deletedAt
-                      ? '(message deleted by sender)'
-                      : (b.message.content || typeLabel(b.message.type))
-                    : '(message no longer available)'}
-                </Text>
+                {b.message && !b.message.deletedAt ? (
+                  <BookmarkPreview m={b.message} style={S.rowContent} />
+                ) : (
+                  <Text style={S.rowContent} numberOfLines={2}>
+                    {b.message ? '(message deleted by sender)' : '(message no longer available)'}
+                  </Text>
+                )}
                 <Text style={S.rowWhen}>Saved {formatAgo(b.createdAt)}</Text>
               </View>
             </TouchableOpacity>
@@ -164,6 +219,7 @@ function typeLabel(t: string): string {
     case 'audio':   return '🎙️ Voice message';
     case 'file':    return '📎 File';
     case 'sticker': return '🎨 Sticker';
+    case 'location': return '📍 Location';
     default:        return '(no text)';
   }
 }
@@ -189,7 +245,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backTxt:      { color: c.text, fontSize: 26, fontWeight: '600' },
   title:        { color: c.text, fontSize: 22, fontWeight: '800' },
 
-  errorTxt:     { color: c.danger, paddingHorizontal: 16, paddingVertical: 8, fontSize: 12 },
   emptyTitle:   { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 8, textAlign: 'center' },
   emptySub:     { color: c.textDim, fontSize: 13, lineHeight: 18, textAlign: 'center' },
 

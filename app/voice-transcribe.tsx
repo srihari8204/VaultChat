@@ -9,6 +9,7 @@
 // like Whisper/Google Speech — that's a separate, key-gated integration. This
 // screen does real live dictation, which the on-device recognizer supports.)
 
+import { friendlyError } from '../lib/friendlyError';
 import { BRAND_ACCENT } from '../constants/theme';
 import React, { useState, useEffect, useRef, useCallback , useMemo} from 'react';
 import {
@@ -48,7 +49,7 @@ export default function VoiceTranscribeScreen() {
     Voice.onSpeechPartialResults = (e: SpeechResultsEvent) => setPartial(e.value?.[0] ?? '');
     Voice.onSpeechError = (e: SpeechErrorEvent) => {
       setListening(false);
-      const msg = e.error?.message || 'Speech recognition error';
+      const msg = friendlyError(e.error, 'Speech recognition error');
       if (!/No speech|1110|recognizer is busy/i.test(msg)) Alert.alert('Voice', msg);
     };
     return () => { Voice.destroy().then(() => Voice.removeAllListeners()).catch(() => {}); };
@@ -60,7 +61,7 @@ export default function VoiceTranscribeScreen() {
       setPartial('');
       await Voice.start('en-US');
     } catch (e: any) {
-      Alert.alert('Cannot start', e?.message ?? 'Speech recognition unavailable on this device/build.');
+      Alert.alert('Cannot start', friendlyError(e, 'Speech recognition unavailable on this device/build.'));
     }
   }, [text]);
 
@@ -77,7 +78,7 @@ export default function VoiceTranscribeScreen() {
       await sendMessage(chatId, body, 'text');
       router.back();
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not send');
+      Alert.alert('Error', friendlyError(e, 'Could not send'));
     } finally {
       setSending(false);
     }

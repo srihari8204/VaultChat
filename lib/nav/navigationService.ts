@@ -162,7 +162,11 @@ export async function startNavigation(o: StartNavOpts): Promise<void> {
   if (perm.status !== 'granted') throw new Error('Location permission is required for navigation.');
 
   opts = o; dest = o.to;
-  const from = o.from ?? (await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })).coords;
+  // A GPS fix can take forever indoors; don't leave "Starting…" up with it.
+  const from = o.from ?? (await Promise.race([
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+    new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Couldn't get your location. Check that location is on and try again.")), 12000)),
+  ])).coords;
   const fromLL: LatLng = 'lat' in (from as any) ? (from as LatLng) : { lat: (from as any).latitude, lng: (from as any).longitude };
   route = await fetchRoute(fromLL, o.to, o.costing ?? 'auto');
   maneuverIdx = 0; timeline = null; last = null;

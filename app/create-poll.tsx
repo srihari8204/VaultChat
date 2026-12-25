@@ -22,9 +22,11 @@ import {
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { createPoll } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
 
 const MIN_OPTIONS = 2;
-const MAX_OPTIONS = 12;
+// The server rejects a poll with more than 10 options.
+const MAX_OPTIONS = 10;
 
 function useS() {
   const { colors } = useTheme();
@@ -71,7 +73,7 @@ export default function CreatePollScreen() {
       await createPoll(chatId, q, cleaned, allowMultiple);
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not send poll', e?.message ?? 'Try again');
+      Alert.alert('Could not send poll', friendlyError(e, 'Couldn’t send this poll.'));
     } finally {
       setPosting(false);
     }

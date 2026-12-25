@@ -4,16 +4,14 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useRef, useState } from 'react';
-import { Alert, Animated, Easing, Modal, ScrollView, StyleSheet, Switch, Text, TextInput, TouchableOpacity, View } from 'react-native';
-import { DestructionLog, ShieldStatus, executeMemoryShield, loadDestructionLogs, loadShieldStatus, reasonLabels, saveShieldStatus } from '../constants/memoryShield';
+import { Alert, Animated, Easing, Modal, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { DestructionLog, executeMemoryShield, loadDestructionLogs, reasonLabels } from '../constants/memoryShield';
 
 function MemoryShieldScreenContent() {
   const router = useRouter();
-  const [status, setStatus] = useState<ShieldStatus | null>(null);
   const [logs, setLogs] = useState<DestructionLog[]>([]);
   const [showNuclear, setShowNuclear] = useState(false);
-  const [showPanicSetup, setShowPanicSetup] = useState(false);
-  const [panicInput, setPanicInput] = useState('');
   const [confirmText, setConfirmText] = useState('');
   const [destroying, setDestroying] = useState(false);
   const [destroyed, setDestroyed] = useState(false);
@@ -38,16 +36,7 @@ function MemoryShieldScreenContent() {
   }, [fadeIn, pulseRed, shieldAnim]);
 
   const load = async () => {
-    const s = await loadShieldStatus();
-    const l = await loadDestructionLogs();
-    setStatus(s); setLogs(l);
-  };
-
-  const updateStatus = async (updates: Partial<ShieldStatus>) => {
-    if (!status) return;
-    const updated = { ...status, ...updates };
-    setStatus(updated);
-    await saveShieldStatus(updated);
+    setLogs(await loadDestructionLogs());
   };
 
   const startCountdown = () => {
@@ -132,10 +121,10 @@ function MemoryShieldScreenContent() {
               <Animated.View style={[S.shieldRing, { transform: [{ rotate: rotateStr }] }]} />
               <Text style={{ fontSize: 70, marginBottom: 8 }}>💀</Text>
               <Text style={{ color: '#EF4444', fontSize: 20, fontWeight: '900', letterSpacing: 2 }}>MEMORYSHIELD</Text>
-              <Text style={{ color: '#FCA5A5', fontSize: 11, marginTop: 4 }}>Armed and ready</Text>
+              <Text style={{ color: '#FCA5A5', fontSize: 11, marginTop: 4 }}>Runs only when you trigger it below</Text>
               <View style={S.statusRow}>
                 <View style={[S.statusDot, { backgroundColor: '#22C55E' }]} />
-                <Text style={{ color: '#22C55E', fontSize: 12, fontWeight: '700' }}>SHIELD ACTIVE</Text>
+                <Text style={{ color: '#22C55E', fontSize: 12, fontWeight: '700' }}>READY</Text>
               </View>
             </LinearGradient>
           </Animated.View>
@@ -151,53 +140,9 @@ function MemoryShieldScreenContent() {
             </LinearGradient>
           </TouchableOpacity>
 
-          {status && (
-            <View style={S.settingsCard}>
-              <Text style={S.settingsTitle}>Shield Settings</Text>
-              <View style={S.settingRow}>
-                <View style={{ flex: 1 }}>
-                  <Text style={S.settingLabel}>Auto-Destruct Timer</Text>
-                  <Text style={S.settingDesc}>Destroy if app unused</Text>
-                </View>
-                <Switch value={status.autoDestructEnabled} onValueChange={v => updateStatus({ autoDestructEnabled: v })} trackColor={{ false: '#1D2D44', true: '#EF4444' }} thumbColor={status.autoDestructEnabled ? '#fff' : '#3D5A7A'} />
-              </View>
-              {status.autoDestructEnabled && (
-                <View style={S.timerRow}>
-                  {[15, 30, 60, 120, 240].map(mins => (
-                    <TouchableOpacity key={mins} onPress={() => updateStatus({ autoDestructMinutes: mins })} style={[S.timerChip, { backgroundColor: status.autoDestructMinutes === mins ? '#EF4444' : '#060E22', borderColor: status.autoDestructMinutes === mins ? '#EF4444' : '#0D1E3A' }]}>
-                      <Text style={{ color: status.autoDestructMinutes === mins ? '#fff' : '#3D5A7A', fontSize: 12, fontWeight: '700' }}>{mins < 60 ? (mins + 'm') : (mins / 60 + 'h')}</Text>
-                    </TouchableOpacity>
-                  ))}
-                </View>
-              )}
-              <View style={[S.settingRow, { marginTop: 12 }]}>
-                <View style={{ flex: 1 }}>
-                  <Text style={S.settingLabel}>Panic Word</Text>
-                  <Text style={S.settingDesc}>Type to trigger shield instantly</Text>
-                </View>
-                <Switch value={status.panicWordEnabled} onValueChange={v => { updateStatus({ panicWordEnabled: v }); if (v) setShowPanicSetup(true); }} trackColor={{ false: '#1D2D44', true: '#EF4444' }} thumbColor={status.panicWordEnabled ? '#fff' : '#3D5A7A'} />
-              </View>
-              {status.panicWordEnabled && status.panicWord && (
-                <View style={{ backgroundColor: '#060E22', borderRadius: 10, padding: 10, marginTop: 8 }}>
-                  <Text style={{ color: '#EF4444', fontSize: 14, fontWeight: '700' }}>{'*'.repeat(status.panicWord.length)}</Text>
-                </View>
-              )}
-              <View style={[S.settingRow, { marginTop: 12 }]}>
-                <View style={{ flex: 1 }}>
-                  <Text style={S.settingLabel}>Failed Login Limit</Text>
-                  <Text style={S.settingDesc}>Destroy after X failed face scans</Text>
-                </View>
-              </View>
-              <View style={S.timerRow}>
-                {[3, 5, 10].map(n => (
-                  <TouchableOpacity key={n} onPress={() => updateStatus({ failedLoginLimit: n })} style={[S.timerChip, { backgroundColor: status.failedLoginLimit === n ? '#EF4444' : '#060E22', borderColor: status.failedLoginLimit === n ? '#EF4444' : '#0D1E3A' }]}>
-                    <Text style={{ color: status.failedLoginLimit === n ? '#fff' : '#3D5A7A', fontSize: 12, fontWeight: '700' }}>{n + ' fails'}</Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            </View>
-          )}
-
+          {/* The auto-destruct timer, panic word and failed-login limit that used
+              to be here only saved a value: nothing in the app ever read it, so
+              none of them could trigger. The manual trigger above is the real one. */}
           <View style={S.destroyCard}>
             <Text style={S.settingsTitle}>What Gets Destroyed</Text>
             {[
@@ -239,8 +184,8 @@ function MemoryShieldScreenContent() {
         </ScrollView>
       </Animated.View>
 
-      <Modal visible={showNuclear} transparent animationType="fade">
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.95)', justifyContent: 'center', padding: 24 }}>
+      <Modal visible={showNuclear} transparent animationType="fade" onRequestClose={cancelCountdown}>
+        <KeyboardAvoid style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.95)', justifyContent: 'center', padding: 24 }}>
           <LinearGradient colors={['#1a0000', '#2d0606']} style={{ borderRadius: 24, padding: 24, borderWidth: 2, borderColor: '#EF4444' }}>
             <Text style={{ fontSize: 50, textAlign: 'center', marginBottom: 12 }}>☢️</Text>
             <Text style={{ color: '#EF4444', fontSize: 20, fontWeight: '900', textAlign: 'center', marginBottom: 4 }}>MEMORYSHIELD TRIGGER</Text>
@@ -268,26 +213,9 @@ function MemoryShieldScreenContent() {
               </View>
             )}
           </LinearGradient>
-        </View>
+        </KeyboardAvoid>
       </Modal>
 
-      <Modal visible={showPanicSetup} transparent animationType="slide">
-        <View style={{ flex: 1, backgroundColor: 'rgba(0,0,0,0.92)', justifyContent: 'flex-end' }}>
-          <LinearGradient colors={['#0A1628', '#0D1E3A']} style={{ borderTopLeftRadius: 28, borderTopRightRadius: 28, padding: 24, paddingBottom: 44 }}>
-            <Text style={{ color: '#fff', fontSize: 20, fontWeight: '900', marginBottom: 4 }}>Set Panic Word</Text>
-            <Text style={{ color: '#3D5A7A', fontSize: 13, marginBottom: 20, lineHeight: 20 }}>Choose a secret word. Typing it anywhere will trigger MemoryShield instantly.</Text>
-            <TextInput value={panicInput} onChangeText={setPanicInput} placeholder="e.g. DANGER, HELP, SHIELD" placeholderTextColor="#1D2D44" style={{ backgroundColor: '#060E22', borderRadius: 12, padding: 14, color: '#EF4444', fontSize: 16, fontWeight: '900', borderWidth: 1.5, borderColor: '#7F1D1D', marginBottom: 20, textAlign: 'center', letterSpacing: 2 }} autoCapitalize="characters" />
-            <TouchableOpacity disabled={panicInput.length < 3} style={{ opacity: panicInput.length >= 3 ? 1 : 0.4 }} onPress={async () => { await updateStatus({ panicWord: panicInput, panicWordEnabled: true }); setShowPanicSetup(false); setPanicInput(''); Alert.alert('Panic Word Set', panicInput + ' will now trigger MemoryShield instantly.'); }}>
-              <LinearGradient colors={['#7F1D1D', '#EF4444']} style={{ borderRadius: 16, paddingVertical: 14, alignItems: 'center', marginBottom: 12 }}>
-                <Text style={{ color: '#fff', fontSize: 15, fontWeight: '900' }}>Set Panic Word</Text>
-              </LinearGradient>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => { setShowPanicSetup(false); updateStatus({ panicWordEnabled: false }); }} style={{ alignItems: 'center', paddingVertical: 10 }}>
-              <Text style={{ color: '#3D5A7A', fontSize: 14 }}>Cancel</Text>
-            </TouchableOpacity>
-          </LinearGradient>
-        </View>
-      </Modal>
     </LinearGradient>
   );
 }
@@ -303,13 +231,7 @@ const S = StyleSheet.create({
   statusRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 12, backgroundColor: '#052E16', borderRadius: 20, paddingHorizontal: 14, paddingVertical: 6 },
   statusDot: { width: 8, height: 8, borderRadius: 4 },
   nuclearBtn: { borderRadius: 18, padding: 18, flexDirection: 'row', alignItems: 'center' },
-  settingsCard: { backgroundColor: '#0A1628', borderRadius: 18, padding: 16, marginBottom: 14, borderWidth: 1, borderColor: '#0D1E3A' },
   settingsTitle: { color: '#fff', fontSize: 14, fontWeight: '800', marginBottom: 14 },
-  settingRow: { flexDirection: 'row', alignItems: 'center' },
-  settingLabel: { color: '#fff', fontSize: 13, fontWeight: '700' },
-  settingDesc: { color: '#3D5A7A', fontSize: 11, marginTop: 2 },
-  timerRow: { flexDirection: 'row', gap: 8, marginTop: 10, flexWrap: 'wrap' },
-  timerChip: { borderRadius: 10, paddingHorizontal: 14, paddingVertical: 8, borderWidth: 1.5 },
   destroyCard: { backgroundColor: '#0A1628', borderRadius: 18, padding: 16, marginBottom: 14, borderWidth: 1, borderColor: '#7F1D1D' },
   destroyRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: '#0D1E3A', gap: 8 },
   logsCard: { backgroundColor: '#0A1628', borderRadius: 18, padding: 16, marginBottom: 14, borderWidth: 1, borderColor: '#0D1E3A' },

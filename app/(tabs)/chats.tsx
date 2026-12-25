@@ -17,6 +17,8 @@ import { type Palette, brandAlpha } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
 import { Avatar } from '../../components/ui';
 import { getAccessToken } from '../../lib/api';
+import { friendlyError } from '../../lib/friendlyError';
+import { LoadError } from '../../components/ui/LoadError';
 import {
   archiveChat, attachmentUrl, listChats, listStoriesFeed, muteChat, pinChat, setHidden,
   type ChatSummary,
@@ -50,17 +52,6 @@ const FOLDERS: { id: FolderId; label: string }[] = [
 // reuses the previous object for any chat whose fields are unchanged, so the
 // memoized rows skip re-render; it also reuses the array identity when the list
 // is positionally identical, so the SectionList itself doesn't churn.
-// Errors reach this screen as whatever the network layer threw — often a bare
-// machine code such as "timeout" or "not_found". Never show those raw.
-function friendlyError(e: any, fallback: string): string {
-  const m = String(e?.message ?? '').trim();
-  if (!m) return fallback;
-  if (/time(d)?\s?out|abort/i.test(m)) return "Can't reach VaultChat right now. Showing your saved chats — pull down to retry.";
-  if (/network request failed|failed to fetch|network error|offline|ENOTFOUND|ECONN/i.test(m)) return "You're offline. Showing your saved chats.";
-  if (!/\s/.test(m)) return fallback;          // single token = a code, not a sentence
-  return m;
-}
-
 function chatsShallowEqual(a: ChatSummary, b: ChatSummary): boolean {
   const ka = Object.keys(a) as (keyof ChatSummary)[];
   if (ka.length !== Object.keys(b).length) return false;
@@ -90,6 +81,7 @@ export default function ChatsScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [listFailed, setListFailed] = useState(false);   // the last list load failed (vs. a pin/mute error)
   const [refreshing, setRefreshing] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [folder, setFolder] = useState<FolderId>('all');
@@ -127,10 +119,12 @@ export default function ChatsScreen() {
         syncAllHistory(list.filter(c => !c.archived).map(c => c.id)).then(() => getLastMessagePerChat().then(setLastMsgs).catch(() => {})).catch(() => {});
       }
       setError(null);
+      setListFailed(false);
       // Publish total unread (non-archived) so the Chats tab can badge it.
       setUnreadTotal(list.reduce((n, c) => n + (c.archived ? 0 : (c.unreadCount > 0 ? 1 : 0)), 0));
     } catch (e: any) {
-      setError(friendlyError(e, 'Failed to load chats'));
+      setError(friendlyError(e, "Couldn't load your chats."));
+      setListFailed(true);
     }
   }, []);
 
@@ -399,7 +393,7 @@ export default function ChatsScreen() {
 
       <ConnectionBanner />
 
-      {error && <View style={S.errorBar}><Text style={S.errorTxt}>{error}</Text></View>}
+      {error && !(listFailed && chats.length === 0) && <View style={S.errorBar}><Text style={S.errorTxt}>{error}</Text></View>}
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={S.folderScroll} contentContainerStyle={S.folderRow}>
         {FOLDERS.map(f => {
@@ -418,7 +412,10 @@ export default function ChatsScreen() {
         })}
       </ScrollView>
 
-      {chats.length === 0 ? (
+      {chats.length === 0 && listFailed ? (
+        // Nothing saved and the load failed: that is not "No chats yet".
+        <LoadError style={{ flex: 1 }} error={error} fallback="Couldn't load your chats." onRetry={onRefresh} retrying={refreshing} />
+      ) : chats.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No chats yet</Text>
           <Text style={S.emptySub}>Tap the button below to start one.</Text>
@@ -522,7 +519,7 @@ export default function ChatsScreen() {
                   )}
                   <TouchableOpacity style={S.avActionBtn} onPress={() => go(() => isDirect
                     ? router.push({ pathname: '/contact-info' as any, params: { chatId: av.id, peerUid, peerName: avTitle } })
-                    : router.push({ pathname: '/group-info' as any, params: { chatId: av.id } }))}>
+                    : router.push({ pathname: '/group-info' as any, params: { id: av.id } }))}>
                     <Ionicons name="information-circle" size={22} color={colors.primary} /><Text style={S.avActionTxt}>Info</Text>
                   </TouchableOpacity>
                 </View>

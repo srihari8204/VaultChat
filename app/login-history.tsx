@@ -24,6 +24,8 @@ import {
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   listSessions,
   revokeAllOtherSessions,
@@ -45,20 +47,17 @@ export default function LoginHistoryScreen() {
   const [rows,       setRows]       = useState<SessionRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error,      setError]      = useState<string | null>(null);
+  const [loadError,  setLoadError]  = useState<unknown>(null);
 
   const fetchAll = useCallback(async () => {
     try {
       const list = await listSessions();
       setRows(list);
-      setError(null);
+      setLoadError(null);
       writeCache(CACHE_KEY, list);
-    } catch (e: any) {
-      // Keep cached rows if we have them; only surface the error on a cold load.
-      setRows(prev => {
-        if (prev.length === 0) setError(e?.message ?? 'Failed to load sessions');
-        return prev;
-      });
+    } catch (e) {
+      // Keep the rows already on screen (cached or from the last load).
+      setLoadError(e);
     }
   }, []);
 
@@ -89,7 +88,7 @@ export default function LoginHistoryScreen() {
               await revokeSession(row.id);
               setRows(prev => prev.filter(r => r.id !== row.id));
             } catch (e: any) {
-              Alert.alert('Could not revoke', e?.message ?? 'Try again');
+              Alert.alert('Could not revoke', friendlyError(e, "Couldn't sign that device out. Please try again."));
             }
           }
         },
@@ -109,7 +108,7 @@ export default function LoginHistoryScreen() {
               Alert.alert('Done', `${r.revoked} device(s) signed out.`);
               await fetchAll();
             } catch (e: any) {
-              Alert.alert('Failed', e?.message ?? 'Try again');
+              Alert.alert('Failed', friendlyError(e, "Couldn't sign the other devices out. Please try again."));
             }
           }
         },
@@ -136,8 +135,14 @@ export default function LoginHistoryScreen() {
         <Text style={S.title}>Active devices</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {loadError != null && rows.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your devices." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
+      {/* No rows and a failed load: "0 signed-in devices" would be a false statement. */}
+      {loadError != null && rows.length === 0 ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your signed-in devices." onRetry={onRefresh} retrying={refreshing} />
+      ) : (
       <FlatList
         data={rows}
         keyExtractor={(r) => r.id}
@@ -178,6 +183,7 @@ export default function LoginHistoryScreen() {
           ) : null
         }
       />
+      )}
     </View>
   );
 }

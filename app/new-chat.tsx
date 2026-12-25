@@ -4,7 +4,7 @@
 // and a footer row. Full address-book discovery stays on /contacts.
 
 import { useRouter } from 'expo-router';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, FlatList,
   StyleSheet, Text, TextInput, TouchableOpacity, View,
@@ -16,6 +16,8 @@ import { Avatar } from '../components/ui';
 import { PhoneField, toE164 } from '../components/auth/PhoneField';
 import { createDirectChat, listChats, attachmentUrl, type ChatSummary } from '../lib/chatService';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 type Contact = { chatId: string; userId: string; name: string; photoURL: string | null; online: boolean };
@@ -29,6 +31,7 @@ export default function NewChatScreen() {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [loadingList, setLoadingList] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   // "New contact" inline add
   const [addOpen, setAddOpen] = useState(false);
@@ -37,27 +40,34 @@ export default function NewChatScreen() {
   const [adding, setAdding] = useState(false);
   const e164 = toE164(dialCode, national);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      try {
-        const [list, tok] = await Promise.all([listChats(), getAccessToken()]);
-        if (cancel) return;
-        setAuthHeader(tok ? `Bearer ${tok}` : null);
-        const seen = new Set<string>();
-        const out: Contact[] = [];
-        for (const c of list as ChatSummary[]) {
-          if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
-            seen.add(c.peerUserId);
-            out.push({ chatId: c.id, userId: c.peerUserId, name: c.peerName || 'VaultChat user', photoURL: c.peerPhotoURL ?? null, online: !!c.peerOnline });
-          }
+  const cancelled = useRef(false);
+  const load = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const [list, tok] = await Promise.all([listChats(), getAccessToken()]);
+      if (cancelled.current) return;
+      setAuthHeader(tok ? `Bearer ${tok}` : null);
+      const seen = new Set<string>();
+      const out: Contact[] = [];
+      for (const c of list as ChatSummary[]) {
+        if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
+          seen.add(c.peerUserId);
+          out.push({ chatId: c.id, userId: c.peerUserId, name: c.peerName || 'VaultChat user', photoURL: c.peerPhotoURL ?? null, online: !!c.peerOnline });
         }
-        out.sort((a, b) => a.name.localeCompare(b.name));
-        setContacts(out);
-      } catch {} finally { if (!cancel) setLoadingList(false); }
-    })();
-    return () => { cancel = true; };
+      }
+      out.sort((a, b) => a.name.localeCompare(b.name));
+      setContacts(out);
+      setLoadError(null);
+    } catch (e) {
+      if (!cancelled.current) setLoadError(e);
+    } finally { if (!cancelled.current) setLoadingList(false); }
   }, []);
+
+  useEffect(() => {
+    cancelled.current = false;
+    load();
+    return () => { cancelled.current = true; };
+  }, [load]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -71,7 +81,7 @@ export default function NewChatScreen() {
       const res = await createDirectChat({ phone: e164 });
       router.replace({ pathname: '/chat', params: { id: res.id } } as any);
     } catch (e: any) {
-      Alert.alert('Could not start chat', e?.message ?? 'The number may not be on VaultChat yet.');
+      Alert.alert('Could not start chat', friendlyError(e, 'The number may not be on VaultChat yet.'));
     } finally { setAdding(false); }
   };
 
@@ -145,6 +155,7 @@ export default function NewChatScreen() {
         )}
         ListEmptyComponent={
           loadingList ? <ActivityIndicator color={colors.primary} style={{ marginTop: 24 }} />
+          : loadError != null ? <LoadError error={loadError} fallback="Couldn't load your contacts." onRetry={load} retrying={loadingList} />
           : <Text style={S.empty}>{searching ? 'No contacts found' : 'No contacts yet — add one above or find from your address book.'}</Text>
         }
       />

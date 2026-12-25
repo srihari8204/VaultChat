@@ -7,27 +7,15 @@ import { FIN } from '../../constants/financeTheme';
 import { FinHeader, Segment, StatTile, Card, RowLine, Btn } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { inrShort, fmtDate } from '../../utils/financeFormat';
-import { formatINR, round2, simpleInterest } from '../../utils/interest';
-import { periodRateToAnnualPct } from '../../utils/finance';
-import { listLedger, type LedgerEntry } from '../../db/ledger';
+import { formatINR } from '../../utils/interest';
+import { listLedger, listLedgerUpdatesForUser } from '../../db/ledger';
 import { listGroups } from '../../db/chitti';
+import { ledgerStatus, periodRange, summarize, type LedgerSummary, type ReportPeriod as Period } from '../../components/finance/calc';
 import { sharePdf, pdfDocument, kvTable, exportExcel } from '../../utils/financeIO';
+import { friendlyError } from '../../lib/friendlyError';
 
-type Period = 'month' | 'year' | 'all';
-
-interface Report {
-  lent: number; borrowed: number; earned: number; pending: number;
-  collections: number; active: number; overdue: number; completed: number; chitti: number;
-  ledgers: LedgerEntry[];
-}
-const ZERO: Report = { lent: 0, borrowed: 0, earned: 0, pending: 0, collections: 0, active: 0, overdue: 0, completed: 0, chitti: 0, ledgers: [] };
-
-function periodStart(p: Period): number {
-  const d = new Date();
-  if (p === 'month') return new Date(d.getFullYear(), d.getMonth(), 1).getTime();
-  if (p === 'year') return new Date(d.getFullYear(), 0, 1).getTime();
-  return 0;
-}
+interface Report extends LedgerSummary { chitti: number }
+const ZERO: Report = { lent: 0, borrowed: 0, earned: 0, pending: 0, collections: 0, outstanding: 0, active: 0, overdue: 0, completed: 0, chitti: 0, ledgers: [] };
 
 export default function Reports() {
   const me = useMe();
@@ -37,25 +25,9 @@ export default function Reports() {
   const reload = useCallback(() => {
     if (!me) return;
     (async () => {
-      const from = periodStart(period);
-      const [all, groups] = await Promise.all([listLedger(me.id), listGroups(me.id)]);
-      const ledgers = all.filter(l => l.created_at >= from);
-      const acc: Report = { ...ZERO, ledgers };
-      for (const l of ledgers) {
-        const annual = periodRateToAnnualPct(l.rate, l.rate_mode, l.period);
-        const years = l.end_date ? Math.max(0, (l.end_date - l.start_date) / 31536000000) : 1;
-        const interest = round2(simpleInterest(l.principal, annual, years).interest);
-        if (l.direction === 'lend') {
-          acc.lent += l.principal;
-          if (l.status === 'completed') acc.earned += interest; else acc.pending += interest;
-          acc.collections += l.principal - l.remaining;
-        } else acc.borrowed += l.principal;
-        if (l.status === 'running') acc.active += 1;
-        if (l.status === 'overdue') acc.overdue += 1;
-        if (l.status === 'completed') acc.completed += 1;
-      }
-      acc.chitti = groups.filter(g => g.status === 'active').length;
-      setR(acc);
+      const { from, to } = periodRange(period);
+      const [all, groups, updates] = await Promise.all([listLedger(me.id), listGroups(me.id), listLedgerUpdatesForUser(me.id)]);
+      setR({ ...summarize(all, updates, from, to), chitti: groups.filter(g => g.status === 'active').length });
     })();
   }, [me, period]);
   useFocusEffect(reload);
@@ -68,7 +40,7 @@ export default function Reports() {
     { k: 'Interest earned', v: formatINR(r.earned) },
     { k: 'Interest pending', v: formatINR(r.pending) },
     { k: 'Collections received', v: formatINR(r.collections) },
-    { k: 'Outstanding', v: formatINR(r.lent - r.collections), tot: true },
+    { k: 'Outstanding', v: formatINR(r.outstanding), tot: true },
     { k: 'Active loans', v: String(r.active) },
     { k: 'Overdue loans', v: String(r.overdue) },
     { k: 'Completed loans', v: String(r.completed) },
@@ -77,13 +49,13 @@ export default function Reports() {
 
   const onPdf = async () => {
     try { await sharePdf(pdfDocument(`Finance Report — ${label}`, kvTable(rows())), 'report'); }
-    catch (e: any) { Alert.alert('Export failed', e?.message ?? 'Try again'); }
+    catch (e) { Alert.alert('Export failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
   };
   const onExcel = async () => {
     const headers = ['Name', 'Direction', 'Principal', 'Remaining', 'Status', 'Rate', 'Period', 'Created'];
-    const data = r.ledgers.map(l => [l.name, l.direction, l.principal, l.remaining, l.status, l.rate, l.period, fmtDate(l.created_at)]);
+    const data = r.ledgers.map(l => [l.name, l.direction, l.principal, l.remaining, ledgerStatus(l), l.rate, l.period, fmtDate(l.created_at)]);
     try { await exportExcel(`vault-finance-${period}`, headers, data); }
-    catch (e: any) { Alert.alert('Export failed', e?.message ?? 'Try again'); }
+    catch (e) { Alert.alert('Export failed', friendlyError(e, "Couldn't create the spreadsheet. Please try again.")); }
   };
 
   return (
@@ -104,7 +76,7 @@ export default function Reports() {
 
         <Card style={{ marginTop: 16 }}>
           <RowLine k="Collections received" v={formatINR(r.collections)} />
-          <RowLine k="Outstanding" v={formatINR(r.lent - r.collections)} bold tone="warn" />
+          <RowLine k="Outstanding" v={formatINR(r.outstanding)} bold tone="warn" />
           <RowLine k="Active loans" v={String(r.active)} />
           <RowLine k="Overdue loans" v={String(r.overdue)} tone="bad" />
           <RowLine k="Completed loans" v={String(r.completed)} />

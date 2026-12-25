@@ -21,6 +21,8 @@ import { Shimmer } from '../components/vaultlens/Shimmer';
 import { getCatalog, previewUrl, uploadFace, deleteFaceData, type VLPack, type VLStyle } from '../lib/vaultlens/api';
 import { useQuota, refreshQuota, ensureListeners, startGeneration, getHistory, retryPending, type VLGen } from '../lib/vaultlens/store';
 import { getStrings } from '../lib/vaultlens/strings';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 const CONSENT_KEY = 'vaultlens.consent.v1';
 const FACE_KEY    = 'vaultlens.face.thumb';
@@ -34,6 +36,8 @@ export default function VaultLensHome() {
 
   const [tab, setTab] = useState<'create' | 'history'>('create');
   const [packs, setPacks] = useState<VLPack[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogErr, setCatalogErr] = useState<unknown>(null);
   const [activePack, setActivePack] = useState<string | null>(null);
   const [faceThumb, setFaceThumb] = useState<string | null>(null);
   const [consented, setConsented] = useState(false);
@@ -44,14 +48,23 @@ export default function VaultLensHome() {
   const [pendingStyle, setPendingStyle] = useState<VLStyle | null>(null); // style tapped before a face existed
 
   // ── boot ──────────────────────────────────────────────────────────
+  // The style grid shows placeholder tiles only while this is in flight; a
+  // failed (or empty) catalog shows a retry instead of shimmering forever.
+  const loadCatalog = useCallback(() => {
+    setCatalogLoading(true);
+    getCatalog()
+      .then((c) => { setPacks(c.packs); setActivePack(c.packs[0]?.id ?? null); setCatalogErr(null); })
+      .catch((e) => setCatalogErr(e ?? true))
+      .finally(() => setCatalogLoading(false));
+  }, []);
   useEffect(() => {
     ensureListeners();
     refreshQuota();
-    getCatalog().then((c) => { setPacks(c.packs); setActivePack(c.packs[0]?.id ?? null); }).catch(() => {});
+    loadCatalog();
     AsyncStorage.multiGet([CONSENT_KEY, FACE_KEY]).then(([[, c], [, f]]) => {
       setConsented(c === '1'); setFaceThumb(f || null);
-    });
-  }, []);
+    }).catch(() => {});
+  }, [loadCatalog]);
   useFocusEffect(useCallback(() => { retryPending(); if (tab === 'history') getHistory().then(setHistory); }, [tab]));
 
   const hasFace = !!faceThumb;
@@ -70,7 +83,7 @@ export default function VaultLensHome() {
       await AsyncStorage.setItem(FACE_KEY, m.uri);
       setFaceThumb(m.uri);
       return true;
-    } catch (e: any) { Alert.alert('Could not add photo', e?.message ?? 'Try again'); return false; }
+    } catch (e: any) { Alert.alert('Could not add photo', friendlyError(e, "Couldn't upload your photo.")); return false; }
     finally { setBusyFace(false); }
   }, []);
 
@@ -108,7 +121,7 @@ export default function VaultLensHome() {
       await AsyncStorage.multiRemove([FACE_KEY, CONSENT_KEY]);
       setFaceThumb(null); setConsented(false); setHistory([]);
       Alert.alert(t.title, t.deleted);
-    } catch (e: any) { Alert.alert(t.title, e?.message ?? 'Failed'); }
+    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't delete your photo data.")); }
   }, [t]);
 
   const pack = packs.find((p) => p.id === activePack);
@@ -180,7 +193,9 @@ export default function VaultLensHome() {
                 </TouchableOpacity>
               </Animated.View>
             ))}
-            {!pack && [0, 1, 2, 3].map((i) => <View key={i} style={s.tileWrap}><Shimmer width="100%" height={160} radius={RADIUS.lg} /></View>)}
+            {!pack && (catalogLoading
+              ? [0, 1, 2, 3].map((i) => <View key={i} style={s.tileWrap}><Shimmer width="100%" height={160} radius={RADIUS.lg} /></View>)
+              : <LoadError style={{ width: '100%' }} error={catalogErr} fallback="Couldn't load the styles." onRetry={loadCatalog} />)}
           </View>
         </ScrollView>
       ) : (

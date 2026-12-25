@@ -57,7 +57,10 @@ export default function CameraScreen() {
   }, []);
 
   const returnMedia = useCallback((uri: string, type: 'image' | 'video' | 'video-note') => {
-    router.replace({
+    // dismissTo pops back to the chat that opened the camera and hands it these
+    // params. router.replace swapped the camera for a NEW chat screen on top of
+    // the original one, so Back from the chat landed on a duplicate chat.
+    router.dismissTo({
       pathname: (returnTo || '/chat') as any,
       params: { chatId, peerUid, peerName, capturedUri: uri, capturedType: type, capturedViewOnce: viewOnce ? '1' : '0' },
     });

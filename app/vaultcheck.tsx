@@ -9,6 +9,7 @@
 // what was checked, what was NOT checked, and the limits of the answer — every
 // time, not only when the news is bad.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View, Text, ScrollView, StyleSheet, ActivityIndicator, TouchableOpacity, Share, Alert,
@@ -56,7 +57,7 @@ export default function VaultCheckScreen() {
         const r = await verifyMedia(local, kind);
         if (!cancelled) setReport(r);
       } catch (e: any) {
-        if (!cancelled) setError(e?.message || 'Verification failed');
+        if (!cancelled) setError(friendlyError(e, 'Verification failed'));
       }
     })();
     return () => { cancelled = true; };

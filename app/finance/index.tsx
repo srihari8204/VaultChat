@@ -9,11 +9,10 @@ import { FIN } from '../../constants/financeTheme';
 import { HeroCard, StatTile, QuickAction } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { inrShort } from '../../utils/financeFormat';
-import { listLedger } from '../../db/ledger';
+import { listLedger, listLedgerUpdatesForUser } from '../../db/ledger';
 import { listGroups } from '../../db/chitti';
 import { listReminders } from '../../db/reminders';
-import { round2 } from '../../utils/interest';
-import { periodRateToAnnualPct } from '../../utils/finance';
+import { ledgerStatus, periodRange, summarize } from '../../components/finance/calc';
 
 interface Totals {
   lent: number; borrowed: number; earned: number; pending: number;
@@ -31,20 +30,21 @@ export default function FinanceDashboard() {
   const reload = useCallback(() => {
     if (!me) return;
     (async () => {
-      const [ledgers, groups, reminders] = await Promise.all([
-        listLedger(me.id), listGroups(me.id), listReminders(me.id),
+      const [ledgers, groups, reminders, updates] = await Promise.all([
+        listLedger(me.id), listGroups(me.id), listReminders(me.id), listLedgerUpdatesForUser(me.id),
       ]);
       const acc = { ...ZERO };
       const todayStart = startOfDay(Date.now());
       const todayEnd = todayStart + 86400000;
+      // The hero is labelled "THIS MONTH": it totals only loans dated in the current calendar month.
+      const { from, to } = periodRange('month');
+      const m = summarize(ledgers, updates, from, to);
+      acc.lent = m.lent; acc.borrowed = m.borrowed; acc.earned = m.earned; acc.pending = m.pending;
+      // The tiles count every loan as it stands today.
       for (const l of ledgers) {
-        const annual = periodRateToAnnualPct(l.rate, l.rate_mode, l.period);
-        const years = l.end_date ? Math.max(0, (l.end_date - l.start_date) / 31536000000) : 1;
-        const interest = round2((l.principal * annual * years) / 100);
-        if (l.direction === 'lend') { acc.lent += l.principal; acc.earned += l.status === 'completed' ? interest : 0; acc.pending += l.status === 'completed' ? 0 : interest; }
-        else { acc.borrowed += l.principal; }
-        if (l.status === 'running') acc.active += 1;
-        if (l.status === 'overdue') acc.overdue += 1;
+        const status = ledgerStatus(l);
+        if (status === 'running') acc.active += 1;
+        if (status === 'overdue') acc.overdue += 1;
       }
       acc.chitti = groups.filter(g => g.status === 'active').length;
       acc.today = reminders.filter(r => r.status === 'active' && r.next_at >= todayStart && r.next_at < todayEnd).length;

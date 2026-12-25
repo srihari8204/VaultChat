@@ -93,24 +93,30 @@ export async function verifyEmailOtp(email: string, code: string): Promise<strin
   return r.emailTicket;
 }
 
-export async function lookupUser(email: string, phone: string): Promise<{ exists: boolean; userId?: string; conflict?: 'phone' | 'email' }> {
+// onboardingComplete === false: the account row exists but sign-up never
+// finished (no MPIN was set) — send the person through sign-up again; the
+// server resumes that account. Older servers omit the field.
+export async function lookupUser(email: string, phone: string): Promise<{ exists: boolean; userId?: string; onboardingComplete?: boolean; conflict?: 'phone' | 'email' }> {
   return api('/auth/lookup', { method: 'POST', json: { email, phone }, auth: false });
 }
 
 export async function initProfile(input: {
   email: string; phone: string; emailTicket: string;
   firstName: string; lastName: string; dob: string; status: string; profilePicUrl?: string | null;
-}): Promise<string> {
-  const r = await api<{ userId: string }>('/auth/profile/init', { method: 'POST', json: input, auth: false });
-  return r.userId;
+}): Promise<{ userId: string; onboardTicket: string | null }> {
+  const r = await api<{ userId: string; onboardTicket?: string }>('/auth/profile/init', { method: 'POST', json: input, auth: false });
+  return { userId: r.userId, onboardTicket: r.onboardTicket ?? null };
 }
 
-export async function saveSecurityQuestions(userId: string, answers: { questionCode: string; answer: string }[]): Promise<void> {
-  await api('/auth/security-questions/save', { method: 'POST', json: { userId, answers }, auth: false });
+// `onboardTicket` is the proof /auth/profile/init hands back that this caller
+// created the account; the server needs it for the two steps that finish
+// sign-up (null only against a server that predates it).
+export async function saveSecurityQuestions(userId: string, answers: { questionCode: string; answer: string }[], onboardTicket?: string | null): Promise<void> {
+  await api('/auth/security-questions/save', { method: 'POST', json: { userId, answers, ...(onboardTicket ? { onboardTicket } : {}) }, auth: false });
 }
 
-export async function setMpinRemote(userId: string, mpin: string): Promise<void> {
-  await api('/auth/mpin/set', { method: 'POST', json: { userId, mpin }, auth: false });
+export async function setMpinRemote(userId: string, mpin: string, onboardTicket?: string | null): Promise<void> {
+  await api('/auth/mpin/set', { method: 'POST', json: { userId, mpin, ...(onboardTicket ? { onboardTicket } : {}) }, auth: false });
 }
 
 // Verifies MPIN, stores the issued JWTs, returns nothing (caller routes to chats).

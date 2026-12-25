@@ -26,6 +26,15 @@ import { useTheme } from '../lib/theme';
 import { sendMessage } from '../lib/chatService';
 import { emit } from '../lib/socket';
 import { newLiveKey, encryptPosition } from '../lib/liveLocationCrypto';
+import { friendlyError } from '../lib/friendlyError';
+
+// A GPS fix can take forever (indoors, GPS off): give a fresh one 10 s, then
+// settle for the last known position. null = no position at all.
+async function currentPosition(accuracy: Location.Accuracy): Promise<Location.LocationObject | null> {
+  const fresh = Location.getCurrentPositionAsync({ accuracy }).catch(() => null);
+  const timeout = new Promise<null>(r => setTimeout(() => r(null), 10000));
+  return (await Promise.race([fresh, timeout])) ?? (await Location.getLastKnownPositionAsync().catch(() => null));
+}
 
 const DURATIONS = [
   { label: '15 minutes', seconds: 900 },
@@ -56,13 +65,14 @@ export default function LocationScreen() {
   const [address, setAddress] = useState('Getting your location…');
   const [loading, setLoading] = useState(true);
   const [permDenied, setPermDenied] = useState(false);
+  const [locFailed, setLocFailed] = useState(false);
   const [sending, setSending] = useState(false);
 
   const [selDuration, setSelDuration] = useState(0);
   const [live, setLive] = useState(false);
   const [timeLeft, setTimeLeft] = useState(0);
   const mountedRef = useRef(true);
-  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const watchRef = useRef<Location.LocationSubscription | null>(null);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -77,25 +87,32 @@ export default function LocationScreen() {
     }
   }, []);
 
-  useEffect(() => {
-    (async () => {
-      setLoading(true);
+  // Also the Retry action: asks for permission again and looks for a position.
+  const locate = useCallback(async () => {
+    setLoading(true);
+    setLocFailed(false);
+    try {
       const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') { setPermDenied(true); setLoading(false); return; }
-      try {
-        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        setLoc(pos);
-        reverseGeocode(pos.coords.latitude, pos.coords.longitude);
-      } catch {
-        Alert.alert('GPS error', 'Could not get your location. Check that GPS is enabled.');
-      } finally {
-        setLoading(false);
-      }
-    })();
+      if (!mountedRef.current) return;
+      if (status !== 'granted') { setPermDenied(true); return; }
+      setPermDenied(false);
+      const pos = await currentPosition(Location.Accuracy.Balanced);
+      if (!mountedRef.current) return;
+      if (!pos) { setLocFailed(true); return; }
+      setLoc(pos);
+      reverseGeocode(pos.coords.latitude, pos.coords.longitude);
+    } catch {
+      if (mountedRef.current) setLocFailed(true);
+    } finally {
+      if (mountedRef.current) setLoading(false);
+    }
+  }, [reverseGeocode]);
+
+  useEffect(() => {
+    locate();
     // Leaving this screen does NOT stop a live share — it runs in
     // lib/liveShareSession until its time is up or the user presses Stop.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [locate]);
 
   // Mirror the running share (if any) for this chat: state + countdown.
   useEffect(() => {
@@ -112,7 +129,7 @@ export default function LocationScreen() {
   }, [chatId]);
 
   const sendCurrent = useCallback(async () => {
-    if (!loc) { Alert.alert('Please wait', 'Still getting your location…'); return; }
+    if (!loc) { Alert.alert('Location unavailable', "We couldn't get your location yet. Tap Try again above."); return; }
     if (!chatId) { Alert.alert('No chat', 'Open this from a chat to share your location.'); return; }
     setSending(true);
     try {
@@ -122,7 +139,7 @@ export default function LocationScreen() {
       await sendMessage(chatId, payload, 'location');
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not send', e?.message ?? 'Try again');
+      Alert.alert('Could not send', friendlyError(e, "Couldn't send your location."));
     } finally {
       setSending(false);
     }
@@ -131,7 +148,7 @@ export default function LocationScreen() {
   const stopLive = useCallback(() => { stopLiveShare(); }, []);
 
   const startLive = useCallback(async () => {
-    if (!loc) { Alert.alert('Please wait', 'Still getting your location…'); return; }
+    if (!loc) { Alert.alert('Location unavailable', "We couldn't get your location yet. Tap Try again above."); return; }
     if (!chatId) { Alert.alert('No chat', 'Open this from a chat to share live location.'); return; }
     const other = getLiveShare();
     if (other && other.chatId !== chatId) {
@@ -150,7 +167,7 @@ export default function LocationScreen() {
         lat: loc.coords.latitude, lng: loc.coords.longitude, address, live: true, lk: liveKey, until,
       }), 'location');
     } catch (e: any) {
-      Alert.alert('Could not start', e?.message ?? 'Try again');
+      Alert.alert('Could not start', friendlyError(e, "Couldn't start live location."));
       return;
     }
 
@@ -161,7 +178,7 @@ export default function LocationScreen() {
         onPosition: (p) => { if (mountedRef.current) setLoc(p); },
       });
     } catch (e: any) {
-      Alert.alert('Could not start', e?.message ?? 'Try again');
+      Alert.alert('Could not start', friendlyError(e, "Couldn't start live location."));
     }
   }, [loc, chatId, selDuration, address]);
 
@@ -169,9 +186,12 @@ export default function LocationScreen() {
     return (
       <View style={[S.container, S.center]}>
         <Text style={S.permTitle}>Location permission needed</Text>
-        <Text style={S.permSub}>Allow location access to share your position.</Text>
-        <TouchableOpacity style={S.primaryBtn} onPress={() => Linking.openSettings()}>
+        <Text style={S.permSub}>Allow location access for VaultChat in your phone settings, then come back and try again.</Text>
+        <TouchableOpacity style={[S.primaryBtn, S.permBtn]} onPress={() => Linking.openSettings()}>
           <Text style={S.primaryBtnText}>Open settings</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={[S.primaryBtn, S.permBtn, S.permBtnAlt]} onPress={locate} disabled={loading}>
+          {loading ? <ActivityIndicator size="small" color={colors.primary} /> : <Text style={[S.primaryBtnText, { color: colors.primary }]}>Try again</Text>}
         </TouchableOpacity>
         <TouchableOpacity onPress={() => router.back()} style={{ marginTop: 14 }}>
           <Text style={S.link}>Back</Text>
@@ -199,6 +219,15 @@ export default function LocationScreen() {
           <Ionicons name="location" size={40} color={colors.primary} />
           {loading ? (
             <ActivityIndicator color={colors.primary} style={{ marginTop: 8 }} />
+          ) : locFailed && !loc ? (
+            <>
+              <Text style={S.address}>{"Couldn't get your location"}</Text>
+              <Text style={[S.coords, { textAlign: 'center' }]}>Check that GPS / Location is turned on, then try again.</Text>
+              <TouchableOpacity style={S.mapsBtn} onPress={locate}>
+                <Ionicons name="refresh" size={15} color={colors.primary} />
+                <Text style={S.mapsBtnText}>Try again</Text>
+              </TouchableOpacity>
+            </>
           ) : (
             <>
               <Text style={S.address} numberOfLines={2}>{address}</Text>
@@ -298,6 +327,8 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   liveTitle: { color: c.text, fontSize: 15, fontWeight: '800' },
   liveSub: { color: c.textDim, fontSize: 12.5, marginTop: 4 },
 
+  permBtn: { alignSelf: 'stretch' },
+  permBtnAlt: { marginTop: 10, backgroundColor: c.surfaceSolid, borderWidth: 1, borderColor: c.border },
   permTitle: { color: c.text, fontSize: 18, fontWeight: '800', textAlign: 'center' },
   permSub: { color: c.textDim, fontSize: 14, textAlign: 'center', marginTop: 8, marginBottom: 18 },
   link: { color: c.primary, fontSize: 14, fontWeight: '700' },

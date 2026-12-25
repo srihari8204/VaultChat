@@ -1,6 +1,7 @@
 // components/VoiceRecorder.tsx
 // Hold to record voice message
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useState, useRef } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } from 'react-native';
 import { Audio } from 'expo-av';
@@ -28,7 +29,7 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
       setRecording(rec);
       setSeconds(0);
       timerRef.current = setInterval(() => setSeconds(s => s + 1), 1000);
-    } catch (e: any) { Alert.alert('Error', 'Could not start recording: ' + e.message); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not start recording.')); }
   };
 
   const stopAndSend = async () => {
@@ -40,7 +41,7 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
       await Audio.setAudioModeAsync({ allowsRecordingIOS: false });
       const uri = recording.getURI();
       if (uri) onSend(uri, seconds);
-    } catch (e: any) { Alert.alert('Error', e.message); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e)); }
     finally { setUploading(false); setRecording(null); }
   };
 

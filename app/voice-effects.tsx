@@ -2,6 +2,7 @@
 // Change voice pitch, speed, reverb for privacy or fun
 // Record preview with effect applied before sending
 
+import { friendlyError } from '../lib/friendlyError';
 import { BRAND_ACCENT, type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import React, { useState, useRef, useEffect, useMemo } from 'react';
@@ -67,7 +68,7 @@ export default function VoiceEffectsScreen() {
       await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
       const { recording: rec } = await Audio.Recording.createAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
       setRecording(rec);
-    } catch (e) { Alert.alert('Error', e.message); }
+    } catch (e) { Alert.alert('Error', friendlyError(e)); }
   };
 
   const stopRecord = async () => {
@@ -92,7 +93,7 @@ export default function VoiceEffectsScreen() {
       );
       soundRef.current = sound;
       setPlaying(true);
-    } catch (e) { Alert.alert('Error', e.message); }
+    } catch (e) { Alert.alert('Error', friendlyError(e)); }
   };
 
   const setForCalls = async (effectId) => {

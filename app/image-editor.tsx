@@ -76,13 +76,17 @@ export default function ImageEditorScreen() {
   const [contrast, setContrast] = useState(0);
 
   // ── Drawing PanResponder ──
+  // Created once, so it reads the pen through a ref: read from state, every
+  // stroke stayed white at size 3 whatever the colour and size pickers showed.
+  const penRef = useRef({ color: drawColor, width: brushSize });
+  penRef.current = { color: drawColor, width: brushSize };
   const drawPan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderGrant: (e) => {
         const { locationX, locationY } = e.nativeEvent;
-        setCurrentLine({ points: [{ x: locationX, y: locationY }], color: drawColor, width: brushSize });
+        setCurrentLine({ points: [{ x: locationX, y: locationY }], ...penRef.current });
       },
       onPanResponderMove: (e) => {
         const { locationX, locationY } = e.nativeEvent;
@@ -201,27 +205,22 @@ export default function ImageEditorScreen() {
     try {
       let finalUri = imageUri;
 
-      // If there are overlays (draw/text/filter), capture via ViewShot
-      if (lines.length > 0 || textOverlays.length > 0 || activeFilter !== 'Original') {
+      // Everything layered over the photo (lines, text, the filter tint and the
+      // brightness/contrast washes) exists only in the view, so capture it via
+      // ViewShot. Brightness and contrast were missing from this test, so the
+      // preview showed them and the image that was sent did not.
+      if (lines.length > 0 || textOverlays.length > 0 || activeFilter !== 'Original' || brightness !== 0 || contrast !== 0) {
         if (viewShotRef.current) {
           finalUri = await viewShotRef.current.capture();
         }
       }
 
-      // Apply brightness/contrast via manipulator
-      if (brightness !== 0 || contrast !== 0) {
-        // Approximate brightness via lightness adjustment
-        const result = await ImageManipulator.manipulateAsync(
-          finalUri,
-          [{ resize: { width: SW * 2 } }],
-          { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG }
-        );
-        finalUri = result.uri;
-      }
-
       // Hand the edited image back to the chat via the shared capturedUri
       // contract so it's actually sent (a prior router.back()+setParams lost it).
-      router.replace({
+      // dismissTo pops back to the chat that opened the editor and gives it
+      // these params; router.replace put a second chat on top of that one, so
+      // Back led to a duplicate.
+      router.dismissTo({
         pathname: (returnTo || '/chat') as any,
         params: { chatId, capturedUri: finalUri, capturedType: 'image' },
       });
@@ -316,10 +315,11 @@ export default function ImageEditorScreen() {
             }]} pointerEvents="none" />
           )}
 
-          {/* Contrast overlay */}
-          {contrast > 0 && (
+          {/* Contrast overlay — a mid-grey wash flattens it for the negative steps,
+              which used to change nothing on screen or in the result */}
+          {contrast !== 0 && (
             <View style={[StyleSheet.absoluteFill, {
-              backgroundColor: `rgba(0,0,0,${contrast / 400})`,
+              backgroundColor: contrast > 0 ? `rgba(0,0,0,${contrast / 400})` : `rgba(128,128,128,${Math.abs(contrast) / 200})`,
               opacity: 0.5,
             }]} pointerEvents="none" />
           )}

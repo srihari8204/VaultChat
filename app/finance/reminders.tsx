@@ -1,11 +1,10 @@
 // app/finance/reminders.tsx — finance reminders (local notifications).
 // Opened standalone, or from a ledger with ?refType&refId&title to prefill.
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useFocusEffect } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN } from '../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Btn, Pill, EmptyState, Card } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
@@ -14,7 +13,9 @@ import {
   insertReminder, listReminders, setReminderStatus, snoozeReminder, deleteReminder,
   type Reminder, type ReminderFreq,
 } from '../../db/reminders';
-import { scheduleReminder, scheduleAt, cancel } from '../../components/finance/notify';
+import { scheduleReminder, scheduleAt, cancel, snoozeNotifId } from '../../components/finance/notify';
+import { useDatePicker } from '../../components/ui/DatePicker';
+import { friendlyError } from '../../lib/friendlyError';
 
 const FREQ_LABEL: Record<ReminderFreq, string> = { once: 'Once', daily: 'Daily', weekly: 'Weekly', monthly: 'Monthly', yearly: 'Yearly' };
 
@@ -30,45 +31,64 @@ export default function Reminders() {
   const reload = useCallback(() => { if (me) listReminders(me.id).then(setRows).catch(() => {}); }, [me]);
   useFocusEffect(reload);
 
-  const pickWhen = () => {
-    DateTimePickerAndroid.open({
-      value: new Date(when), mode: 'date',
-      onChange: (_e, d) => {
-        if (!d) return;
-        const base = d.getTime();
-        DateTimePickerAndroid.open({
-          value: new Date(when), mode: 'time',
-          onChange: (_e2, t) => {
-            const day = new Date(base);
-            if (t) { day.setHours(t.getHours(), t.getMinutes(), 0, 0); }
-            setWhen(day.getTime());
-          },
-        });
-      },
-    });
+  const picker = useDatePicker();
+  const [busy, setBusy] = useState(false);
+  const lock = useRef(false);
+
+  // One change at a time: a double-tap must not add, snooze or delete twice.
+  const guard = async (fn: () => Promise<void>) => {
+    if (lock.current) return;
+    lock.current = true; setBusy(true);
+    try { await fn(); }
+    catch (e) { Alert.alert('Reminders', friendlyError(e, "Couldn't update your reminders. Please try again.")); }
+    finally { lock.current = false; setBusy(false); }
   };
 
-  const onAdd = async () => {
+  const pickWhen = () => picker.open({ value: when, mode: 'datetime', title: 'Remind at', onPick: (d) => setWhen(d.getTime()) });
+
+  const onAdd = () => guard(async () => {
     if (!me) return;
     if (!title.trim()) return Alert.alert('Title', 'Enter a reminder title.');
+    if (freq === 'once' && when <= Date.now()) return Alert.alert('When', 'Pick a time in the future.');
     const notifId = await scheduleReminder('Vault Finance', title.trim(), freq, when);
-    await insertReminder({
-      user_id: me.id,
-      ref_type: (params.refType as any) ?? null,
-      ref_id: params.refId ?? null,
-      title: title.trim(), freq, next_at: when, notif_id: notifId,
-    });
+    try {
+      await insertReminder({
+        user_id: me.id,
+        ref_type: (params.refType as any) ?? null,
+        ref_id: params.refId ?? null,
+        title: title.trim(), freq, next_at: when, notif_id: notifId,
+      });
+    } catch (e) { await cancel(notifId); throw e; }
     setShowAdd(false); setTitle(''); reload();
-  };
+    if (!notifId) Alert.alert('No alert scheduled', 'The reminder was saved, but VaultChat could not schedule its notification. Check that notifications are allowed.');
+  });
 
-  const onDone = async (r: Reminder) => { await cancel(r.notif_id); await setReminderStatus(r.id, 'done'); reload(); };
-  const onSnooze = async (r: Reminder) => {
-    await cancel(r.notif_id);
+  const onDone = (r: Reminder) => guard(async () => {
+    await cancel(r.notif_id); await cancel(snoozeNotifId(r.id));
+    await setReminderStatus(r.id, 'done'); reload();
+  });
+  const onSnooze = (r: Reminder) => guard(async () => {
     const next = Date.now() + 86400000;
-    const notifId = await scheduleAt('Vault Finance', r.title, next);
-    await snoozeReminder(r.id, next, notifId); reload();
-  };
-  const onDelete = async (r: Reminder) => { await cancel(r.notif_id); await deleteReminder(r.id); reload(); };
+    // Snoozing again replaces the earlier snooze (same identifier) instead of stacking alerts.
+    const snoozeId = await scheduleAt('Vault Finance', r.title, next, snoozeNotifId(r.id));
+    if (!snoozeId) return Alert.alert('Could not snooze', 'VaultChat could not schedule the notification. Check that notifications are allowed.');
+    if (r.freq === 'once') {
+      // A one-off simply moves to the new time.
+      if (r.notif_id !== snoozeId) await cancel(r.notif_id);
+      await snoozeReminder(r.id, next, snoozeId);
+    } else {
+      // A repeating reminder keeps its own schedule; the snooze is one extra alert.
+      await snoozeReminder(r.id, next, r.notif_id);
+    }
+    reload();
+  });
+  const onDelete = (r: Reminder) => Alert.alert('Delete reminder?', `Delete "${r.title}"?`, [
+    { text: 'Cancel', style: 'cancel' },
+    { text: 'Delete', style: 'destructive', onPress: () => guard(async () => {
+      await cancel(r.notif_id); await cancel(snoozeNotifId(r.id));
+      await deleteReminder(r.id); reload();
+    }) },
+  ]);
 
   const active = rows.filter(r => r.status === 'active');
   const done = rows.filter(r => r.status === 'done');
@@ -95,7 +115,7 @@ export default function Reminders() {
               <Ionicons name="time-outline" size={18} color={FIN.brandDeep} />
               <Text style={s.whenTxt}>{fmtDateTime(when)}</Text>
             </TouchableOpacity>
-            <View style={{ marginTop: 14 }}><Btn label="Add Reminder" icon="notifications" onPress={onAdd} wide /></View>
+            <View style={{ marginTop: 14 }}><Btn label="Add Reminder" icon="notifications" onPress={onAdd} wide disabled={busy} /></View>
           </Card>
         )}
 
@@ -131,6 +151,7 @@ export default function Reminders() {
         ))}
         <View style={{ height: 30 }} />
       </ScrollView>
+      {picker.element}
     </View>
   );
 }

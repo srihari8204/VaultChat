@@ -14,7 +14,8 @@ import { Video, Audio, ResizeMode, type AVPlaybackStatusSuccess } from 'expo-av'
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as MediaLibrary from 'expo-media-library';
-import { getMedia } from '../lib/mediaStore';
+import { getMedia, copyToCache } from '../lib/mediaStore';
+import { friendlyError } from '../lib/friendlyError';
 import { getAccessToken } from '../lib/api';
 import { attachmentUrl, markAttachmentViewed, reportScreenshotCaptured } from '../lib/chatService';
 import { getCurrentUserAsync } from './(constants)/authService';
@@ -41,11 +42,188 @@ const getFileType = (name) => {
 
 const formatSize = (b) => { if (!b) return ''; if (b<1024) return b+' B'; if (b<1048576) return (b/1024).toFixed(1)+' KB'; return (b/1048576).toFixed(1)+' MB'; };
 const formatDur = (ms) => { if (!ms) return '0:00'; const s=Math.floor(ms/1000); return Math.floor(s/60)+':'+(s%60<10?'0':'')+(s%60); };
+// Extension of a file name or URI ('' when it has none).
+const extOf = (p) => (/\.([A-Za-z0-9]{1,5})$/.exec((p || '').split(/[?#]/)[0]) || [])[1]?.toLowerCase() || '';
+
+// The viewers below sit at module level on purpose. Declared inside
+// MediaViewerScreen they were a brand-new component type on every render, so
+// any state change in the screen (the file size arriving, the auth header, the
+// watermark identity) unmounted the player and restarted playback from zero.
+
+// IMAGE
+function ImageViewer({ fileUri, headers, setLoading, setError, onViewed }: {
+  fileUri: string; headers?: { Authorization: string };
+  setLoading: (v: boolean) => void; setError: (m: string) => void; onViewed: () => void;
+}) {
+  const scale = useRef(new Animated.Value(1)).current;
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const lastScale = useRef(1);
+  const panResponder = useRef(PanResponder.create({
+    onStartShouldSetPanResponder: () => true,
+    onPanResponderRelease: (_, g) => {
+      if (Math.abs(g.dx) < 5 && Math.abs(g.dy) < 5) {
+        const ns = lastScale.current > 1 ? 1 : 2.5; lastScale.current = ns;
+        Animated.spring(scale, { toValue: ns, useNativeDriver: true }).start();
+      }
+    },
+  })).current;
+  return (
+    <View style={s.full} {...panResponder.panHandlers}>
+      {!imgLoaded && <ActivityIndicator color={C.accent} style={s.center} />}
+      <Animated.Image source={headers ? { uri: fileUri, headers } : { uri: fileUri }} style={[s.fullImg, { transform: [{ scale }] }]} resizeMode="contain"
+        onLoad={() => { setImgLoaded(true); setLoading(false); onViewed(); }} onError={() => { setError('Failed to load image'); setLoading(false); }} />
+    </View>
+  );
+}
+
+// VIDEO — streams while loading
+function VideoPlayer({ fileUri, setLoading, setError, onViewed }: {
+  fileUri: string; setLoading: (v: boolean) => void; setError: (m: string) => void; onViewed: () => void;
+}) {
+  const videoRef = useRef(null);
+  const [st, setSt] = useState<PlaybackState>({});
+  const [ctrl, setCtrl] = useState(true);
+  const [shouldPlay, setShouldPlay] = useState(true);
+  useEffect(() => { setLoading(false); }, [setLoading]);
+  return (
+    <TouchableOpacity style={s.full} activeOpacity={1} onPress={() => setCtrl(!ctrl)}>
+      <Video ref={videoRef} source={{ uri: fileUri }} style={s.fullVid} resizeMode={ResizeMode.CONTAIN}
+        shouldPlay={shouldPlay} isLooping={false} useNativeControls={false} progressUpdateIntervalMillis={250}
+        onPlaybackStatusUpdate={(status) => { if (!status.isLoaded) return; setSt(status); if (status.didJustFinish) setShouldPlay(false); }}
+        onLoad={() => { setLoading(false); onViewed(); }} onError={() => { setError('Failed to load video'); setLoading(false); }} />
+      {st.isBuffering && !st.isPlaying && <View style={s.bufOverlay}><ActivityIndicator color={C.accent} size="large" /><Text style={s.bufTxt}>Streaming...</Text></View>}
+      {ctrl && (
+        <View style={s.vidCtrl}>
+          <TouchableOpacity style={s.playBtn} onPress={async () => {
+            const v = videoRef.current; if (!v) return;
+            if (st.isPlaying) { await v.pauseAsync(); setShouldPlay(false); }
+            else {
+              // Replay from the start if it had reached the end.
+              if (st.didJustFinish || (st.durationMillis && st.positionMillis >= st.durationMillis)) { await v.setPositionAsync(0); }
+              await v.playAsync(); setShouldPlay(true);
+            }
+          }}>
+            <Ionicons name={st.isPlaying ? 'pause' : 'play'} size={40} color="#fff" />
+          </TouchableOpacity>
+          <View style={s.progRow}>
+            <Text style={s.timeTxt}>{formatDur(st.positionMillis)}</Text>
+            <View style={s.seekBg}>
+              <View style={[s.seekBuf, { width: `${(st.playableDurationMillis||0) / (st.durationMillis||1) * 100}%` }]} />
+              <View style={[s.seekFill, { width: `${(st.positionMillis||0) / (st.durationMillis||1) * 100}%` }]} />
+            </View>
+            <Text style={s.timeTxt}>{formatDur(st.durationMillis)}</Text>
+          </View>
+        </View>
+      )}
+    </TouchableOpacity>
+  );
+}
+
+// AUDIO
+function AudioPlayer({ fileUri, fileName, fileSize, setLoading }: {
+  fileUri: string; fileName: string; fileSize: number; setLoading: (v: boolean) => void;
+}) {
+  const soundRef = useRef(null);
+  const [ast, setAst] = useState<PlaybackState>({});
+  // A failed load used to reject unhandled and leave the screen's spinner up
+  // for good. `attempt` re-runs the load when the user taps "Try again".
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let cancel = false;
+    setFailed(false);
+    setLoading(true);
+    (async () => {
+      try {
+        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
+        const { sound } = await Audio.Sound.createAsync({ uri: fileUri }, { shouldPlay: false, progressUpdateIntervalMillis: 200 }, (st) => { if (st.isLoaded) setAst(st); });
+        if (cancel) { sound.unloadAsync().catch(() => {}); return; }
+        soundRef.current = sound;
+      } catch { if (!cancel) setFailed(true); }
+      if (!cancel) setLoading(false);
+    })();
+    return () => { cancel = true; soundRef.current?.unloadAsync().catch(() => {}); soundRef.current = null; };
+  }, [fileUri, attempt, setLoading]);
+  const prog = (ast.positionMillis||0) / (ast.durationMillis||1);
+  return (
+    <View style={s.audioWrap}>
+      <View style={s.audioCard}>
+        <Ionicons name="musical-notes" size={48} color="#1F2937" />
+        <Text style={s.audioName}>{fileName}</Text>
+        <Text style={s.audioMeta}>{formatSize(fileSize)}{ast.durationMillis ? ' | ' + formatDur(ast.durationMillis) : ''}</Text>
+        {failed ? (
+          <>
+            <Text style={s.audioErr}>Couldn&apos;t load this audio.</Text>
+            <TouchableOpacity style={s.audioRetry} onPress={() => setAttempt(a => a + 1)}>
+              <Text style={s.audioRetryTxt}>Try again</Text>
+            </TouchableOpacity>
+          </>
+        ) : (
+          <>
+            <View style={s.waveform}>{Array.from({length:40}).map((_,i) => <View key={i} style={[s.waveBar,{height:8+Math.random()*28,backgroundColor:i/40<prog?C.accent:'#D1D5DB'}]}/>)}</View>
+            <View style={s.audioTimeRow}><Text style={s.audioTime}>{formatDur(ast.positionMillis)}</Text><Text style={s.audioTime}>{formatDur(ast.durationMillis)}</Text></View>
+            <View style={s.audioCtrlRow}>
+              <TouchableOpacity onPress={async()=>{if(!soundRef.current)return;const p=Math.max(0,prog-0.1);await soundRef.current.setPositionAsync(p*(ast.durationMillis||0));}}><Ionicons name="play-back" size={26} color="#1F2937" /></TouchableOpacity>
+              <TouchableOpacity style={s.audioPlayBtn} onPress={async()=>{if(!soundRef.current)return;if(ast.isPlaying){await soundRef.current.pauseAsync();}else{await soundRef.current.playAsync();}}}>
+                <Ionicons name={ast.isPlaying?'pause':'play'} size={30} color="#000" />
+              </TouchableOpacity>
+              <TouchableOpacity onPress={async()=>{if(!soundRef.current)return;const p=Math.min(1,prog+0.1);await soundRef.current.setPositionAsync(p*(ast.durationMillis||0));}}><Ionicons name="play-forward" size={26} color="#1F2937" /></TouchableOpacity>
+            </View>
+          </>
+        )}
+      </View>
+    </View>
+  );
+}
+
+// CODE/TEXT
+function CodeViewer({ fileUri, fileName, setLoading }: {
+  fileUri: string; fileName: string; setLoading: (v: boolean) => void;
+}) {
+  const router = useRouter();
+  const [content, setContent] = useState('');
+  useEffect(() => {
+    (async () => {
+      try {
+        if (fileUri.startsWith('http')) { const lp = FileSystem.cacheDirectory+'prev_'+Date.now(); await FileSystem.downloadAsync(fileUri,lp); setContent(await FileSystem.readAsStringAsync(lp)); }
+        else setContent(await FileSystem.readAsStringAsync(fileUri));
+      } catch(e) { setContent(friendlyError(e, "Couldn't open this file.")); }
+      setLoading(false);
+    })();
+  }, [fileUri, setLoading]);
+  const lines = content.split('\n');
+  return (
+    <ScrollView style={{flex:1,backgroundColor:'#FFFFFF'}}>
+      <View style={{padding:12,backgroundColor:'#161B22',borderBottomWidth:1,borderBottomColor:'#21262D'}}>
+        <Text style={{color:'#1F2937',fontSize:14,fontWeight:800}}>{fileName}</Text>
+        <Text style={{color:'#8B949E',fontSize:11,marginTop:4}}>{lines.length} lines | {formatSize(content.length)}</Text>
+        <TouchableOpacity style={{marginTop:10,backgroundColor:'#4A9FFF22',borderRadius:10,paddingVertical:10,flexDirection:'row',gap:6,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'#4A9FFF44'}}
+          onPress={()=>router.push({pathname:'/file-preview',params:{uri:fileUri,filename:fileName,mediaUrl:fileUri}})}>
+          <Ionicons name="code-slash-outline" size={14} color="#4A9FFF" />
+          <Text style={{color:'#4A9FFF',fontSize:12,fontWeight:'700'}}>Open with Syntax Highlighting</Text>
+        </TouchableOpacity>
+      </View>
+      {lines.slice(0,500).map((l,i)=><View key={i} style={{flexDirection:'row',minHeight:22}}><Text style={{color:'#484F58',fontSize:12,fontFamily:'monospace',width:40,textAlign:'right',paddingRight:12,paddingTop:2}}>{i+1}</Text><Text style={{color:'#C9D1D9',fontSize:12,fontFamily:'monospace',flex:1,paddingTop:2}}>{l}</Text></View>)}
+      {lines.length>500&&<Text style={{color:'#484F58',fontSize:12,textAlign:'center',padding:20}}>...{lines.length-500} more lines</Text>}
+      <View style={{height:100}}/>
+    </ScrollView>
+  );
+}
+
+// PDF / UNKNOWN
+function GenericViewer({ fileName, fileSize, setLoading, onSave }: {
+  fileName: string; fileSize: number; setLoading: (v: boolean) => void; onSave: () => void;
+}) {
+  useEffect(()=>{setLoading(false);},[setLoading]);
+  return (<View style={s.audioWrap}><View style={s.audioCard}><Ionicons name="document-outline" size={48} color="#1F2937" /><Text style={s.audioName}>{fileName}</Text><Text style={s.audioMeta}>{formatSize(fileSize)}</Text>
+    <TouchableOpacity style={{marginTop:20,backgroundColor:C.accent,borderRadius:14,flexDirection:'row',gap:8,alignItems:'center',paddingVertical:14,paddingHorizontal:32}} onPress={onSave}><Ionicons name="download-outline" size={16} color="#000" /><Text style={{color:'#000',fontSize:14,fontWeight:'800'}}>Download & Open</Text></TouchableOpacity>
+  </View></View>);
+}
 
 export default function MediaViewerScreen() {
-  const router = useRouter();
-  const { uri, mediaUrl, attachmentId, needsAuth, save, isMine, mime, filename, msgType, viewOnce, chatId } = useLocalSearchParams();
+  const { uri, mediaUrl, attachmentId, needsAuth, save, isMine, mime, filename, msgType, viewOnce, chatId, noExport } = useLocalSearchParams();
   const isViewOnce = viewOnce === '1';
+  const hideExport = isViewOnce || noExport === '1';   // noExport: the sender's own view-once media
 
   // ── VaultView watermark identity ─────────────────────────
   // The overlay carries the VIEWER's identity, not the sender's — that is what
@@ -146,150 +324,29 @@ export default function MediaViewerScreen() {
 
   const saveToDevice = async () => {
     try {
-      const ext = fileName.split('.').pop() || 'file';
-      const localPath = FileSystem.cacheDirectory + 'vc_' + Date.now() + '.' + ext;
-      await FileSystem.downloadAsync(fileUri, localPath);
+      // A typed name matters: the gallery refuses a file whose type it can't tell.
+      const ext = extOf(fileName) || extOf(fileUri) || (fileType === 'video' ? 'mp4' : fileType === 'image' ? 'jpg' : 'file');
+      const name = 'vc_' + Date.now() + '.' + ext;
+      let localPath: string;
+      if (/^https?:\/\//i.test(fileUri)) {
+        localPath = FileSystem.cacheDirectory + name;
+        await FileSystem.downloadAsync(fileUri, localPath);
+      } else {
+        // Already a file on this device (the bubble's saved copy, or a decrypted
+        // one) — downloadAsync only fetches http(s), so Save always failed here.
+        // Copy it into the cache instead: that is the only place the share
+        // sheet's FileProvider can serve from.
+        localPath = await copyToCache(fileUri, name);
+      }
       if (['image','video'].includes(fileType)) {
         const { status } = await MediaLibrary.requestPermissionsAsync();
         if (status === 'granted') { await MediaLibrary.saveToLibraryAsync(localPath); Alert.alert('Saved!', fileName + ' saved to gallery'); }
       } else if (await Sharing.isAvailableAsync()) { await Sharing.shareAsync(localPath); }
-    } catch (e) { Alert.alert('Error', e.message); }
+    } catch (e) { Alert.alert('Error', friendlyError(e, "Couldn't save this file.")); }
   };
 
-  // IMAGE
-  const ImageViewer = () => {
-    const scale = useRef(new Animated.Value(1)).current;
-    const [imgLoaded, setImgLoaded] = useState(false);
-    const lastScale = useRef(1);
-    const panResponder = useRef(PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onPanResponderRelease: (_, g) => {
-        if (Math.abs(g.dx) < 5 && Math.abs(g.dy) < 5) {
-          const ns = lastScale.current > 1 ? 1 : 2.5; lastScale.current = ns;
-          Animated.spring(scale, { toValue: ns, useNativeDriver: true }).start();
-        }
-      },
-    })).current;
-    return (
-      <View style={s.full} {...panResponder.panHandlers}>
-        {!imgLoaded && <ActivityIndicator color={C.accent} style={s.center} />}
-        <Animated.Image source={needsAuth && fileUri.startsWith('http') ? { uri: fileUri, headers: authHeaders } : { uri: fileUri }} style={[s.fullImg, { transform: [{ scale }] }]} resizeMode="contain"
-          onLoad={() => { setImgLoaded(true); setLoading(false); markViewedAfterLoad(); }} onError={() => { setError('Failed to load image'); setLoading(false); }} />
-      </View>
-    );
-  };
-
-  // VIDEO — streams while loading
-  const VideoPlayer = () => {
-    const videoRef = useRef(null);
-    const [st, setSt] = useState<PlaybackState>({});
-    const [ctrl, setCtrl] = useState(true);
-    const [shouldPlay, setShouldPlay] = useState(true);
-    useEffect(() => { setLoading(false); }, []);
-    return (
-      <TouchableOpacity style={s.full} activeOpacity={1} onPress={() => setCtrl(!ctrl)}>
-        <Video ref={videoRef} source={{ uri: fileUri }} style={s.fullVid} resizeMode={ResizeMode.CONTAIN}
-          shouldPlay={shouldPlay} isLooping={false} useNativeControls={false} progressUpdateIntervalMillis={250}
-          onPlaybackStatusUpdate={(status) => { if (!status.isLoaded) return; setSt(status); if (status.didJustFinish) setShouldPlay(false); }}
-          onLoad={() => { setLoading(false); markViewedAfterLoad(); }} onError={() => { setError('Failed to load video'); setLoading(false); }} />
-        {st.isBuffering && !st.isPlaying && <View style={s.bufOverlay}><ActivityIndicator color={C.accent} size="large" /><Text style={s.bufTxt}>Streaming...</Text></View>}
-        {ctrl && (
-          <View style={s.vidCtrl}>
-            <TouchableOpacity style={s.playBtn} onPress={async () => {
-              const v = videoRef.current; if (!v) return;
-              if (st.isPlaying) { await v.pauseAsync(); setShouldPlay(false); }
-              else {
-                // Replay from the start if it had reached the end.
-                if (st.didJustFinish || (st.durationMillis && st.positionMillis >= st.durationMillis)) { await v.setPositionAsync(0); }
-                await v.playAsync(); setShouldPlay(true);
-              }
-            }}>
-              <Ionicons name={st.isPlaying ? 'pause' : 'play'} size={40} color="#fff" />
-            </TouchableOpacity>
-            <View style={s.progRow}>
-              <Text style={s.timeTxt}>{formatDur(st.positionMillis)}</Text>
-              <View style={s.seekBg}>
-                <View style={[s.seekBuf, { width: `${(st.playableDurationMillis||0) / (st.durationMillis||1) * 100}%` }]} />
-                <View style={[s.seekFill, { width: `${(st.positionMillis||0) / (st.durationMillis||1) * 100}%` }]} />
-              </View>
-              <Text style={s.timeTxt}>{formatDur(st.durationMillis)}</Text>
-            </View>
-          </View>
-        )}
-      </TouchableOpacity>
-    );
-  };
-
-  // AUDIO
-  const AudioPlayer = () => {
-    const soundRef = useRef(null);
-    const [ast, setAst] = useState<PlaybackState>({});
-    useEffect(() => {
-      (async () => {
-        await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
-        const { sound } = await Audio.Sound.createAsync({ uri: fileUri }, { shouldPlay: false, progressUpdateIntervalMillis: 200 }, (st) => { if (st.isLoaded) setAst(st); });
-        soundRef.current = sound; setLoading(false);
-      })();
-      return () => { soundRef.current?.unloadAsync(); };
-    }, []);
-    const prog = (ast.positionMillis||0) / (ast.durationMillis||1);
-    return (
-      <View style={s.audioWrap}>
-        <View style={s.audioCard}>
-          <Ionicons name="musical-notes" size={48} color="#1F2937" />
-          <Text style={s.audioName}>{fileName}</Text>
-          <Text style={s.audioMeta}>{formatSize(fileSize)}{ast.durationMillis ? ' | ' + formatDur(ast.durationMillis) : ''}</Text>
-          <View style={s.waveform}>{Array.from({length:40}).map((_,i) => <View key={i} style={[s.waveBar,{height:8+Math.random()*28,backgroundColor:i/40<prog?C.accent:'#D1D5DB'}]}/>)}</View>
-          <View style={s.audioTimeRow}><Text style={s.audioTime}>{formatDur(ast.positionMillis)}</Text><Text style={s.audioTime}>{formatDur(ast.durationMillis)}</Text></View>
-          <View style={s.audioCtrlRow}>
-            <TouchableOpacity onPress={async()=>{if(!soundRef.current)return;const p=Math.max(0,prog-0.1);await soundRef.current.setPositionAsync(p*(ast.durationMillis||0));}}><Ionicons name="play-back" size={26} color="#1F2937" /></TouchableOpacity>
-            <TouchableOpacity style={s.audioPlayBtn} onPress={async()=>{if(!soundRef.current)return;if(ast.isPlaying){await soundRef.current.pauseAsync();}else{await soundRef.current.playAsync();}}}>
-              <Ionicons name={ast.isPlaying?'pause':'play'} size={30} color="#000" />
-            </TouchableOpacity>
-            <TouchableOpacity onPress={async()=>{if(!soundRef.current)return;const p=Math.min(1,prog+0.1);await soundRef.current.setPositionAsync(p*(ast.durationMillis||0));}}><Ionicons name="play-forward" size={26} color="#1F2937" /></TouchableOpacity>
-          </View>
-        </View>
-      </View>
-    );
-  };
-
-  // CODE/TEXT
-  const CodeViewer = () => {
-    const [content, setContent] = useState('');
-    useEffect(() => {
-      (async () => {
-        try {
-          if (fileUri.startsWith('http')) { const lp = FileSystem.cacheDirectory+'prev_'+Date.now(); await FileSystem.downloadAsync(fileUri,lp); setContent(await FileSystem.readAsStringAsync(lp)); }
-          else setContent(await FileSystem.readAsStringAsync(fileUri));
-        } catch(e) { setContent('Error: '+e.message); }
-        setLoading(false);
-      })();
-    }, []);
-    const lines = content.split('\n');
-    return (
-      <ScrollView style={{flex:1,backgroundColor:'#FFFFFF'}}>
-        <View style={{padding:12,backgroundColor:'#161B22',borderBottomWidth:1,borderBottomColor:'#21262D'}}>
-          <Text style={{color:'#1F2937',fontSize:14,fontWeight:800}}>{fileName}</Text>
-          <Text style={{color:'#8B949E',fontSize:11,marginTop:4}}>{lines.length} lines | {formatSize(content.length)}</Text>
-          <TouchableOpacity style={{marginTop:10,backgroundColor:'#4A9FFF22',borderRadius:10,paddingVertical:10,flexDirection:'row',gap:6,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'#4A9FFF44'}}
-            onPress={()=>router.push({pathname:'/file-preview',params:{uri:fileUri,filename:fileName,mediaUrl:fileUri}})}>
-            <Ionicons name="code-slash-outline" size={14} color="#4A9FFF" />
-            <Text style={{color:'#4A9FFF',fontSize:12,fontWeight:'700'}}>Open with Syntax Highlighting</Text>
-          </TouchableOpacity>
-        </View>
-        {lines.slice(0,500).map((l,i)=><View key={i} style={{flexDirection:'row',minHeight:22}}><Text style={{color:'#484F58',fontSize:12,fontFamily:'monospace',width:40,textAlign:'right',paddingRight:12,paddingTop:2}}>{i+1}</Text><Text style={{color:'#C9D1D9',fontSize:12,fontFamily:'monospace',flex:1,paddingTop:2}}>{l}</Text></View>)}
-        {lines.length>500&&<Text style={{color:'#484F58',fontSize:12,textAlign:'center',padding:20}}>...{lines.length-500} more lines</Text>}
-        <View style={{height:100}}/>
-      </ScrollView>
-    );
-  };
-
-  // PDF / UNKNOWN
-  const GenericViewer = () => { useEffect(()=>{setLoading(false);},[]);
-    return (<View style={s.audioWrap}><View style={s.audioCard}><Ionicons name="document-outline" size={48} color="#1F2937" /><Text style={s.audioName}>{fileName}</Text><Text style={s.audioMeta}>{formatSize(fileSize)}</Text>
-      <TouchableOpacity style={{marginTop:20,backgroundColor:C.accent,borderRadius:14,flexDirection:'row',gap:8,alignItems:'center',paddingVertical:14,paddingHorizontal:32}} onPress={saveToDevice}><Ionicons name="download-outline" size={16} color="#000" /><Text style={{color:'#000',fontSize:14,fontWeight:'800'}}>Download & Open</Text></TouchableOpacity>
-    </View></View>);
-  };
+  const imageEl = <ImageViewer fileUri={fileUri} headers={needsAuth && fileUri.startsWith('http') ? authHeaders : undefined} setLoading={setLoading} setError={setError} onViewed={markViewedAfterLoad} />;
+  const videoEl = <VideoPlayer fileUri={fileUri} setLoading={setLoading} setError={setError} onViewed={markViewedAfterLoad} />;
 
   return (
     <>
@@ -298,7 +355,7 @@ export default function MediaViewerScreen() {
         // photo the sender was promised is one-view-only would hand the
         // recipient a permanent copy through the app's own UI — the protection
         // has to hold in the viewer, not only on the server.
-        headerRight: () => isViewOnce ? null : <View style={{flexDirection:'row',gap:20,marginRight:8}}>
+        headerRight: () => hideExport ? null : <View style={{flexDirection:'row',gap:20,marginRight:8}}>
           <TouchableOpacity onPress={()=>Share.share({url:fileUri,message:fileName})} hitSlop={8}><Ionicons name="share-social-outline" size={22} color="#fff" /></TouchableOpacity>
           <TouchableOpacity onPress={saveToDevice} hitSlop={8}><Ionicons name="download-outline" size={22} color="#fff" /></TouchableOpacity>
         </View>,
@@ -319,15 +376,15 @@ export default function MediaViewerScreen() {
               watermarkPhone={me?.phone}
               onBlocked={() => { if (chatId) reportScreenshotCaptured(String(chatId)).catch(() => {}); }}
             >
-              {fileType === 'image' ? <ImageViewer /> : <VideoPlayer />}
+              {fileType === 'image' ? imageEl : videoEl}
             </ProtectedMediaView>
           ) : (
             <>
-              {fileType === 'image' && <ImageViewer />}
-              {fileType === 'video' && <VideoPlayer />}
-              {fileType === 'audio' && <AudioPlayer />}
-              {fileType === 'code' && <CodeViewer />}
-              {(fileType === 'pdf' || fileType === 'unknown') && <GenericViewer />}
+              {fileType === 'image' && imageEl}
+              {fileType === 'video' && videoEl}
+              {fileType === 'audio' && <AudioPlayer fileUri={fileUri} fileName={fileName} fileSize={fileSize} setLoading={setLoading} />}
+              {fileType === 'code' && <CodeViewer fileUri={fileUri} fileName={fileName} setLoading={setLoading} />}
+              {(fileType === 'pdf' || fileType === 'unknown') && <GenericViewer fileName={fileName} fileSize={fileSize} setLoading={setLoading} onSave={saveToDevice} />}
             </>
           )
         ) : null}
@@ -361,4 +418,7 @@ const s = StyleSheet.create({
   audioTime:{color:'#9CA3AF',fontSize:11},
   audioCtrlRow:{flexDirection:'row',alignItems:'center',gap:24,marginTop:20},
   audioPlayBtn:{width:64,height:64,borderRadius:32,backgroundColor:C.accent,justifyContent:'center',alignItems:'center'},
+  audioErr:{color:'#FF3C6E',fontSize:14,marginTop:24,textAlign:'center'},
+  audioRetry:{marginTop:16,backgroundColor:C.accent,borderRadius:14,paddingVertical:12,paddingHorizontal:28},
+  audioRetryTxt:{color:'#000',fontSize:14,fontWeight:'800'},
 });

@@ -8,6 +8,8 @@ import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
 import * as Location from 'expo-location';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   sendSOS, listSOSHistory, listTrustedContacts, getSettings, updateSettings,
   type SOSHistoryItem, type TrustedContact, type UserSettings,
@@ -44,6 +46,12 @@ function NotificationsContent() {
   const [contacts,setContacts]=useState<TrustedContact[]>([]);
   const [settings,setSettings]=useState<UserSettings|null>(null);
   const [loading,setLoading]=useState(true);
+  // What could not be loaded and is not covered by a saved copy either.
+  const [loadErr,setLoadErr]=useState<{ sos?: unknown; contacts?: unknown; settings?: unknown }>({});
+  const [retrying,setRetrying]=useState(false);
+  // True once the server itself has answered the contacts request this session.
+  // Only then does an empty list really mean "no trusted contacts".
+  const [contactsConfirmed,setContactsConfirmed]=useState(false);
   const [panicArmed,setPanicArmed]=useState(false);
   const [panicCountdown,setPanicCountdown]=useState(0);
   const [sending,setSending]=useState(false);
@@ -53,39 +61,54 @@ function NotificationsContent() {
 
   const loadSos = useCallback(async () => { try { setSos(await listSOSHistory()); } catch {} }, []);
 
+  const alive = useRef(true);
+  const load = useCallback(async () => {
+    type AlertsCache = { sos?: SOSHistoryItem[]; contacts?: TrustedContact[]; settings?: UserSettings | null };
+    // Local-first: paint last-known SOS history / contacts / privacy settings, then refresh.
+    const cached = await readCache<AlertsCache>('alerts');
+    if (alive.current && cached) {
+      setSos(cached.sos ?? []); setContacts(cached.contacts ?? []); setSettings(cached.settings ?? null);
+      setLoading(false);
+    }
+    try {
+      const err: { sos?: unknown; contacts?: unknown; settings?: unknown } = {};
+      const [h, c, s] = await Promise.all([
+        listSOSHistory().catch((e) => { err.sos = e ?? true; return null; }),
+        listTrustedContacts().catch((e) => { err.contacts = e ?? true; return null; }),
+        getSettings().catch((e) => { err.settings = e ?? true; return null; }),
+      ]);
+      if (!alive.current) return;
+      // Fall back to cached values for any piece that failed, so a partial
+      // network failure never blanks a section we already showed.
+      const sosV = h ?? cached?.sos ?? [];
+      const contactsV = c ?? cached?.contacts ?? [];
+      const settingsV = s ?? cached?.settings ?? null;
+      setSos(sosV); setContacts(contactsV); setSettings(settingsV);
+      if (c) setContactsConfirmed(true);
+      // A failed request is only covered by the saved copy when that copy holds
+      // something: an empty list after a failure must never read as "none".
+      setLoadErr({
+        sos: h || sosV.length ? undefined : err.sos,
+        contacts: c || contactsV.length ? undefined : err.contacts,
+        settings: settingsV ? undefined : err.settings,
+      });
+      // Save only what a server actually returned (now or earlier) — never an
+      // empty placeholder for a request that failed.
+      writeCache<AlertsCache>('alerts', { sos: h ?? cached?.sos, contacts: c ?? cached?.contacts, settings: s ?? cached?.settings });
+    } finally { if (alive.current) { setLoading(false); setRetrying(false); } }
+  }, []);
+  const retryLoad = useCallback(() => { setRetrying(true); load(); }, [load]);
+
   useEffect(()=>{
-    let cancel = false;
-    type AlertsCache = { sos: SOSHistoryItem[]; contacts: TrustedContact[]; settings: UserSettings | null };
-    (async () => {
-      // Local-first: paint last-known SOS history / contacts / privacy settings, then refresh.
-      const cached = await readCache<AlertsCache>('alerts');
-      if (!cancel && cached) {
-        setSos(cached.sos); setContacts(cached.contacts); setSettings(cached.settings);
-        setLoading(false);
-      }
-      try {
-        const [h, c, s] = await Promise.all([
-          listSOSHistory().catch(() => null),
-          listTrustedContacts().catch(() => null),
-          getSettings().catch(() => null),
-        ]);
-        if (cancel) return;
-        // Fall back to cached values for any piece that failed, so a partial
-        // network failure never blanks a section we already showed.
-        const sosV = h ?? cached?.sos ?? [];
-        const contactsV = c ?? cached?.contacts ?? [];
-        const settingsV = s ?? cached?.settings ?? null;
-        setSos(sosV); setContacts(contactsV); setSettings(settingsV);
-        writeCache('alerts', { sos: sosV, contacts: contactsV, settings: settingsV });
-      } finally { if (!cancel) setLoading(false); }
-    })();
+    alive.current = true;
+    load();
     Animated.timing(fadeIn,{toValue:1,duration:500,useNativeDriver:true}).start();
     Animated.loop(Animated.sequence([
       Animated.timing(glowAnim,{toValue:1,duration:1800,easing:Easing.inOut(Easing.ease),useNativeDriver:false}),
       Animated.timing(glowAnim,{toValue:0,duration:1800,easing:Easing.inOut(Easing.ease),useNativeDriver:false}),
     ])).start();
-    return () => { cancel = true; };
-  },[fadeIn, glowAnim]);
+    return () => { alive.current = false; };
+  },[fadeIn, glowAnim, load]);
 
   const fireSOS = useCallback(async () => {
     setSending(true);
@@ -94,15 +117,20 @@ function NotificationsContent() {
       try {
         const { status } = await Location.requestForegroundPermissionsAsync();
         if (status === 'granted') {
-          const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-          lat = pos.coords.latitude; lng = pos.coords.longitude;
+          // Location is best-effort and must never hold the alert back: give a
+          // fresh fix a few seconds, then use the last known one, else send without.
+          const fresh = Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }).catch(() => null);
+          const timeout = new Promise<null>(r => setTimeout(() => r(null), 6000));
+          const pos = (await Promise.race([fresh, timeout]))
+            ?? (await Location.getLastKnownPositionAsync().catch(() => null));
+          if (pos?.coords) { lat = pos.coords.latitude; lng = pos.coords.longitude; }
         }
       } catch {}
       const r = await sendSOS(lat, lng, false);
       Alert.alert('Emergency alert sent', `Notified ${r.contactsNotified} trusted contact${r.contactsNotified === 1 ? '' : 's'}${lat != null ? ' with your location' : ' (location unavailable)'}.`);
       loadSos();
     } catch (e: any) {
-      Alert.alert('Could not send alert', e?.message ?? 'Please try again.');
+      Alert.alert('Could not send alert', friendlyError(e, "Your emergency alert wasn't sent. Please try again."));
     } finally {
       setSending(false);
     }
@@ -115,12 +143,32 @@ function NotificationsContent() {
     return()=>clearTimeout(t);
   },[panicCountdown, fireSOS]);
 
+  const startPanicCountdown=()=>{
+    setPanicArmed(true); setPanicCountdown(3);
+    Animated.sequence([Animated.timing(panicAnim,{toValue:0.94,duration:100,useNativeDriver:true}),Animated.timing(panicAnim,{toValue:1,duration:300,useNativeDriver:true})]).start();
+  };
   const armPanic=()=>{
     if(sending) return;
     if(panicArmed){ setPanicArmed(false); setPanicCountdown(0); return; }
-    if(contacts.length === 0){ Alert.alert('No trusted contacts', 'Add at least one trusted contact before using the panic button.'); return; }
-    setPanicArmed(true); setPanicCountdown(3);
-    Animated.sequence([Animated.timing(panicAnim,{toValue:0.94,duration:100,useNativeDriver:true}),Animated.timing(panicAnim,{toValue:1,duration:300,useNativeDriver:true})]).start();
+    if(contacts.length === 0){
+      // Refuse only when the server has actually said there are none. A failed
+      // (or still running) request is not "no contacts" — the server holds the
+      // real list and alerts it, so an emergency must not be blocked by it.
+      if(contactsConfirmed){ Alert.alert('No trusted contacts', 'Add at least one trusted contact before using the panic button.'); return; }
+      if(loadErr.contacts){
+        Alert.alert(
+          "Couldn't load your trusted contacts",
+          friendlyError(loadErr.contacts, "We couldn't check who will be alerted.") + '\n\nYou can try loading them again, or send the alert anyway.',
+          [
+            { text: 'Cancel', style: 'cancel' },
+            { text: 'Retry', onPress: retryLoad },
+            { text: 'Send anyway', style: 'destructive', onPress: startPanicCountdown },
+          ],
+        );
+        return;
+      }
+    }
+    startPanicCountdown();
   };
 
   const toggleSetting = async (key: keyof UserSettings) => {
@@ -128,7 +176,7 @@ function NotificationsContent() {
     const next = { ...settings, [key]: !settings[key] };
     setSettings(next); // optimistic
     try { await updateSettings({ [key]: next[key] } as Partial<UserSettings>); }
-    catch { setSettings(settings); Alert.alert('Could not save', 'Setting was not updated.'); }
+    catch (e) { setSettings(settings); Alert.alert('Could not save', friendlyError(e, 'Setting was not updated.')); }
   };
 
   const handleNav=(item:typeof NAV[0])=>{ setNavTab(item.id); if(item.id!=='alerts')router.push(item.route as any); };
@@ -157,7 +205,9 @@ function NotificationsContent() {
           {loading && <ActivityIndicator color={colors.primary} style={{marginTop:30}}/>}
 
           {!loading && activeTab==='alerts' && (sos.length===0
-            ? <Text style={{color:colors.textFaint,textAlign:'center',marginTop:36,fontSize:13}}>No emergency alerts sent yet.{'\n'}Your SOS history will appear here.</Text>
+            ? (loadErr.sos
+              ? <LoadError error={loadErr.sos} fallback="Couldn't load your SOS history." onRetry={retryLoad} retrying={retrying} />
+              : <Text style={{color:colors.textFaint,textAlign:'center',marginTop:36,fontSize:13}}>No emergency alerts sent yet.{'\n'}Your SOS history will appear here.</Text>)
             : sos.map((a)=>{
                 const col = a.type==='emergency' ? colors.danger : colors.accent;
                 return (
@@ -173,6 +223,10 @@ function NotificationsContent() {
                   </View>
                 );
               }))}
+
+          {!loading && activeTab==='settings' && !settings && (
+            <LoadError error={loadErr.settings} fallback="Couldn't load your privacy settings." onRetry={retryLoad} retrying={retrying} />
+          )}
 
           {!loading && activeTab==='settings' && settings && (
             <View style={{marginTop:4}}>
@@ -205,9 +259,13 @@ function NotificationsContent() {
                   </LinearGradient>
                 </TouchableOpacity>
               </Animated.View>
-              <Text style={{color:colors.textFaint,fontSize:9,fontWeight:'800',letterSpacing:2}}>TRUSTED CONTACTS ({contacts.length})</Text>
+              <Text style={{color:colors.textFaint,fontSize:9,fontWeight:'800',letterSpacing:2}}>TRUSTED CONTACTS{contacts.length>0 || contactsConfirmed ? ` (${contacts.length})` : ''}</Text>
               {contacts.length===0
-                ? <Text style={{color:colors.textFaint,fontSize:12}}>No trusted contacts yet. Add them from a contact’s profile so they’re alerted in an emergency.</Text>
+                ? (loadErr.contacts
+                  ? <LoadError compact error={loadErr.contacts} fallback="Couldn't load your trusted contacts." onRetry={retryLoad} retrying={retrying} />
+                  : contactsConfirmed
+                    ? <Text style={{color:colors.textFaint,fontSize:12}}>No trusted contacts yet. Add them from a contact’s profile so they’re alerted in an emergency.</Text>
+                    : <ActivityIndicator color={colors.textFaint} style={{alignSelf:'flex-start'}}/>)
                 : contacts.map((c)=>(
                     <View key={c.userId} style={[S.settingRow,{borderColor:'rgba(239,68,68,0.15)'}]}>
                       <Text style={{fontSize:28}}>🛟</Text>

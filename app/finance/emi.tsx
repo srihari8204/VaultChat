@@ -9,6 +9,7 @@ import { num } from '../../utils/financeFormat';
 import { formatINR } from '../../utils/interest';
 import { emi, amortization } from '../../utils/finance';
 import { sharePdf, pdfDocument, kvTable, htmlTable } from '../../utils/financeIO';
+import { friendlyError } from '../../lib/friendlyError';
 
 import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 const LOAN_TYPES = ['Home', 'Car', 'Bike', 'Personal', 'Education', 'Business'];
@@ -51,7 +52,7 @@ export default function EmiCalc() {
     ]) + '<h3 style="margin-top:20px;font-size:14px;color:#6D3FA8">Amortization (first 12 months)</h3>' +
     htmlTable(['Month', 'EMI', 'Principal', 'Interest', 'Balance'],
       schedule.slice(0, 12).map(r => [r.month, formatINR(r.emi), formatINR(r.principal), formatINR(r.interest), formatINR(r.balance)]));
-    try { await sharePdf(pdfDocument('EMI Report', body), 'emi'); } catch (e: any) { Alert.alert('Share failed', e?.message ?? 'Try again'); }
+    try { await sharePdf(pdfDocument('EMI Report', body), 'emi'); } catch (e) { Alert.alert('Share failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
   };
 
   return (

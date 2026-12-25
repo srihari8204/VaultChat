@@ -14,12 +14,15 @@ import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getCachedUser } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { computeSafetyNumber, formatSafetyNumber } from '../services/security/safetyNumber';
 import { fetchIdentityKey, getVerifiedContacts, setContactVerified } from '../lib/verification';
 
 type State =
   | { kind: 'loading' }
   | { kind: 'unavailable'; reason: string }
+  | { kind: 'error'; error: unknown }
   | { kind: 'ready'; number: string };
 
 function useS() {
@@ -37,6 +40,7 @@ export default function VerifyContactScreen() {
 
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [verified, setVerified] = useState(false);
+  const [verifiedError, setVerifiedError] = useState<unknown>(null);
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
@@ -46,19 +50,23 @@ export default function VerifyContactScreen() {
       const myId = me?.id;
       if (!myId || !peerId) { setState({ kind: 'unavailable', reason: 'Missing account or contact.' }); return; }
 
+      // The safety number is still worth showing if only the "verified" flag
+      // failed to load — but say so, rather than presenting it as unverified.
+      let verifiedFailure: unknown = null;
       const [myKey, peerKey, verifiedList] = await Promise.all([
         fetchIdentityKey(myId),
         fetchIdentityKey(peerId),
-        getVerifiedContacts().catch(() => [] as string[]),
+        getVerifiedContacts().catch((e) => { verifiedFailure = e; return [] as string[]; }),
       ]);
 
       if (!myKey) { setState({ kind: 'unavailable', reason: 'Your encryption keys aren’t published yet. Open a chat once to set up E2EE, then try again.' }); return; }
       if (!peerKey) { setState({ kind: 'unavailable', reason: `${peerName} hasn’t set up end-to-end encryption yet, so there’s no safety number to compare.` }); return; }
 
       setVerified(verifiedList.includes(peerId));
+      setVerifiedError(verifiedFailure);
       setState({ kind: 'ready', number: computeSafetyNumber(myId, myKey, peerId, peerKey) });
-    } catch (e: any) {
-      setState({ kind: 'unavailable', reason: e?.message ?? 'Could not load the safety number.' });
+    } catch (e) {
+      setState({ kind: 'error', error: e });
     }
   }, [peerId, peerName]);
 
@@ -73,7 +81,7 @@ export default function VerifyContactScreen() {
       await setContactVerified(peerId, next);
     } catch (e: any) {
       setVerified(!next); // revert on failure
-      Alert.alert('Could not save', e?.message ?? 'Try again');
+      Alert.alert('Could not save', friendlyError(e, 'Please try again.'));
     } finally {
       setSaving(false);
     }
@@ -101,6 +109,10 @@ export default function VerifyContactScreen() {
           </View>
         )}
 
+        {state.kind === 'error' && (
+          <LoadError error={state.error} fallback="Couldn't load the safety number." onRetry={load} />
+        )}
+
         {state.kind === 'ready' && (
           <>
             <View style={S.card}>
@@ -114,6 +126,10 @@ export default function VerifyContactScreen() {
               not being intercepted. If the numbers ever differ, the keys changed — do not trust
               the chat until you re-verify.
             </Text>
+
+            {verifiedError != null && (
+              <LoadError compact error={verifiedError} fallback="Couldn't check whether you've already verified this contact." onRetry={load} style={{ paddingHorizontal: 0, marginBottom: 12 }} />
+            )}
 
             <TouchableOpacity
               style={[S.verifyBtn, verified ? S.verifyBtnOn : S.verifyBtnOff]}

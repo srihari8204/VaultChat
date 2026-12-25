@@ -9,16 +9,34 @@ import { ActivityIndicator, Alert, Animated, StyleSheet, Text, TouchableOpacity,
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { MpinInput } from '../components/auth/MpinInput';
-import { initProfile, onboarding, saveSecurityQuestions, setMpinRemote, onboardingError } from '../lib/onboarding';
+import { initProfile, lookupUser, onboarding, saveSecurityQuestions, setMpinRemote } from '../lib/onboarding';
+import { friendlyError } from '../lib/friendlyError';
+
+// Same rule as the server (authIsWeakMpin / authWeakMpins in routes/auth.go) —
+// keep the two in step, or the server rejects a PIN this screen accepted.
+const WEAK_MPINS = ['123456', '654321', '123123', '121212', '112233', '098765', '012345'];
 
 function isWeak(m: string, dobYear?: string): boolean {
   if (!/^\d{6}$/.test(m)) return true;
   if (/^(\d)\1{5}$/.test(m)) return true;
   if ('0123456789'.includes(m) || '9876543210'.includes(m)) return true;
-  if (['123456', '654321', '000000', '121212', '112233'].includes(m)) return true;
+  if (WEAK_MPINS.includes(m)) return true;
   if (dobYear && m.includes(dobYear)) return true;          // year-of-birth pattern
   return false;
 }
+
+// How far this app session has got with creating the account, per identity.
+// /auth/profile/init is not repeatable — once the account exists it answers 409
+// "already exists" — so a retry after a later step failed has to carry on from
+// the first step that has not succeeded, not start again. Module-level so it
+// also survives leaving this screen and coming back.
+let progress: {
+  key: string;
+  userId: string | null;
+  ticket: string | null;           // server's proof that this session created userId
+  createUnconfirmed: boolean;      // a create request went out and its outcome is unknown
+  savedAnswers: unknown;           // the answers array already saved for userId
+} | null = null;
 
 export default function OnboardMpin() {
   const { colors } = useTheme();
@@ -50,19 +68,52 @@ export default function OnboardMpin() {
     setBusy(true); setMsg(null);
     try {
       const st = onboarding.get();
-      const userId = await initProfile({
-        email: st.email, phone: st.phone, emailTicket: st.emailTicket,
-        firstName: st.firstName, lastName: st.lastName, dob: st.dob, status: st.status,
-        profilePicUrl: st.profilePicUrl,
-      });
-      await saveSecurityQuestions(userId, st.securityAnswers);
-      await setMpinRemote(userId, v);
+      const key = `${st.email}|${st.phone}`;
+      if (progress?.key !== key) progress = { key, userId: null, ticket: null, createUnconfirmed: false, savedAnswers: null };
+      const p = progress;
+
+      // 1. Create the account — once.
+      if (!p.userId) {
+        try {
+          // Also resumes an account this person created earlier but never
+          // finished (app closed before the MPIN was saved).
+          const made = await initProfile({
+            email: st.email, phone: st.phone, emailTicket: st.emailTicket,
+            firstName: st.firstName, lastName: st.lastName, dob: st.dob, status: st.status,
+            profilePicUrl: st.profilePicUrl,
+          });
+          p.userId = made.userId; p.ticket = made.onboardTicket;
+        } catch (e: any) {
+          const refused = typeof e?.status === 'number' && e.status >= 400 && e.status < 500;
+          // "Already exists" right after a create of ours whose reply never
+          // arrived: that account is the one this session made, so pick up its id.
+          if (e?.status === 409 && p.createUnconfirmed) {
+            const r = await lookupUser(st.email, st.phone);
+            if (r.exists && r.userId) p.userId = r.userId;
+          }
+          if (!p.userId) {
+            if (!refused) p.createUnconfirmed = true;
+            throw e;
+          }
+        }
+      }
+      const userId = p.userId;
+
+      // 2. Security answers (the server upserts, so a repeat is harmless).
+      if (p.savedAnswers !== st.securityAnswers) {
+        await saveSecurityQuestions(userId, st.securityAnswers, p.ticket);
+        p.savedAnswers = st.securityAnswers;
+      }
+
+      // 3. MPIN — this is what marks onboarding complete.
+      await setMpinRemote(userId, v, p.ticket);
+      progress = null;
       onboarding.set({ userId, mpin: v });                  // mpin kept (RAM) for the success login
       router.replace({ pathname: '/onboard-success', params: { userId } } as any);
     } catch (e: any) {
       setBusy(false);
       setPhase('set'); setFirst(''); setConfirm('');
-      Alert.alert('Could not finish setup', onboardingError(e, 'Please try again'));
+      Alert.alert('Could not finish setup', friendlyError(e, 'Please try again.'));
     }
   };
 

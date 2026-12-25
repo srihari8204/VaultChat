@@ -6,6 +6,7 @@
 // leaves the device; "verified" means we actually signed a fresh challenge and
 // verified it against the public key. No blockchain, no gas, no fabrication.
 
+import { friendlyError } from '../lib/friendlyError';
 import { StatusBar } from 'expo-status-bar';
 import { BRAND_ACCENT } from '../constants/theme';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -58,7 +59,7 @@ export default function DecentralizedIDScreen() {
       setVerified(await proveControl());
       Alert.alert('Identity created', 'Your Ed25519 keypair was generated on-device. The private key is sealed in your keystore.');
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not create identity');
+      Alert.alert('Error', friendlyError(e, 'Could not create identity'));
     } finally {
       setCreating(false);
     }

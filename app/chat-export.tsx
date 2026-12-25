@@ -15,7 +15,8 @@ import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { type Palette, BRAND_ACCENT } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { getMessages, type Message } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import { getMessages, hydrateMessages, looksEncrypted, type Message } from '../lib/chatService';
 import { getCurrentUserAsync } from './(constants)/authService';
 
 const PAGE = 200;
@@ -43,7 +44,9 @@ export default function ChatExportScreen() {
     let before: number | undefined;
     for (let i = 0; i < 500; i++) {
       const page = await getMessages(chatId, { before, limit: PAGE });
-      all.push(...page);
+      // The server only has ciphertext. Decrypt each page the way the chat
+      // screen does, or the export is a file of encrypted envelopes.
+      all.push(...await hydrateMessages(chatId, page).catch(() => page));
       setMsgCount(all.length);
       if (page.length < PAGE) break;
       before = page[page.length - 1].id; // oldest id in this (desc) page
@@ -56,17 +59,30 @@ export default function ChatExportScreen() {
 
   const senderLabel = (m: Message, myId: string) => (m.senderId === myId ? 'You' : peerName);
 
+  // The readable text of a decrypted message. A media message's content is a
+  // JSON envelope that also carries the file's key — only its caption may ever
+  // be written to an export. '' when this device could not decrypt it.
+  const textOf = (m: Message): string => {
+    const c = m.content || '';
+    if (!c || looksEncrypted(c)) return '';
+    if (m.type === 'text') return c;
+    try { const j = JSON.parse(c); if (j && j.mk) return typeof j.t === 'string' ? j.t : ''; } catch { /* plain caption */ }
+    return c;
+  };
+
   const bodyOf = (m: Message): string => {
     if (m.deletedAt) return '[deleted]';
+    const t = textOf(m);
+    const cap = t ? ' ' + t : '';
     switch (m.type) {
-      case 'text': return m.content || '';
-      case 'image': return '[Image]' + (m.content ? ' ' + m.content : '');
-      case 'video': return '[Video]' + (m.content ? ' ' + m.content : '');
+      case 'text': return t || (m.content ? '[Encrypted message — could not be read on this device]' : '');
+      case 'image': return '[Image]' + cap;
+      case 'video': return '[Video]' + cap;
       case 'audio': return '[Voice message]';
-      case 'file': return '[File]' + (m.content ? ' ' + m.content : '');
+      case 'file': return '[File]' + cap;
       case 'location': return '[Location]';
-      case 'sticker': return '[Sticker ' + (m.content || '') + ']';
-      case 'poll': return '[Poll] ' + (m.content || '');
+      case 'sticker': return t ? '[Sticker ' + t + ']' : '[Sticker]';
+      case 'poll': return '[Poll]' + cap;
       default: return '[' + m.type + ']';
     }
   };
@@ -95,7 +111,7 @@ export default function ChatExportScreen() {
       await fn(msgs, me?.id ?? '');
       setProgress('');
     } catch (e: any) {
-      Alert.alert('Export failed', e?.message ?? 'Something went wrong');
+      Alert.alert('Export failed', friendlyError(e, "Couldn't export this chat. Please try again."));
     } finally {
       setExporting(false);
     }

@@ -25,6 +25,7 @@ import {
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { sendMessage } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
 
 const { width: SW } = Dimensions.get('window');
 // 8 stickers per row, with padding/gaps factored in
@@ -69,7 +70,7 @@ export default function StickerPickerScreen() {
       });
       router.back();
     } catch (e: any) {
-      Alert.alert('Send failed', e?.message ?? 'Try again');
+      Alert.alert('Send failed', friendlyError(e, 'Couldn’t send this sticker.'));
     } finally {
       setSending(false);
     }

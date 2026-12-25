@@ -9,6 +9,8 @@
 //
 // NOTE: WebRTC can only be fully validated on real devices/networks.
 
+import { getChat } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, StatusBar, StyleSheet, Text, TouchableOpacity, View, ScrollView } from 'react-native';
@@ -38,6 +40,22 @@ type Peer = { pc: RTCPeerConnection; url: string | null; name: string };
  * engine-backed renderer or the original body, both drawing the same grid from
  * the same styles and speaking the same wire.
  */
+/** uid → display name for this group's members, so a tile can say who it is. */
+function useMemberNames(chatId: string): Record<string, string> {
+  const [names, setNames] = useState<Record<string, string>>({});
+  useEffect(() => {
+    let live = true;
+    getChat(String(chatId)).then((c) => {
+      if (!live) return;
+      const m: Record<string, string> = {};
+      for (const x of c.members || []) if (x.name) m[x.userId] = x.name;
+      setNames(m);
+    }).catch(() => { /* tiles fall back to "Connected" */ });
+    return () => { live = false; };
+  }, [chatId]);
+  return names;
+}
+
 export default function GroupCallActive() {
   return CALL_ENGINE_V2 ? <GroupCallEngine /> : <GroupCallLegacy />;
 }
@@ -45,21 +63,25 @@ export default function GroupCallActive() {
 /** One remote participant. Memoized and subscribed to its OWN peer, so a tile
  *  re-renders when that peer's stream changes and not when anyone else's does. */
 const ParticipantTile = memo(function ParticipantTile(
-  { uid, width, isVideo, onModerate }: {
+  { uid, width, isVideo, onModerate, fallbackName }: {
     uid: string; width: string; isVideo: boolean; onModerate?: (uid: string, name: string) => void;
+    /** The member's name from the group roster, for when the call has none. */
+    fallbackName?: string;
   },
 ) {
   const { colors } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const p = useParticipant(uid);
   const url = p?.streamUrl ?? null;
-  const name = p?.name || (url ? 'Connected' : 'Connecting…');
+  // The call wire carries no names, so tiles read "Connected" for everyone.
+  const who = p?.name || fallbackName || '';
+  const name = who ? (url ? who : `${who} · connecting…`) : (url ? 'Connected' : 'Connecting…');
   return (
     <TouchableOpacity
       style={[S.tile, { width: width as any }]}
       activeOpacity={onModerate ? 0.7 : 1}
       disabled={!onModerate}
-      onPress={() => onModerate?.(uid, name)}
+      onPress={() => onModerate?.(uid, who || 'Participant')}
     >
       {isVideo && url
         ? <RTCView streamURL={url} style={S.video} objectFit="cover" />
@@ -93,6 +115,7 @@ function GroupCallEngine() {
   const { chatId, video, name, members } = useLocalSearchParams<{
     chatId: string; video?: string; name?: string; members?: string;
   }>();
+  const memberNames = useMemberNames(chatId);
   const isVideo = video === '1';
 
   const status      = useCallStatus();
@@ -171,6 +194,7 @@ function GroupCallEngine() {
           <ParticipantTile
             key={uid} uid={uid} width={tileW} isVideo={isVideo}
             onModerate={canModerate ? moderate : undefined}
+            fallbackName={memberNames[uid]}
           />
         ))}
       </ScrollView>
@@ -207,6 +231,7 @@ function GroupCallLegacy() {
   const router = useRouter();
   const { chatId, video, name } = useLocalSearchParams<{ chatId: string; video?: string; name?: string }>();
   const isVideo = video === '1';
+  const memberNames = useMemberNames(chatId);
 
   const [localUrl, setLocalUrl] = useState<string | null>(null);
   const [peers, setPeers] = useState<Record<string, Peer>>({});
@@ -259,7 +284,7 @@ function GroupCallLegacy() {
         const sealed = await newCallCipher(uid, pc.localDescription);
         if (sealed) ciphersRef.current[uid] = sealed.cipher;
         s.emit('webrtc_offer', { to: uid, chatId, sdp: sealed ? sealed.offerWire : pc.localDescription });
-      } catch (err: any) { setError(err?.message ?? 'offer failed'); }
+      } catch (err: any) { setError(friendlyError(err, "Couldn't connect to a participant.")); }
     }
     return pc;
   }, [chatId]);
@@ -303,7 +328,7 @@ function GroupCallLegacy() {
             const answer = await pc.createAnswer();
             await pc.setLocalDescription(answer);
             s.emit('webrtc_answer', { to: from, chatId, sdp: cipher.seal(pc.localDescription) });
-          } catch (err: any) { setError(err?.message ?? 'answer failed'); }
+          } catch (err: any) { setError(friendlyError(err, "Couldn't connect to a participant.")); }
         };
         const onAnswer = async ({ from, sdp }: any) => {
           const pc = pcsRef.current[from];
@@ -346,7 +371,7 @@ function GroupCallLegacy() {
         ];
         s.emit('join_call', { chatId });
       } catch (err: any) {
-        if (!cancelled) { setError(err?.message ?? 'Could not start the call'); }
+        if (!cancelled) { setError(friendlyError(err, 'Could not start the call')); }
       }
     })();
 
@@ -400,7 +425,9 @@ function GroupCallLegacy() {
             {isVideo && p.url
               ? <RTCView streamURL={p.url} style={S.video} objectFit="cover" />
               : <View style={S.audioTile}>{p.url ? <RTCView streamURL={p.url} style={{ width: 1, height: 1 }} /> : null}<Ionicons name="person" size={34} color="#fff" /></View>}
-            <Text style={S.tileName} numberOfLines={1}>{p.url ? (p.name || 'Connected') : 'Connecting…'}</Text>
+            <Text style={S.tileName} numberOfLines={1}>
+              {(() => { const who = p.name || memberNames[uid] || ''; return who ? (p.url ? who : `${who} · connecting…`) : (p.url ? 'Connected' : 'Connecting…'); })()}
+            </Text>
           </View>
         ))}
       </ScrollView>

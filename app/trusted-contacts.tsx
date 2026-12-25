@@ -1,6 +1,9 @@
 // app/trusted-contacts.tsx — Trusted (emergency) Contacts (Postgres-backed).
 //
-// Up to 3 contacts alerted on duress-PIN / new-device / panic events.
+// Up to 3 contacts who are alerted when you send an Emergency SOS
+// (app/emergency-sos.tsx → POST /user/sos). That is the ONLY thing they are
+// used for: nothing notifies them about a duress PIN or a new-device sign-in,
+// so the copy on this screen must not promise either.
 // Backed by /contacts/trusted (list/add-by-VaultID/remove). No Firestore.
 
 import { brandAlpha } from '../constants/theme';
@@ -13,6 +16,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { listTrustedContacts, addTrustedContact, removeTrustedContact, type TrustedContact } from '../lib/chatService';
 
 const MAX_TRUSTED = 3;
@@ -29,18 +34,21 @@ export default function TrustedContactsScreen() {
   const router = useRouter();
   const [trusted, setTrusted] = useState<TrustedContact[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   const [adding, setAdding] = useState(false);
   const [searchId, setSearchId] = useState('');
   const [searching, setSearching] = useState(false);
 
-  const load = useCallback(async (hasCache: boolean) => {
+  const load = useCallback(async () => {
     try {
       const list = await listTrustedContacts();
       setTrusted(list);
+      setLoadError(null);
       writeCache(CACHE_KEY, list);
     }
-    // Keep cached contacts if we have them; only alert on a cold load.
-    catch (e: any) { if (!hasCache) Alert.alert('Error', e?.message ?? 'Failed to load'); }
+    // Keep whatever is on screen (cached contacts); the error is shown above it.
+    catch (e) { setLoadError(e); }
     finally { setLoading(false); }
   }, []);
 
@@ -48,9 +56,18 @@ export default function TrustedContactsScreen() {
     (async () => {
       const cached = await readCache<TrustedContact[]>(CACHE_KEY);
       if (cached) { setTrusted(cached); setLoading(false); }
-      await load(!!cached);
+      await load();
     })();
   }, [load]);
+
+  const retry = async () => {
+    setRetrying(true);
+    await load();
+    setRetrying(false);
+  };
+
+  // The list could not be loaded and there is nothing cached to show.
+  const loadFailed = loadError != null && trusted.length === 0;
 
   const addByVaultId = async () => {
     const id = searchId.trim().toLowerCase().replace('@', '');
@@ -63,7 +80,7 @@ export default function TrustedContactsScreen() {
       setSearchId(''); setAdding(false);
       Alert.alert('Added', `${added.name || id} is now a trusted contact.`);
     } catch (e: any) {
-      Alert.alert('Could not add', e?.message ?? 'Try again');
+      Alert.alert('Could not add', friendlyError(e, "Couldn't add that contact. Please try again."));
     } finally {
       setSearching(false);
     }
@@ -76,7 +93,7 @@ export default function TrustedContactsScreen() {
         const prev = trusted;
         setTrusted(list => list.filter(t => t.userId !== c.userId));
         try { await removeTrustedContact(c.userId); }
-        catch (e: any) { setTrusted(prev); Alert.alert('Error', e?.message ?? 'Failed'); }
+        catch (e: any) { setTrusted(prev); Alert.alert('Error', friendlyError(e, "Couldn't remove that contact. Please try again.")); }
       } },
     ]);
   };
@@ -98,13 +115,19 @@ export default function TrustedContactsScreen() {
           <Ionicons name="shield-checkmark" size={26} color={colors.primary} />
           <Text style={s.infoTitle}>Emergency Contacts</Text>
           <Text style={s.infoDesc}>
-            These contacts are silently notified with your location if you activate the duress PIN, and when your account is accessed from a new device.
+            These are the people VaultChat alerts when you send an Emergency SOS. They get a notification that you need help, with your location when it is available.
           </Text>
-          <Text style={s.infoStat}>{trusted.length}/{MAX_TRUSTED} contacts set</Text>
+          {!loadFailed && <Text style={s.infoStat}>{trusted.length}/{MAX_TRUSTED} contacts set</Text>}
         </View>
+
+        {loadError != null && !loadFailed && (
+          <LoadError compact error={loadError} fallback="Couldn't refresh your trusted contacts." onRetry={retry} retrying={retrying} />
+        )}
 
         {loading ? (
           <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
+        ) : loadFailed ? (
+          <LoadError error={loadError} fallback="Couldn't load your trusted contacts." onRetry={retry} retrying={retrying} />
         ) : (
           <FlatList
             data={trusted}
@@ -166,9 +189,8 @@ export default function TrustedContactsScreen() {
 
         <View style={s.alertInfo}>
           <Text style={s.alertTitle}>What trusted contacts receive:</Text>
-          <Text style={s.alertItem}>🚨 Duress PIN activation — location + emergency alert</Text>
-          <Text style={s.alertItem}>📱 New device login — device info + location</Text>
-          <Text style={s.alertItem}>🆘 Panic button — instant location share</Text>
+          <Text style={s.alertItem}>🆘 Emergency SOS — a notification that you need help, with a map link to your location when it is available</Text>
+          <Text style={s.alertItem}>They are only alerted when you send an SOS yourself. Nothing else in VaultChat notifies them.</Text>
         </View>
       </View>
     </View>
