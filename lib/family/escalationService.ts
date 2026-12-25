@@ -112,9 +112,13 @@ export async function requestCheckin(i: RequestCheckinInput): Promise<Ladder> {
     at: Date.now(),
   });
 
+  // The request first, and only then the ladder: started without it, it went on
+  // to an emergency alert about somebody who was never asked.
+  const text = auditRequest(ladder);
+  await sendMessage(i.circleId, text, 'system');
   const all = await listLadders(i.circleId);
   await writeLadders(i.circleId, [...all, ladder]);
-  await audit(i.circleId, auditRequest(ladder), i.meId, i.meName, 'checkin', i.meId);
+  await recordAlert({ circleId: i.circleId, kind: 'checkin', actorId: i.meId, actorName: i.meName, text });
   return ladder;
 }
 
@@ -123,11 +127,12 @@ export async function requestCheckin(i: RequestCheckinInput): Promise<Ladder> {
 /**
  * The MEMBER's side: post the confirmation. The guardian's device cancels its
  * ladder when it ingests this line, so this works from any device the member
- * happens to be holding.
+ * happens to be holding. Throws when it could not be sent: the others go on
+ * waiting for it, and an emergency alert may follow.
  */
 export async function confirmImOk(circleId: string, meId: string, meName: string): Promise<void> {
   const text = auditCancelled(meName);
-  sendMessage(circleId, text, 'system').catch(() => {});
+  await sendMessage(circleId, text, 'system');
   await recordAlert({ circleId, kind: 'checkin', actorId: meId, actorName: meName, text });
   // Cancel locally too, for the case where a guardian checks in on themselves.
   await onMemberConfirmedOk(circleId, meId);

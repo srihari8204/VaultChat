@@ -117,16 +117,17 @@ async function main() {
       `${focusBodies.length} found`);
     const focus = compile(
       ['getLock', 'verifyBiometric', 'chatId', 'setLockState', 'setLockInfo',
-       'setLockPin', 'setLockErr', 'setLockBio'],
+       'setLockPin', 'setLockErr', 'setLockBio', 'isClearedChat', 'setCleared'],
       focusBodies[0],
     );
-    const onFocus = async (lock: any, sensor: boolean, unreadable = false) => {
+    const onFocus = async (lock: any, sensor: boolean, unreadable = false, cleared = false) => {
       const st = { state: 'never-set', info: 'never-set' as any, bio: 'never-set' as any };
       focus(
         async () => { if (unreadable) throw new Error('lock table unreadable'); return lock; },
         async () => sensor, 'chat-1',
         (s: string) => { st.state = s; }, (i: any) => { st.info = i; },
         () => {}, () => {}, (b: boolean) => { st.bio = b; },
+        async () => cleared, () => {},
       );
       for (let i = 0; i < 8; i++) await Promise.resolve();   // drain the microtasks
       return st;
@@ -140,6 +141,8 @@ async function main() {
       (await onFocus({ lockMethod: 'biometric' }, false)).state === 'locked');
     check("a 'pin' chat is never opened by the sensor",
       (await onFocus({ lockMethod: 'pin', pinHash: 'h' }, true)).state === 'locked');
+    check('emptying a chat with "Clear chat" does not lift its lock',
+      (await onFocus({ lockMethod: 'pin', pinHash: 'h' }, true, false, true)).state === 'locked');
     check('an unlocked chat opens without ceremony', (await onFocus(null, false)).state === 'open');
     const broke = await onFocus(null, false, true);
     check('an unreadable lock table fails CLOSED', broke.state === 'locked' && broke.info === null,

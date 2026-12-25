@@ -1131,7 +1131,7 @@ export default function FamilySpaceScreen() {
               meId: me.id, meName: me.name,
             });
             setBump((b) => b + 1);
-          } catch (e: any) { Alert.alert('Check-in', e?.message ?? 'Could not send the request.'); }
+          } catch (e: any) { Alert.alert('Check-in', friendlyError(e, 'Could not send the request.')); }
         } },
       ],
     );

@@ -75,13 +75,13 @@ check('4. a failed reminder cancel is surfaced, not swallowed',
 // ── C.5 clear chat ──────────────────────────────────────────────────────────
 const clearIdx = CHAT.indexOf('await clearChatMessages(chatId)');
 check('5. Clear chat still hides server-side',
-  clearIdx > 0 && CHAT.includes('await setHidden(chatId, true);'));
+  clearIdx > 0 && CHAT.includes('await setHidden(chatId, true, true);'));
 check('6. the server-side hide is not swallowed',
-  !/try \{ await setHidden\(chatId, true\); \} catch \{\s*\}/.test(CHAT),
+  !/try \{ await setHidden\(chatId, true, true\); \} catch \{\s*\}/.test(CHAT),
   'swallowed, the screen pops back looking cleared and sync pulls the history back');
 {
   const slice = CHAT.slice(clearIdx, clearIdx + 1200);
-  const hide = slice.indexOf('await setHidden(chatId, true);');
+  const hide = slice.indexOf('await setHidden(chatId, true, true);');
   check('7. the success-looking pop happens after the hide, never before',
     hide >= 0 && slice.indexOf('router.back()') > hide);
 }
