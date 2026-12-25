@@ -2609,8 +2609,8 @@ export async function archiveChat(chatId: string, archived: boolean): Promise<vo
 }
 // Hide / unhide a chat. Hidden chats vanish from the default GET /chats
 // response and the realtime list refresh; they're still reachable via
-// the PIN-gated /hidden-chats screen.
-export async function setHidden(chatId: string, hidden: boolean): Promise<void> {
+// the PIN-gated /hidden-chats screen. `cleared`: see lib/clearedChats.
+export async function setHidden(chatId: string, hidden: boolean, cleared = false): Promise<void> {
   await api(`/chats/${encodeURIComponent(chatId)}/hidden`, {
     method: 'PATCH',
     json: { hidden },
@@ -2618,6 +2618,7 @@ export async function setHidden(chatId: string, hidden: boolean): Promise<void> 
   // The on-device copy too: the list refresh cannot tell it, so the chat came
   // back at the next cold start and opened offline without its PIN.
   try { await require('./localDb').setCachedChatHidden(chatId, hidden); } catch {}
+  try { await require('./clearedChats').setClearedChat(chatId, hidden && cleared); } catch {}
 }
 
 // Per-chat notification sound — value is the Android channelId the client

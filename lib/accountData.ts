@@ -7,7 +7,7 @@
 //   takeOverDevice()   every sign-in, before the session is stored: a DIFFERENT
 //                      account asks first, then erases the previous one's data.
 //   eraseDeviceOnlyData()  what a sign-out keeps: account switch, account
-//                      deletion, security wipe.
+//                      deletion.
 //
 // A sign-out keeps the notes, the vault files and the finance records: they have
 // no copy on the server, and the same person usually signs back in. They used to
@@ -107,7 +107,7 @@ export async function purgeChatLeftovers(): Promise<void> {
 }
 
 /** Erase what a sign-out keeps for its owner, after purgeAccountData(): another
- *  account takes the phone over, the account was deleted, or a security wipe.
+ *  account takes the phone over, or the account was deleted.
  *  Asks nothing, needs no session, never throws. NOT the finance records and
  *  shopping lists (interest.db, shopbook_lists.db): their rows carry a user id,
  *  so the next account does not see them, and they may be the only copy. */
@@ -166,7 +166,11 @@ export function signInAfter(purge: Promise<unknown>): void { purging = purge; }
  * nothing has been erased then, and the new session is given back.
  */
 export async function takeOverDevice(userId: string, refreshToken: string): Promise<void> {
-  await quietly(() => purging, 30_000);
+  // Never go on while it still runs: its last steps would erase the new session's
+  // keys and messages. Trying again just waits for it once more.
+  let done = false;
+  await quietly(() => Promise.resolve(purging).catch(() => {}).then(() => { done = true; }), 30_000);
+  if (!done) throw new Error('Still clearing the previous session from this phone. Try again in a moment.');
   if (signInPlan(await owner(), userId) === 'ask') {
     if (!(await askToErase())) {
       await quietly(() => require('./api').api('/auth/logout', { method: 'POST', json: { refreshToken }, auth: false }));

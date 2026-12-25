@@ -516,7 +516,12 @@ export async function backupToGoogleDrive(interactive = true): Promise<{ message
 export async function restoreFromGoogleDrive(userSecret?: string): Promise<number> {
   const blob = await driveDownload();
   if (!blob) throw new Error('No backup found');
-  return applyEncryptedBackup(await readSecret(blob, userSecret), blob);
+  const n = await applyEncryptedBackup(await readSecret(blob, userSecret), blob);
+  // The Drive copy was the one worth keeping, so automatic backups may run again.
+  // Not when the account holds one too: that one has still not been restored.
+  const account = await cloudBackupMeta().catch(() => ({ exists: true }));
+  if (!account.exists && !('unavailable' in account)) await linkBackup(AsyncStorage).catch(() => {});
+  return n;
 }
 
 // ── Local file backups ("Databases" folder) ──────────────────────────────

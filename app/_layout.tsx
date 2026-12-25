@@ -60,7 +60,7 @@ import { attachTapHandler, routeNotificationTap } from '../lib/push';
 import { notify as notifyMessage, setSelfId } from '../lib/messageNotifications';
 import { addPersistentListener, getSocket } from '../lib/socket';
 import {
-  registerForCalls, refreshCallRegistration, getInitialCallIntent, drainDeclinedCall, drainNativeCallLog,
+  registerForCalls, refreshCallRegistration, getInitialCallIntent, drainDeclinedCall, drainNativeCallLog, ringEndedNatively,
   dismissIncomingNotification, quietIncomingNotification, setOverLockScreen,
 } from '../lib/CallService';
 import { getPushOutcome } from '../lib/pushRegistration';
@@ -455,7 +455,7 @@ function RootLayoutInner() {
       }
       void refreshCallRegistration().catch(() => {});
       refreshSelf();
-      // The sign-out cancelled this account's finance reminders: put them back.
+      // The sign-out cancelled this account's finance and note reminders: put them back.
       void (async () => {
         const { getCurrentUserAsync } = await import('./(constants)/authService');
         const { listReminders } = await import('../db/reminders');
@@ -463,6 +463,7 @@ function RootLayoutInner() {
         const u = await getCurrentUserAsync();
         if (u?.id) await rearmReminders(await listReminders(String(u.id)));
       })().catch(() => {});
+      import('../lib/notesReminders').then(m => m.rearmNoteReminders()).catch(() => {});
     });
 
     // Nothing in this effect gates the first render.
@@ -474,7 +475,7 @@ function RootLayoutInner() {
     // A CALL THAT CANNOT BE OPENED YET: answered from a notification while the
     // app is locked, or a group ring that arrived behind another app. Opened
     // when that changes, unless the ring is over by then.
-    let held: { chatId: string; peerUid: string; until: number; open: () => void } | null = null;
+    let held: { chatId: string; peerUid: string; until: number; open: () => void; answered?: boolean } | null = null;
     const openHeld = () => {
       const h = held;
       held = null;
@@ -555,6 +556,9 @@ function RootLayoutInner() {
       const active = getActiveCall();
       if (active && active.peerUid === data.from && !data.group) return;   // call-waiting same peer
       if (getRingingPeer() === data.from) return;                          // de-dupe repeated rings
+      // Already answered, waiting for the unlock. The caller rings again every 3 s,
+      // and a ring screen put up now would be closed by that unlock, answer and all.
+      if (held?.answered && held.peerUid === data.from && Date.now() < held.until) { held.until = Date.now() + RING_TIMEOUT_MS; return; }
       // EMPTY, not the placeholder string, when the signal carries no name.
       //
       // The call screens resolve a blank peerName via getChat(chatId) — but the
@@ -861,7 +865,7 @@ function RootLayoutInner() {
           if (at === '/onboard') return;   // it rang for the account that signed out
           if (at === '/app-lock' && (answer || !(await getAccessToken().catch(() => null)))) {
             if (answer) quietIncomingNotification();
-            held = { chatId: call.chatId, peerUid: call.peerUid, until: Date.now() + RING_TIMEOUT_MS, open };
+            held = { chatId: call.chatId, peerUid: call.peerUid, until: Date.now() + RING_TIMEOUT_MS, open, answered: answer };
             return;
           }
           open();
@@ -880,6 +884,7 @@ function RootLayoutInner() {
         }
       } catch {}
       await drainNativeCallLog();
+      if (held && !held.answered && ringEndedNatively(held.chatId, held.until - RING_TIMEOUT_MS)) held = null;
     };
     const launchIntentSub = AppState.addEventListener('change', (s) => {
       if (s !== 'active') return;

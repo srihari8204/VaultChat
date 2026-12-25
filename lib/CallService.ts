@@ -254,8 +254,19 @@ export async function drainNativeCallLog(): Promise<number> {
   if (!has()) return 0;
   try {
     const raw = await VaultCalls.consumePendingCallLog?.();
-    return raw ? await importNativeCalls(JSON.parse(raw)) : 0;
+    if (!raw) return 0;
+    const calls = JSON.parse(raw);
+    for (const c of calls) endedNatively.set(String(c?.callId ?? ''), Number(c?.at) || 0);
+    return await importNativeCalls(calls);
   } catch { return 0; }
+}
+
+const endedNatively = new Map<string, number>();
+/** Did a ring in this chat, no older than `since`, end without the app? For a
+ *  GROUP ring declined on the notification this is the only word of it. Whoever
+ *  drained the list first (the Calls tab does too), the answer is here. */
+export function ringEndedNatively(chatId: string, since: number): boolean {
+  return (endedNatively.get(chatId) ?? 0) >= since;
 }
 
 export type InitialCallIntent = {

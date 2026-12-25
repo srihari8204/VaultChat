@@ -279,10 +279,24 @@ func sbConsumeOrder(ctx context.Context, tx pgx.Tx, shopID, orderID, actor strin
 		// order accepted before tracking was switched on reaches here.
 		reserved := -held[l.ProductID]
 		delete(held, l.ProductID)
+		// Weighed at the counter, an order can come to more than the count says is
+		// there. The goods are in the customer's hands, so it is the count that is
+		// wrong: take what it has that is not promised to other orders and say so
+		// in the movement. Refusing left an order nobody could complete or bill.
+		var free int64
+		err := tx.QueryRow(ctx, `SELECT `+sbCents("on_hand - reserved")+` FROM shopbook_stock WHERE product_id=$1 FOR UPDATE`,
+			l.ProductID).Scan(&free)
+		if err != nil && !db.NoRows(err) {
+			return err
+		}
+		taken, reason := min(l.Qty100, max(0, free-reserved)), "order collected"
+		if taken < l.Qty100 {
+			reason = fmt.Sprintf("order collected; %.2f more than the stock count", float64(l.Qty100-taken)/100)
+		}
 		ok, err := sbApplyMove(ctx, tx, sbMove{
 			ShopID: shopID, ProductID: l.ProductID, Kind: "sale",
-			OnHand: -l.Qty100, Reserved: reserved, Unit: l.Unit, Actor: actor,
-			RefEntity: "order", RefID: orderID, Reason: "order collected",
+			OnHand: -taken, Reserved: reserved, Unit: l.Unit, Actor: actor,
+			RefEntity: "order", RefID: orderID, Reason: reason,
 		})
 		if err != nil {
 			return err

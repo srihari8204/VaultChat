@@ -83,6 +83,15 @@ export async function deleteCircle(circleId: string, myId: string): Promise<void
   // Every step must succeed before the circle is reported deleted. Ignoring the
   // failures said "deleted", offline, while everyone was still in it.
   const members = await circleMembers(circleId).catch((e) => { if (alreadyOut(e)) return [] as CircleMember[]; throw e; });
+  // Checked before anyone is removed: an admin cannot remove the owner or another
+  // admin, so for them this emptied half the circle and then failed for ever.
+  if (members.length) {
+    const roles = (await getChat(circleId)).members?.filter((m: ChatMember) => !m.leftAt) ?? [];
+    const iOwn = roles.some((m: ChatMember) => String(m.userId) === myId && m.role === 'owner');
+    if (!iOwn && roles.some((m: ChatMember) => String(m.userId) !== myId && (m.role === 'owner' || m.role === 'admin'))) {
+      throw new Error('Only the owner can delete this circle. You can leave it instead.');
+    }
+  }
   let failed = 0;
   for (const m of members) {
     if (m.id === myId) continue;

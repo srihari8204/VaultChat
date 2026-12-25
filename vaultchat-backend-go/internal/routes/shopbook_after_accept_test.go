@@ -139,6 +139,24 @@ func TestShopAfterAccept(t *testing.T) {
 	row(`SELECT SUM(refund_total) FROM shopbook_return WHERE order_id=$1`, []any{id}, &refunded)
 	want("refunded in all", refunded, 125) // 2.5 × 100, half off
 
+	// ── weighed heavier than the count allows, with another order waiting ──
+	heavy, items := accepted(`,"idempotencyKey":"a3"`)
+	other, _ := accepted(`,"idempotencyKey":"a4"`)
+	exec(`UPDATE shopbook_stock SET on_hand=4 WHERE product_id=$1`, dal) // 2 for each order, none spare
+	for _, st := range []string{"preparing", "packing"} {
+		post(owner, "/shopbook/my-shop/orders/"+heavy+"/status", `{"status":"`+st+`"}`)
+	}
+	code, bill = post(owner, "/shopbook/my-shop/orders/"+heavy+"/bill", `{"lines":[{"id":"`+items["Dal"]+`","fulfilledQty":2.18}]}`)
+	want("billed as weighed", fmt.Sprint(code, bill["total"]), "200 736") // 3 × 100 + 2.18 × 200
+	post(owner, "/shopbook/my-shop/orders/"+heavy+"/status", `{"status":"ready"}`)
+	code, out = post(cust, "/shopbook/orders/"+heavy+"/collected", "")
+	want("collected all the same", fmt.Sprint(code, out["error"]), "200 <nil>")
+	want("the other order keeps its share", stock(dal), "2/2")
+	var why string
+	row(`SELECT reason FROM shopbook_stock_movement WHERE ref_id=$1 AND product_id=$2 AND kind='sale'`, []any{heavy, dal}, &why)
+	want("and the owner can see why", why, "order collected; 0.18 more than the stock count")
+	post(owner, "/shopbook/my-shop/orders/"+other+"/status", `{"status":"cancelled","reason":"x"}`)
+
 	// ── a stranger cannot be turned into a customer ──
 	code, _ = post(owner, "/shopbook/my-shop/customers/"+stranger+"/credit-limit", `{"creditLimit":500}`)
 	want("credit limit for a stranger", code, 403)

@@ -34,16 +34,18 @@ assert.match(layout.slice(layout.indexOf('const offHold ='), layout.indexOf('con
 assert.match(layout, /=== 'lock-alarm'\) \{\s*openFromTap\('\/lock-alert'\)/, 'through the app lock, not around it');
 
 // Notes and vault files: kept by a sign-out (their folders are not among the
-// purged roots), erased with everything they need by the three real endings.
+// purged roots), erased with everything they need by the two real endings.
 const erase = data.slice(data.indexOf('export async function eraseDeviceOnlyData'), data.indexOf('async function owner'));
 for (const dir of ['vault/', 'VaultScans/', 'note_attachments/', 'wallpapers/']) assert.ok(erase.includes(`'${dir}'`), dir);
 assert.match(erase, /deleteItemAsync\(OWNER_KEY\)/);
-assert.ok(!/Alert|askToErase|\bapi\(/.test(erase), 'the security wipe runs it: no question, no session');
-for (const [file, call] of [['app/delete-account.tsx', 'logoutUser()'], ['services/securityService.ts', 'purgeAccountData()']] as const) {
+assert.ok(!/Alert|askToErase|\bapi\(/.test(erase), 'it runs with no session and nobody to answer');
+for (const [file, call] of [['app/delete-account.tsx', 'logoutUser()'], ['lib/accountData.ts', "require('../app/(constants)/authService').purgeAccountData()"]] as const) {
   const s = src(file);
   const first = s.indexOf(`await ${call}`) + 1 || s.indexOf(`.${call}`) + 1;
   assert.ok(first > 0 && s.indexOf('eraseDeviceOnlyData()', first) > first, `${file}: erases what the sign-out keeps`);
 }
+// One false alarm must not destroy the only copy of somebody's notes.
+assert.ok(!src('services/securityService.ts').includes('eraseDeviceOnlyData'), 'a security wipe keeps them');
 const auth = src('app/(constants)/authService.ts');
 assert.ok(!auth.includes('eraseDeviceOnlyData'), 'an ordinary sign-out keeps them');
 const roots = src('lib/storageRoots.ts');
@@ -56,6 +58,9 @@ for (const [file, n] of [['lib/onboarding.ts', 1], ['app/(constants)/authService
   assert.equal(spots.length, n, `${file}: a new sign-in path? It needs takeOverDevice too`);
   for (const before of spots) assert.match(before.slice(-260), /takeOverDevice\(/, file);
 }
+// A purge that is still running would erase the session stored next, so stop there.
+const take = data.slice(data.indexOf('export async function takeOverDevice'));
+assert.ok(take.indexOf("throw new Error('Still clearing") > 0 && take.indexOf("throw new Error('Still clearing") < take.indexOf('signInPlan('), 'waits for the purge or gives up');
 // The lock screen has to release the hold, or an unlocked user is sent back to it.
 assert.match(src('app/app-lock.tsx'), /const enter = \(\) => \{ markUnlocked\(\); resetTo/);
 console.log('accountData: all checks passed');

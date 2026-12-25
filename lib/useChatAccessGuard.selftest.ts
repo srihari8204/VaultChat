@@ -14,11 +14,11 @@ const src = fs.readFileSync(path.join(__dirname, 'useChatAccessGuard.ts'), 'utf8
 const js = ts.transpileModule(src, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.None } }).outputText;
 
 const boom = async () => { throw new Error('unreadable'); };
-const base = { granted: false, getLock: async () => null as any, getCachedChat: async () => ({ id: 'c' }) as any, getChat: async () => ({ id: 'c' }) as any };
+const base = { granted: false, cleared: false, getLock: async () => null as any, getCachedChat: async () => ({ id: 'c' }) as any, getChat: async () => ({ id: 'c' }) as any };
 const load = (o: Partial<typeof base>) => {
   const w = { ...base, ...o };
-  return new Function('getLock', 'getCachedChat', 'getChat', 'hasChatAccess', 'useRouter', 'useEffect', 'useState',
-    `${js}\nreturn { chatNeedsUnlock, visitNeedsUnlock };`)(w.getLock, w.getCachedChat, w.getChat, () => w.granted, null, null, null);
+  return new Function('getLock', 'getCachedChat', 'getChat', 'hasChatAccess', 'isClearedChat', 'useRouter', 'useEffect', 'useState',
+    `${js}\nreturn { chatNeedsUnlock, visitNeedsUnlock };`)(w.getLock, w.getCachedChat, w.getChat, () => w.granted, async () => w.cleared, null, null, null);
 };
 
 async function main() {
@@ -28,6 +28,8 @@ async function main() {
     check('an ordinary chat is open', await ask({}) === false);
     check('a locked chat is not', await ask({ getLock: async () => ({ locked: true }) }) === true);
     check('a hidden chat is not', await ask({ getCachedChat: async () => ({ hidden: true }) }) === true);
+    check('one emptied with "Clear chat" is open: it was not hidden to protect it', await ask({ cleared: true, getCachedChat: async () => ({ hidden: true }) }) === false);
+    check('...unless it has a lock', await ask({ cleared: true, getLock: async () => ({ locked: true }) }) === true);
     check('one already unlocked is', await ask({ granted: true, getLock: boom }) === false);
     check('an unreadable lock table counts as locked', await ask({ getLock: boom }) === true);
     check('an ordinary chat opens offline', await ask({ getChat: boom }) === false);

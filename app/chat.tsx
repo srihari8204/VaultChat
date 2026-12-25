@@ -79,6 +79,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { getWallpaper, type WallpaperConfig } from './chat-wallpaper';
 import { getBubbleColors } from './chat-themes';
 import { chatPinWaitText, getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
+import { isClearedChat } from '../lib/clearedChats';
 import { grantChatAccess, hasChatAccess, revokeChatAccess } from '../lib/sessionLock';
 import { permissionDenied } from '../lib/permissionDenied';
 import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, markViewedOnce } from '../lib/viewOnceStore';
@@ -278,6 +279,14 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
   // instance (app/split.tsx swaps its two panes onto the same ChatScreen).
   const chatIdRef = useRef(chatId);
   chatIdRef.current = chatId;
+
+  // The chat's own record from the server; an answer for a chat that is no longer
+  // on screen is dropped.
+  const fetchChat = useCallback((alive: () => boolean = () => chatIdRef.current === chatId) => {
+    getChat(chatId)
+      .then(c => { if (alive()) { setChat(c); setPinnedId(c.pinnedMessageId ?? null); } })
+      .catch(e => { if (alive()) setChatFetch(e?.status === 403 || e?.status === 404 ? 'gone' : 'failed'); });
+  }, [chatId]);
 
   // Keyboard avoidance, driven manually. edge-to-edge breaks adjustResize, and
   // KeyboardAvoidingView's "padding" left residual space after the keyboard
@@ -844,9 +853,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         // 4. Reconcile from the server — RESILIENT. Each call is isolated; a
         //    failure (offline) leaves the painted cache untouched. getChat also
         //    re-caches the detail (see getChat) for the next offline open.
-        getChat(chatId)
-          .then(c => { if (alive()) { setChat(c); setPinnedId(c.pinnedMessageId ?? null); } })
-          .catch(e => { if (alive()) setChatFetch(e?.status === 403 || e?.status === 404 ? 'gone' : 'failed'); });
+        fetchChat(alive);
         try {
           // Already-received messages are NOT re-fetched. The local DB owns
           // them: they were decrypted and cached when they arrived, and new
@@ -1440,6 +1447,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
   // has already asked, and says so (grantChatAccess); a chat that also has its
   // own lock is covered by that lock instead of asking for two secrets.
   const [hiddenOk, setHiddenOk] = useState(() => hasChatAccess(chatId));
+  const [cleared, setCleared] = useState(false);   // hidden only because it was emptied: no PIN
   const [hiddenPin, setHiddenPin] = useState('');
   const [hiddenErr, setHiddenErr] = useState<string | null>(null);
   const [hiddenBusy, setHiddenBusy] = useState(false);
@@ -1452,7 +1460,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
   // is hidden — no cached row, and the server has not answered or cannot be reached.
   const hiddenGate: 'pin' | 'unknown' | null =
     hiddenOk || lockInfo ? null
-      : chat ? (chat.hidden ? 'pin' : null)
+      : chat ? (chat.hidden && !cleared ? 'pin' : null)
         : messages.length > 0 && chatFetch !== 'gone' ? 'unknown' : null;
   const readable = lockState === 'open' && !hiddenGate;
 
@@ -2305,7 +2313,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                   // describe. The outer catch reports it and skips the
                   // success-looking pop; every local delete is DELETE..WHERE and
                   // setHidden is an absolute SET, so Clear again is a safe retry.
-                  await setHidden(chatId, true);
+                  await setHidden(chatId, true, true);
                   setMessages([]);
                   router.back();
                 } catch (e: any) { Alert.alert('Could not clear', friendlyError(e, 'Try again')); }
@@ -3365,7 +3373,9 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         if (!cancel) { setLockInfo(null); setLockState('locked'); }
         return;
       }
+      const wasCleared = await isClearedChat(chatId);
       if (cancel) return;
+      setCleared(wasCleared);
       setLockInfo(lock);
       setLockPin(''); setLockErr(null); setLockBio(false);
       if (!lock) { setLockState('open'); return; }
@@ -4652,6 +4662,11 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           <Text style={S.lockGateSub}>
             {chatFetch === 'loading' ? 'Opening chat…' : "Couldn't open this chat. Check your connection and try again."}
           </Text>
+          {chatFetch === 'failed' && (
+            <TouchableOpacity style={[S.lockGateBtn, { marginTop: 16 }]} onPress={() => { setChatFetch('loading'); fetchChat(); }}>
+              <Text style={S.lockGateBtnTxt}>Try again</Text>
+            </TouchableOpacity>
+          )}
           </>)}
           <TouchableOpacity style={{ marginTop: 20 }} onPress={() => router.replace('/(tabs)/chats' as any)}>
             <Text style={S.lockGateBack}>Back to chats</Text>

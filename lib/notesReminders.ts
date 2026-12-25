@@ -15,6 +15,8 @@
 
 import { Platform } from 'react-native';
 import notifee, { TriggerType, AndroidImportance } from '@notifee/react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { decryptNotes } from './notesCrypto';
 
 const CHANNEL_ID = 'vaultchat_note_reminders';
 const alarmId = (noteId: string) => `note-${noteId}`;
@@ -63,6 +65,17 @@ export async function armNoteReminder(
     return true;
   } catch {
     return false;
+  }
+}
+
+/** Arm every stored note that still has a reminder ahead of it. A sign-out cancels
+ *  the alarms and keeps the notes, so signing back in has to put them back. */
+export async function rearmNoteReminders(): Promise<void> {
+  const raw = await AsyncStorage.getItem('vc_encrypted_notes');
+  const dec = raw ? await decryptNotes(raw) : null;
+  const notes = dec ? JSON.parse(dec.text) : [];
+  for (const n of Array.isArray(notes) ? notes : []) {
+    if (n?.reminder > Date.now() && !n.isDeleted) await armNoteReminder(n.id, n.reminder, n.title ?? '', !!n.isSensitive, !!n.isLocked);
   }
 }
 

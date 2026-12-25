@@ -89,7 +89,10 @@ export async function driveBackupMeta(): Promise<{ exists: boolean; modifiedTime
   try {
     const f = await findBackupFile(token);
     return f ? { exists: true, modifiedTime: f.modifiedTime, size: Number(f.size) || 0 } : { exists: false };
-  } catch {
+  } catch (e: any) {
+    // Signed in with Google, but never given access to Drive: nothing of ours is
+    // there. Waiting for this answer to change held the automatic backup for good.
+    if (/drive list 40[13]$/.test(e?.message ?? '')) return { exists: false };
     // Connected, but the lookup failed. That is not "no backup".
     return { exists: false, unavailable: true };
   }

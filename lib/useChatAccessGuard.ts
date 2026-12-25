@@ -13,6 +13,7 @@ import { useRouter } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { getLock } from './chatLock';
 import { getChat } from './chatService';
+import { isClearedChat } from './clearedChats';
 import { getCachedChat } from './localDb';
 import { hasChatAccess } from './sessionLock';
 
@@ -22,7 +23,7 @@ export async function chatNeedsUnlock(chatId: string): Promise<boolean> {
   if (!chatId || hasChatAccess(chatId)) return false;
   const [locked, hidden] = await Promise.all([
     getLock(chatId).then((l) => !!l, () => true),
-    getCachedChat(chatId).then((c) => !!c?.hidden, () => true),
+    getCachedChat(chatId).then(async (c) => !!c?.hidden && !(await isClearedChat(chatId)), () => true),
   ]);
   return locked || hidden;
 }
@@ -34,6 +35,7 @@ export async function chatNeedsUnlock(chatId: string): Promise<boolean> {
 async function visitNeedsUnlock(chatId: string): Promise<boolean> {
   if (hasChatAccess(chatId)) return false;
   if (await getLock(chatId).then((l) => !!l, () => true)) return true;
+  if (await isClearedChat(chatId)) return false;
   const row = await getCachedChat(chatId).catch(() => null);
   if (row) return !!row.hidden;
   return getChat(chatId).then((c) => !!c.hidden, () => true);

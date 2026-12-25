@@ -216,7 +216,7 @@ export default function BlockedScreen() {
           </Text>
           <Text style={styles.infoText}>
             {wiped
-              ? 'To protect you, crazzychat wiped all session keys, ratchet states and your Vault PIN from this device. Your messages remain encrypted on the server — no plaintext was exposed.'
+              ? 'To protect you, crazzychat wiped your message keys and session from this device. Your notes and Vault files were not erased. Your messages remain encrypted on the server — no plaintext was exposed.'
               : 'Nothing has been deleted. Your keys, your PIN and your messages are untouched on this device, and crazzychat will open normally once the indicator below is gone.'}
           </Text>
         </View>
