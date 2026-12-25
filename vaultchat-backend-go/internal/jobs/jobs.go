@@ -279,12 +279,26 @@ func sweepScheduledMessages(ctx context.Context) {
 	}
 	rows.Close()
 
-	delivered := 0
+	// Announced only once the batch is committed: a phone that reacts at once
+	// must find the message, and a rolled-back one must never be announced.
+	type announce struct {
+		chatID  string
+		payload map[string]any
+	}
+	var announcements []announce
 	for _, c := range claims {
-		if err := deliverScheduled(ctx, tx, c.id, c.userID, c.chatID, c.msgType, c.content, c.meta, c.replyToID); err != nil {
+		// Each message gets its own savepoint. Without one, a single row that
+		// Postgres refuses aborts the transaction, and with it every other
+		// message in the batch — on this pass and on every pass after it.
+		var payload map[string]any
+		err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) (err error) {
+			payload, err = deliverScheduled(ctx, sp, c.id, c.userID, c.chatID, c.msgType, c.content, c.meta, c.replyToID)
+			return err
+		})
+		if err != nil {
 			log.Printf("[sched %d] %v", c.id, err)
-		} else {
-			delivered++
+		} else if payload != nil {
+			announcements = append(announcements, announce{c.chatID, payload})
 		}
 	}
 	// Prune sent rows older than 30 d (same statement as Node).
@@ -295,12 +309,17 @@ func sweepScheduledMessages(ctx context.Context) {
 		log.Printf("[sched sweep] commit: %v", err)
 		return
 	}
-	if delivered > 0 {
-		log.Printf("[sched] delivered %d scheduled message(s)", delivered)
+	for _, a := range announcements {
+		emitx.ChatNewMessage(a.chatID, a.payload)
+	}
+	if len(announcements) > 0 {
+		log.Printf("[sched] delivered %d scheduled message(s)", len(announcements))
 	}
 }
 
-func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, chatID, msgType string, content *string, meta []byte, replyToID *int64) error {
+// deliverScheduled turns one scheduled row into a real message and returns the
+// payload to announce after commit (nil when there is nothing to announce).
+func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, chatID, msgType string, content *string, meta []byte, replyToID *int64) (map[string]any, error) {
 	// Skip if the sender left after scheduling — stamp sent, no message.
 	var one int
 	if err := tx.QueryRow(ctx,
@@ -308,9 +327,16 @@ func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, cha
 		chatID, userID).Scan(&one); err != nil {
 		if db.NoRows(err) {
 			_, e := tx.Exec(ctx, `UPDATE scheduled_messages SET sent_at = NOW() WHERE id = $1`, schedID)
-			return e
+			return nil, e
 		}
-		return err
+		return nil, err
+	}
+
+	// JSONB goes back as text: in the default exec mode a []byte is sent as
+	// bytea and refused ("invalid input syntax for type json").
+	var metaParam any
+	if meta != nil {
+		metaParam = string(meta)
 	}
 
 	var (
@@ -331,23 +357,23 @@ func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, cha
 		   FROM chats c WHERE c.id = $1
 		 RETURNING id, chat_id, sender_id, type, content, meta, reply_to_id,
 		           edited_at, deleted_at, created_at, expires_at`,
-		chatID, userID, msgType, content, meta, replyToID).
+		chatID, userID, msgType, content, metaParam, replyToID).
 		Scan(&msgID, &mChatID, &mSenderID, &mType, &mContent, &mMeta, &mReplyToID,
 			&mEditedAt, &mDeletedAt, &mCreatedAt, &mExpiresAt); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE chats SET last_message_id = $1, last_message_at = $2 WHERE id = $3`,
 		msgID, mCreatedAt, chatID); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.Exec(ctx,
 		`UPDATE scheduled_messages SET sent_at = NOW(), message_id = $2 WHERE id = $1`,
 		schedID, msgID); err != nil {
-		return err
+		return nil, err
 	}
 
-	// Broadcast — same key set as Node's scheduled worker payload; BIGINT ids
+	// Same key set as Node's scheduled worker payload; BIGINT ids
 	// as strings + JS-shaped timestamps (node-pg parity).
 	var metaVal any
 	if len(mMeta) > 0 {
@@ -357,7 +383,7 @@ func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, cha
 	if mReplyToID != nil {
 		replyVal = jsonBigStr(*mReplyToID)
 	}
-	payload := map[string]any{
+	return map[string]any{
 		"id":        jsonBigStr(msgID),
 		"chatId":    mChatID,
 		"senderId":  mSenderID,
@@ -369,9 +395,7 @@ func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, cha
 		"deletedAt": httpx.JST(mDeletedAt),
 		"createdAt": httpx.JSTime(mCreatedAt),
 		"expiresAt": httpx.JST(mExpiresAt),
-	}
-	emitx.ChatNewMessage(chatID, payload)
-	return nil
+	}, nil
 }
 
 // node-pg returns BIGINT columns as strings; keep that shape.

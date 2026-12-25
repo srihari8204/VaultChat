@@ -898,11 +898,17 @@ function CartView({ shop, cart, setCart, onPlaced, coupons, couponErr, onRetryCo
         note.trim(),
         { couponCode: couponShort ? undefined : applied?.code },
       );
-      // The server has the last word on a coupon (the shop may have withdrawn
-      // or changed it since this cart was opened). Say so rather than leave the
-      // customer believing the total shown above.
+      // The server has the last word on prices and coupons (the shop may have
+      // changed either since this cart was opened). Say so rather than leave
+      // the customer believing the total shown above. A different discount on
+      // a different subtotal is a price change, not a coupon change.
       const got = Number(res.discount) || 0;
-      if (discount > 0 && Math.abs(got - discount) > 0.009) {
+      const nowTotal = Number(res.total) || 0;
+      const nowSubtotal = nowTotal + got - (Number(res.deliveryFee) || 0);
+      if (Math.abs(nowSubtotal - subtotal) > 0.009) {
+        Alert.alert('Prices have changed',
+          `The shop has updated its prices since you filled this cart, so this order's total is ${formatMoney(nowTotal, cur)} instead of ${formatMoney(total, cur)}. You can cancel the order while the shop has not accepted it.`);
+      } else if (discount > 0 && Math.abs(got - discount) > 0.009) {
         Alert.alert(got > 0 ? 'Coupon changed' : 'Coupon not applied',
           `${applied?.code} ${got > 0 ? `now gives ${formatMoney(got, cur)} off` : 'is no longer valid'}, so this order's total is ${formatMoney(res.total, cur)}. You can cancel the order while the shop has not accepted it.`);
       }
@@ -1068,13 +1074,14 @@ function OrderTrack({ orderId, onBack }: { orderId: string; onBack: () => void }
   const placeRepeat = () => {
     if (!order) return;
     act(async () => {
-      await SB.placeOrder(order.shopId,
+      const res = await SB.placeOrder(order.shopId,
         order.items.map((it) => ({
           name: it.name, brand: it.brand, qty: it.qty, price: it.price, note: it.note,
           unit: it.unit, taxPercent: it.taxPercent,
         })),
         'Repeat order');
-      Alert.alert('Order placed', 'Your repeat order was sent to the shop.');
+      Alert.alert('Order placed',
+        `Your repeat order was sent to the shop. Total at today's prices: ${money(Number(res.total) || 0)}.`);
     }, 'Could not place order', 'Please try again.');
   };
   // One question at a time — two stacked prompts would be two orders.

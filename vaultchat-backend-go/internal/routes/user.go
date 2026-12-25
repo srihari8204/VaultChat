@@ -2094,6 +2094,18 @@ func userScheduledPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// As in chats_helpers: exec mode has no encoding for map[string]any, so
+	// meta goes as JSON text and Postgres casts it.
+	var metaParam any
+	if meta != nil {
+		j, err := json.Marshal(meta)
+		if err != nil {
+			httpx.Err(w, 400, "invalid meta")
+			return
+		}
+		metaParam = string(j)
+	}
+
 	var id int64
 	var retChatID, retType string
 	var retContent *string
@@ -2104,7 +2116,7 @@ func userScheduledPost(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO scheduled_messages (user_id, chat_id, type, content, meta, reply_to_id, send_at)
 	     VALUES ($1, $2, $3, $4, $5, $6, $7)
 	     RETURNING id, chat_id, type, content, meta, reply_to_id, send_at, created_at`,
-		user.ID, chatID, msgType, content, meta, replyTo,
+		user.ID, chatID, msgType, content, metaParam, replyTo,
 		sendAt.UTC().Format("2006-01-02T15:04:05.000Z")).
 		Scan(&id, &retChatID, &retType, &retContent, &retMeta, &retReplyTo, &retSendAt, &retCreatedAt)
 	if err != nil {
