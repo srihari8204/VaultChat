@@ -28,22 +28,27 @@ import com.google.firebase.messaging.FirebaseMessaging
  *   dismissIncoming()                                           — cancel the ring.
  *   consumeDeclinedCall()                                       — read a decline
  *       made from the notification while the app was killed.
+ *   consumePendingCallLog()                                     — rings that ended
+ *       without the app (missed / declined), for the in-app call log.
+ *   forgetAccount()                                             — sign-out.
  */
 class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     override fun getName() = "VaultCalls"
 
-    // A message notification tapped while the app is already running arrives as
+    // A notification tapped while the app is already running arrives as
     // onNewIntent, and React Native does not call setIntent() for it — so the
     // activity kept its original launch intent, getInitialCallIntent() saw
     // nothing and the tap only brought the app forward. Adopt the new intent
-    // and tell JS to read it.
+    // and tell JS to read it. The same goes for the ring notification and its
+    // Answer button as for a message.
     private val tapListener = object : BaseActivityEventListener() {
         override fun onNewIntent(intent: Intent) = onTapIntent(intent)
     }
 
     private fun onTapIntent(intent: Intent) {
-        if (intent.getStringExtra("vc_action") != "open_chat") return
+        val action = intent.getStringExtra("vc_action")
+        if (action != "open_chat" && action != "incoming_call" && action != "answer") return
         reactApplicationContext.currentActivity?.intent = intent
         try {
             if (reactApplicationContext.hasActiveReactInstance()) {
@@ -152,6 +157,36 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
     }
 
     /**
+     * Rings that ended while JS was not running (see
+     * VaultCallMessagingService.appendPendingLog), as a JSON array string, or
+     * null. Read once: JS moves them into the in-app call log.
+     */
+    @ReactMethod
+    fun consumePendingCallLog(promise: Promise) {
+        val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
+        val json = prefs.getString(VaultCallMessagingService.KEY_PENDING_LOG, null)
+        if (json != null) prefs.edit().remove(VaultCallMessagingService.KEY_PENDING_LOG).apply()
+        promise.resolve(json)
+    }
+
+    /**
+     * Sign-out: drop everything kept here for the account that is leaving — chat
+     * names, the last caller, unread counts, rings not yet handed to JS. The
+     * next account on this phone must not inherit them.
+     */
+    @ReactMethod
+    fun forgetAccount() {
+        try {
+            val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+            for (key in prefs.all.keys) {
+                if (key != VaultCallMessagingService.KEY_FCM && key != "api_base") editor.remove(key)
+            }
+            editor.apply()
+        } catch (_: Throwable) {}
+    }
+
+    /**
      * If the app was launched (cold or warm) by tapping the full-screen call
      * notification, return its extras so JS can route straight to the incoming /
      * active call screen. Consumed once (extras cleared) so a later reload doesn't
@@ -159,9 +194,16 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
      */
     @ReactMethod
     fun getInitialCallIntent(promise: Promise) {
-        val intent = getCurrentActivity()?.intent
+        val intent = reactApplicationContext.currentActivity?.intent
         val action = intent?.getStringExtra("vc_action")
         if (intent == null || action == null) {
+            promise.resolve(null)
+            return
+        }
+        // Reopened from the recents list after the process was killed: Android
+        // hands the activity the last intent it was given, extras included, so a
+        // call that rang hours ago opened the ringing screen again.
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
             promise.resolve(null)
             return
         }

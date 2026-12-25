@@ -7,7 +7,7 @@ import { BRAND_ACCENT } from '../constants/theme';
 import React, { useCallback, useState , useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, FlatList,
-  TextInput, SafeAreaView,
+  TextInput,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -48,11 +48,12 @@ export default function DecoyChatList() {
   const filtered = chats.filter(c => {
     if (search && !c.name.toLowerCase().includes(search.toLowerCase())) return false;
     if (filter === 'unread' && c.unread === 0) return false;
+    if (filter === 'groups') return false;   // the decoy account has no groups
     return true;
   });
 
   const renderChat = ({ item }: any) => {
-    const color = GRADS[item.name.charCodeAt(0) % GRADS.length];
+    const color = GRADS[(item.name.charCodeAt(0) || 0) % GRADS.length];
     const initials = item.name.split(' ').map((w: string) => w[0]).join('').slice(0, 2).toUpperCase();
 
     return (
@@ -82,7 +83,9 @@ export default function DecoyChatList() {
   };
 
   return (
-    <SafeAreaView style={s.container}>
+    // react-native's SafeAreaView does nothing on Android, where the app draws
+    // edge-to-edge: the header sat underneath the status bar.
+    <View style={[s.container, { paddingTop: insets.top }]}>
 
       {/* Header — identical to real chats */}
       <View style={s.header}>
@@ -127,6 +130,8 @@ export default function DecoyChatList() {
         keyExtractor={c => c.id}
         renderItem={renderChat}
         contentContainerStyle={{ paddingBottom: 100 }}
+        keyboardShouldPersistTaps="handled"
+        ListEmptyComponent={<Text style={s.empty}>{search ? 'No chats found' : filter === 'groups' ? 'No groups yet' : 'No chats'}</Text>}
       />
 
       {/* Bottom tabs — identical to real app */}
@@ -137,7 +142,7 @@ export default function DecoyChatList() {
         <TouchableOpacity style={s.tab} onPress={() => {}}><Ionicons name="lock-closed" size={20} color={colors.textDim} /><Text style={s.tabLabel}>Vault</Text></TouchableOpacity>
         <TouchableOpacity style={s.tab} onPress={() => {}}><Ionicons name="settings-outline" size={20} color={colors.textDim} /><Text style={s.tabLabel}>Settings</Text></TouchableOpacity>
       </View>
-    </SafeAreaView>
+    </View>
   );
 }
 
@@ -168,4 +173,5 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   tab: { flex: 1, alignItems: 'center', gap: 2 },
   tabIcon: { fontSize: 20, color: c.textDim },
   tabLabel: { fontSize: 10, color: c.textDim, fontWeight: '600' },
+  empty: { color: c.textDim, fontSize: 14, textAlign: 'center', marginTop: 48 },
 });

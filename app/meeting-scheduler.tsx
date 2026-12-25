@@ -43,7 +43,10 @@ function formatRelative(d: Date): string {
   if (diffMins < 60) return `In ${diffMins} min`;
   const diffHours = Math.floor(diffMins / 60);
   if (diffHours < 24) return `In ${diffHours}h ${diffMins % 60}m`;
-  const diffDays = Math.floor(diffHours / 24);
+  // By calendar day, not by 24-hour blocks: 47 hours ahead is the day after
+  // tomorrow, which this used to call "Tomorrow".
+  const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diffDays = Math.round((startOf(d) - startOf(now)) / 86400000);
   if (diffDays === 1) return 'Tomorrow';
   if (diffDays < 7) return `In ${diffDays} days`;
   return `In ${Math.floor(diffDays / 7)} week${diffDays >= 14 ? 's' : ''}`;

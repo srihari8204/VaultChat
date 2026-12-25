@@ -42,8 +42,13 @@ class CallForegroundService : Service() {
                 putExtra(EXTRA_NAME, callerName)
                 putExtra(EXTRA_VIDEO, isVideo)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
-            else ctx.startService(i)
+            // Android 12+ refuses this with an exception when the app is not in
+            // front (the call connected after the user switched away). Nothing
+            // may throw out of a native-module method.
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
+                else ctx.startService(i)
+            } catch (_: Throwable) {}
         }
 
         fun stop(ctx: Context) {
@@ -57,7 +62,9 @@ class CallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        // A null intent is Android restarting the service after killing the
+        // process: the call is gone, so there is nothing to keep alive.
+        if (intent == null || intent.action == ACTION_STOP) {
             releaseWakeLock()
             stopForegroundCompat()
             stopSelf()
@@ -91,7 +98,9 @@ class CallForegroundService : Service() {
         }
 
         acquireWakeLock()
-        return START_STICKY
+        // Not sticky: restarted without its call it showed "call in progress"
+        // and held the wake lock with no call behind it.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

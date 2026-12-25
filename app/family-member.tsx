@@ -68,13 +68,18 @@ export default function FamilyMemberScreen() {
 
   const pull = useCallback(async () => {
     if (!circleId || !userId) { setLoading(false); return; }
-    const [track, ps] = await Promise.all([
-      getTrack(circleId, { from: startOfToday(), userId }),
-      getPlaces(circleId),
-    ]);
-    setToday(track);
-    setPlaces(ps);
-    setLoading(false);
+    try {
+      const [track, ps] = await Promise.all([
+        getTrack(circleId, { from: startOfToday(), userId }),
+        getPlaces(circleId),
+      ]);
+      setToday(track);
+      setPlaces(ps);
+    } catch {
+      // Device-local reads; on a failure keep what is on screen and let the next poll retry.
+    } finally {
+      setLoading(false);
+    }
   }, [circleId, userId]);
 
   // Poll while focused: presence.ts keeps writing pings into history behind us.
@@ -118,6 +123,14 @@ export default function FamilyMemberScreen() {
 
   const route = () => {
     if (!last) { Alert.alert('No location', `${name} is not sharing a location right now.`); return; }
+    if (!fresh) {
+      // Hours-old coordinates are where they were, not where they are.
+      Alert.alert('Last known location', `${name} was last seen here ${ago(last.ts)}. They may have moved since.`, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Route anyway', onPress: () => navigateTo(last.lat, last.lng, name) },
+      ]);
+      return;
+    }
     navigateTo(last.lat, last.lng, name);
   };
 
@@ -128,13 +141,18 @@ export default function FamilyMemberScreen() {
     </TouchableOpacity>
   );
 
+  const header = (
+    <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: name, headerTitleAlign: 'center' }} />
+  );
+
   if (loading) {
-    return <View style={[st.center, { backgroundColor: colors.bg }]}><ActivityIndicator color={colors.primary} /></View>;
+    // The header (and its Back button) is shown while loading too.
+    return <View style={[st.center, { backgroundColor: colors.bg }]}>{header}<ActivityIndicator color={colors.primary} /></View>;
   }
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: name, headerTitleAlign: 'center' }} />
+      {header}
       <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
 
         {/* identity card */}
@@ -148,7 +166,7 @@ export default function FamilyMemberScreen() {
               {isGuardian && <Ionicons name="star" size={13} color={colors.primary} />}
             </View>
             <Text style={{ color: fresh ? colors.success : colors.textDim, fontSize: 12.5, marginTop: 2 }}>
-              {last ? (fresh ? 'Online' : `Last seen ${ago(last.ts)}`) : 'Location off'}
+              {last ? (fresh ? 'Sharing live' : `Last seen ${ago(last.ts)}`) : 'No location today'}
               {currentPlace ? ` · at ${currentPlace.name}` : ''}
             </Text>
           </View>
@@ -226,7 +244,7 @@ export default function FamilyMemberScreen() {
           const here = currentPlace?.id === p.id;
           return (
             <View key={p.id} style={[st.evt, { borderColor: colors.border }]}>
-              <View style={[st.evtIcon, { backgroundColor: (here ? colors.success : colors.textFaint) + '22' }]}>
+              <View style={[st.evtIcon, { backgroundColor: here ? colors.success + '22' : colors.surface }]}>
                 <Ionicons name="location" size={15} color={here ? colors.success : colors.textDim} />
               </View>
               <View style={{ flex: 1 }}>

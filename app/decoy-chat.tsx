@@ -30,6 +30,9 @@ export default function DecoyChatScreen() {
   const [messages, setMessages] = useState<DecoyMessage[]>([]);
   const [input, setInput] = useState('');
   const flatRef = useRef<FlatList>(null);
+  const sendingRef = useRef(false);
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  useEffect(() => () => { timers.current.forEach(clearTimeout); }, []);
 
   // Load the persistent decoy thread (seeds on first open).
   useEffect(() => {
@@ -40,15 +43,22 @@ export default function DecoyChatScreen() {
 
   const send = async () => {
     const text = input.trim();
-    if (!text) return;
+    if (!text || sendingRef.current) return;   // a double tap sent the text twice
+    sendingRef.current = true;
     setInput('');
-    // Persist the sent message so it survives reload (real account behaviour).
-    const newMsg = await appendDecoyMessage(chatId as string, text);
-    setMessages(prev => [...prev, newMsg]);
-    setTimeout(async () => {
-      await markDecoyDelivered(chatId as string, newMsg.id);
-      setMessages(prev => prev.map(m => m.id === newMsg.id ? { ...m, delivered: true } : m));
-    }, 1000);
+    try {
+      // Persist the sent message so it survives reload (real account behaviour).
+      const newMsg = await appendDecoyMessage(chatId as string, text);
+      setMessages(prev => [...prev, newMsg]);
+      timers.current.push(setTimeout(() => {
+        markDecoyDelivered(chatId as string, newMsg.id).catch(() => {});
+        setMessages(prev => prev.map(m => m.id === newMsg.id ? { ...m, delivered: true } : m));
+      }, 1000));
+    } catch {
+      setInput(text);   // could not be saved — give the text back
+    } finally {
+      sendingRef.current = false;
+    }
   };
 
   const renderMsg = ({ item }: any) => (

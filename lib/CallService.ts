@@ -9,12 +9,15 @@
 //   • initiateCall/cancelCall — ring/dismiss the callee via the backend FCM push.
 //   • drainDeclinedCall()     — pick up a decline made from the lock-screen
 //                               notification while the app was killed.
+//   • drainNativeCallLog()    — move rings that ended while the app was not
+//                               running (missed / declined) into the call log.
 //
 // Graceful: every native call is guarded so the app still runs in Expo Go / web
 // (where the native module is absent).
 
 import { NativeModules, Platform } from 'react-native';
 import { api, getAccessToken } from './api';
+import { importNativeCalls } from './callLog';
 import { SERVER_URL } from '../constants/server';
 
 const VaultCalls: any = NativeModules.VaultCalls ?? null;
@@ -30,10 +33,15 @@ export async function unregisterForCalls(): Promise<void> {
   } catch {}
 }
 
-/** Drop the access token the native call service holds (sign-out / expiry). */
+/** Drop what the native call service holds for the account (sign-out / expiry):
+ *  its access token, and — these outlived the sign-out in the native store — the
+ *  chat names used to title notifications, the last caller, and rings not yet
+ *  moved into the call log, which the next account would otherwise inherit. */
 export function forgetCallContext(): void {
   if (!has()) return;
   try { VaultCalls.setApiContext(SERVER_URL, ''); } catch {}
+  try { VaultCalls.setChatDirectory?.('{}'); } catch {}
+  try { VaultCalls.forgetAccount?.(); } catch {}
 }
 
 /** Register this device for call wake-ups. Call after sign-in + on app start. */
@@ -100,6 +108,18 @@ export async function drainDeclinedCall(): Promise<string | null> {
   try { return (await VaultCalls.consumeDeclinedCall()) || null; } catch { return null; }
 }
 
+/** Calls that rang and ended while the app was not running — missed, or
+ *  declined from the notification — are held by the native side. Move them into
+ *  the call log; resolves to how many were added. A no-op on builds whose
+ *  native module predates the method. */
+export async function drainNativeCallLog(): Promise<number> {
+  if (!has()) return 0;
+  try {
+    const raw = await VaultCalls.consumePendingCallLog?.();
+    return raw ? await importNativeCalls(JSON.parse(raw)) : 0;
+  } catch { return 0; }
+}
+
 export type InitialCallIntent = {
   action: 'incoming_call' | 'answer' | 'open_chat' | string;
   callId?: string; callerId?: string; callerName?: string; isVideo?: boolean;
@@ -115,5 +135,5 @@ export async function getInitialCallIntent(): Promise<InitialCallIntent | null> 
 
 export default {
   registerForCalls, startCallForeground, stopCallForeground,
-  dismissIncomingNotification, initiateCall, cancelCall, drainDeclinedCall, getInitialCallIntent,
+  dismissIncomingNotification, initiateCall, cancelCall, drainDeclinedCall, drainNativeCallLog, getInitialCallIntent,
 };

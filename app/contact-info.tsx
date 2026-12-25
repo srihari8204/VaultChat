@@ -7,8 +7,9 @@
 // encryption card now reflects the real E2EE_ENABLED flag so we don't claim a
 // guarantee the build doesn't yet provide.
 
-import { unwrapPreview } from '../lib/linkPreview';
+import { unwrapPreview, type LinkPreviewData } from '../lib/linkPreview';
 import { getCachedMessages } from '../lib/localDb';
+import { thumbDataUri } from '../lib/thumbnails';
 import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import {
@@ -36,7 +37,8 @@ const { width: SW } = Dimensions.get('window');
 const MEDIA_SIZE = (SW - 32 - 8) / 3;
 const URL_RE = /(https?:\/\/[^\s]+)/gi;
 
-interface LinkHit { id: number; url: string }
+// `lp` is the preview the sender embedded in the encrypted message, if any.
+interface LinkHit { id: number; url: string; lp: LinkPreviewData | null }
 interface FileHit { id: number; name: string }
 
 // Shape persisted to the local-first cache so a re-open paints instantly.
@@ -48,6 +50,10 @@ interface ContactInfoCache {
   files: FileHit[];
   links: LinkHit[];
 }
+
+// Never shown here: view-once media, and disappearing media whose time is up.
+const listable = (m: Message) =>
+  !m.meta?.viewOnce && !(m.expiresAt && Date.parse(m.expiresAt) <= Date.now());
 
 function useS() {
   const { colors } = useTheme();
@@ -92,9 +98,10 @@ export default function ContactInfoScreen() {
         if (cached.peer) setPeer(cached.peer);
         setMuted(cached.muted);
         setBlocked(cached.blocked);
-        // A snapshot saved before view-once media was excluded can still hold it.
-        setMedia(cached.media.filter(m => !m.meta?.viewOnce));
-        setFiles(cached.files);
+        // A snapshot saved before view-once media was excluded can still hold
+        // it, and a saved disappearing message may have run out since.
+        setMedia(Array.isArray(cached.media) ? cached.media.filter(listable) : []);
+        setFiles(Array.isArray(cached.files) ? cached.files : []);
         setLoading(false);
         painted = true;
       }
@@ -144,7 +151,7 @@ export default function ContactInfoScreen() {
       if (m.deletedAt) continue;
       // View-once media may only be shown by the chat bubble's protected viewer
       // (fetching a thumbnail here would also burn the recipient's one view).
-      if (m.meta?.viewOnce) continue;
+      if (!listable(m)) continue;
       if (m.type === 'image' || m.type === 'video') med.push(m);
       else if (m.type === 'file') fil.push({ id: m.id, name: m.meta?.filename || m.meta?.fileName || m.meta?.name || 'File' });
     }
@@ -168,8 +175,14 @@ export default function ContactInfoScreen() {
         if (lnk.length >= 5) break;
         if (m.deletedAt || m.type !== 'text' || !m.content || looksEncrypted(m.content)) continue;
         if (m.expiresAt && Date.parse(m.expiresAt) <= Date.now()) continue;   // disappearing message, already gone
-        const found = unwrapPreview(m.content).text.match(URL_RE);
-        if (found) for (const u of found) lnk.push({ id: m.id, url: u });
+        const { text, lp: wrapped } = unwrapPreview(m.content);
+        const found = text.match(URL_RE);
+        if (!found) continue;
+        const lp: LinkPreviewData | null = m.meta?.linkPreview ?? wrapped ?? null;
+        for (const raw of found) {
+          const u = raw.replace(/[.,;:!?'"]+$/, '');   // sentence punctuation is not part of the link
+          if (u.length > 8) lnk.push({ id: m.id, url: u, lp: lp && (lp.u === u || found.length === 1) ? lp : null });
+        }
       }
       if (active) setLinks(lnk.slice(0, 5));
     })();
@@ -177,8 +190,9 @@ export default function ContactInfoScreen() {
   }, [chatId]);
 
   const lastSeenText = useCallback(() => {
-    if (peer?.online) return 'Online';
-    if (peer?.lastSeenAt) {
+    if (!peer) return '';   // not loaded (or the load failed): nothing is known yet
+    if (peer.online) return 'Online';
+    if (peer.lastSeenAt) {
       try { return 'Last seen ' + new Date(peer.lastSeenAt).toLocaleString(); } catch { /* noop */ }
     }
     return 'Last seen recently';
@@ -345,7 +359,10 @@ export default function ContactInfoScreen() {
                   <View style={s.linkIcon}><Ionicons name="link-outline" size={18} color={colors.textDim} /></View>
                   <Text style={s.linkUrl} numberOfLines={1}>{l.url}</Text>
                 </View>
-                <LinkPreview url={l.url} />
+                {/* Only the preview the sender embedded in the encrypted message.
+                    Without one there is no card: resolving it here would hand a
+                    link from an end-to-end encrypted message to the server. */}
+                {l.lp && <LinkPreview url={l.url} data={l.lp} />}
               </TouchableOpacity>
             ))}
           </View>
@@ -434,6 +451,12 @@ function SharedMediaThumb({ m, chatId, authHeader }: {
     (async () => {
       const aid = m.meta?.attachmentId;
       if (!aid) return;
+      // An <Image> cannot decode a video file; resolving one here only
+      // downloaded (and decrypted) the whole video. Use the sender's preview frame.
+      if (m.type === 'video') {
+        if (typeof m.meta?.thumb === 'string' && !cancel) setSrc({ uri: thumbDataUri(m.meta.thumb) });
+        return;
+      }
       if (m.meta?.encrypted) {
         try {
           const plain = await decryptFromChat(String(chatId || ''), m.senderId, m.content, m.id);
@@ -459,7 +482,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   avatarImg: { width: 100, height: 100, borderRadius: 50 },
   avatarText: { color: c.accent, fontSize: 32, fontWeight: '700' },
   onlineDot: { width: 16, height: 16, borderRadius: 8, backgroundColor: c.online, borderWidth: 3, borderColor: c.bg, position: 'absolute', bottom: 4, right: 4 },
-  heroName: { color: c.text, fontSize: 24, fontWeight: '700', marginTop: 14 },
+  heroName: { color: c.text, fontSize: 24, fontWeight: '700', marginTop: 14, textAlign: 'center', paddingHorizontal: 24 },
   heroStatus: { color: c.textDim, fontSize: 14, marginTop: 4 },
   heroPhone: { color: c.textFaint, fontSize: 14, marginTop: 4 },
   actionsRow: { flexDirection: 'row', justifyContent: 'space-around', paddingHorizontal: 10, paddingVertical: 16, borderBottomWidth: 1, borderColor: c.separator },

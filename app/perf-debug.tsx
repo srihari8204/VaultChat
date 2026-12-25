@@ -10,6 +10,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
 import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import perf, { type SendTiming } from '../lib/perf';
@@ -18,6 +19,7 @@ export default function PerfDebugScreen() {
   const { colors } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
 
   const [snap, setSnap] = useState(perf.snapshot());
   const [sends, setSends] = useState<SendTiming[]>(perf.recentSends(20));
@@ -43,14 +45,14 @@ export default function PerfDebugScreen() {
 
   return (
     <View style={S.screen}>
-      <View style={S.header}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
         <Text style={S.title}>Diagnostics</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 48 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 48 + insets.bottom }}>
         {/* Connection */}
         <Text style={S.section}>Connection</Text>
         <View style={S.card}>
@@ -107,7 +109,7 @@ export default function PerfDebugScreen() {
         </View>
 
         <Text style={S.note}>
-          "tap→enc" = E2EE encryption time (X3DH/ratchet). "enc→ack" = HTTP POST round-trip.
+          “tap→enc” = E2EE encryption time (X3DH/ratchet). “enc→ack” = HTTP POST round-trip.
           A large tap→enc means the peer key-bundle fetch is the bottleneck.
         </Text>
       </ScrollView>
@@ -129,7 +131,7 @@ function slow(total?: number) { return total != null && total > 1500 ? { color: 
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   screen:  { flex: 1, backgroundColor: c.bg },
-  header:  { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
+  header:  { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
   backBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   title:   { color: c.text, fontSize: 22, fontWeight: '800' },
 

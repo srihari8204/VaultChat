@@ -15,12 +15,14 @@ import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { Buffer } from 'buffer';
 import { api, setTokens, setCachedUser } from './api';
 import { uploadAttachment } from './chatService';
+import { friendlyError } from './friendlyError';
 
 // ── In-memory onboarding store ──────────────────────────────────────────────
 export interface OnboardingState {
   email: string;
   phone: string;
   emailTicket: string;        // proof email was OTP-verified
+  emailTicketAt: number;      // when it was issued (ms) — the server honours it for 15 minutes
   firstName: string;
   lastName: string;
   dob: string;                // ISO yyyy-mm-dd
@@ -34,7 +36,7 @@ export interface OnboardingState {
 
 function blank(): OnboardingState {
   return {
-    email: '', phone: '', emailTicket: '', firstName: '', lastName: '',
+    email: '', phone: '', emailTicket: '', emailTicketAt: 0, firstName: '', lastName: '',
     dob: '', status: '', profilePicLocalUri: null, profilePicUrl: null,
     securityAnswers: [], mpin: '', userId: null,
   };
@@ -62,7 +64,8 @@ export async function pickGoogleAccount(): Promise<GoogleAccount> {
   } catch (e: any) {
     if (e?.code === statusCodes.SIGN_IN_CANCELLED) throw new Error('Cancelled');
     if (e?.code === statusCodes.PLAY_SERVICES_NOT_AVAILABLE) throw new Error('Google Play Services not available');
-    throw new Error(e?.message ?? 'Google sign-in failed');
+    // The SDK's own text is a developer message ("DEVELOPER_ERROR", "A non-recoverable…").
+    throw new Error('Could not open the Google account list. Type your email instead.');
   }
   // v13+ returns { type: 'success' | 'cancelled' | 'noSavedCredential', data }.
   // Treat a dismissed chooser as a clean cancel (not a hard error).
@@ -78,8 +81,10 @@ export async function pickGoogleAccount(): Promise<GoogleAccount> {
 }
 
 // ── Backend calls (error envelope { error: { code, message } }) ──────────────
+// lib/api already turns that envelope into a readable `message` plus `code`;
+// anything else thrown here (storage, native modules) must not reach the user raw.
 function msg(e: any, fallback: string): string {
-  return e?.body?.error?.message || e?.message || fallback;
+  return friendlyError(e, fallback);
 }
 
 export async function sendEmailOtp(email: string): Promise<void> {

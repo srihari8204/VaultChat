@@ -208,7 +208,14 @@ router.post('/google', async (req, res) => {
     // Verify against the same Web Client ID the app uses to sign in.
     // If not configured on the server, verify against any of the project's
     // OAuth clients (Google's library handles that when audience is omitted).
-    const audience = process.env.GOOGLE_WEB_CLIENT_ID || undefined;
+    // The audience check is what ties the token to THIS app. With no client id
+    // configured the library skips it and accepts a Google token issued to any
+    // other app or site for the same email — so refuse instead.
+    const audience = process.env.GOOGLE_WEB_CLIENT_ID;
+    if (!audience) {
+      console.error('[auth/google] refused: GOOGLE_WEB_CLIENT_ID is not set');
+      return res.status(500).json({ error: 'Google sign-in failed' });
+    }
     const client = new OAuth2Client();
     const ticket = await client.verifyIdToken({ idToken, audience });
     const payload = ticket.getPayload();
@@ -473,6 +480,13 @@ router.post('/verify-otp-phone', async (req, res) => {
       }
     }
 
+    // An account from the email + MPIN sign-up also carries a phone_hash, so
+    // this route found it and issued a session on a text message alone — no
+    // MPIN, no recovery answers. Those accounts sign in with their MPIN.
+    if (user.email_cipher || user.mpin_hash) {
+      return res.status(403).json({ error: 'This account signs in with its email and MPIN.' });
+    }
+
     const tokens = await issueTokens(user, req);
     return res.json({ ...tokens, user: publicUser(user), isNewUser });
   } catch (err) {
@@ -518,6 +532,16 @@ function ageFromDob(iso) {
 
 function envErr(res, status, code, message) {
   return res.status(status).json({ error: { code, message } });
+}
+
+// The one canonical spelling of a user id, or '' when the value is not one.
+// Postgres reads a uuid in many spellings (upper case, braces, no hyphens) that
+// all name the same row, so the string as sent must never key a lockout
+// counter: every spelling got its own five MPIN guesses.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function canonUserId(raw) {
+  const s = (raw == null ? '' : raw).toString().trim().toLowerCase();
+  return UUID_RE.test(s) ? s : '';
 }
 function safeDecrypt(c) { try { return c ? vault.decrypt(c) : null; } catch { return null; } }
 
@@ -581,8 +605,21 @@ router.post('/onboard/verify-otp', async (req, res) => {
       [e],
     );
     const row = r.rows[0];
-    const ok = !!row && await otp.verify(code, row.code_hash);
-    if (!ok) return envErr(res, 401, 'invalid_code', 'Incorrect or expired code');
+    if (!row) return envErr(res, 401, 'invalid_code', 'Incorrect or expired code');
+    // A code gets otp.MAX_ATTEMPTS tries, like /auth/verify-otp. This route had
+    // no limit: all 1,000,000 codes could be tried inside the ten minutes one
+    // stays valid. The try is counted BEFORE it is checked, in one statement on
+    // the row, so parallel guesses cannot all read "none yet".
+    const counted = await db.query(
+      `UPDATE otp_codes SET attempts = attempts + 1
+        WHERE id = $1 AND attempts < $2 AND consumed_at IS NULL`,
+      [row.id, otp.MAX_ATTEMPTS],
+    );
+    if (!counted.rowCount) {
+      await db.query(`UPDATE otp_codes SET consumed_at = NOW() WHERE id = $1`, [row.id]);
+      return envErr(res, 429, 'too_many_attempts', 'Too many wrong codes. Request a new one.');
+    }
+    if (!(await otp.verify(code, row.code_hash))) return envErr(res, 401, 'invalid_code', 'Incorrect or expired code');
     await db.query(`UPDATE otp_codes SET consumed_at = NOW() WHERE id = $1`, [row.id]);
     // Ticket binds to the email lookup hash; profile/init requires it.
     return res.json({ ok: true, emailTicket: vault.signTicket(vault.emailLookup(e)) });
@@ -684,7 +721,7 @@ router.post('/profile/init', async (req, res) => {
 // POST /auth/security-questions/save — exactly 5 unique answers from the pool.
 router.post('/security-questions/save', async (req, res) => {
   try {
-    const userId  = (req.body?.userId || '').toString();
+    const userId  = canonUserId(req.body?.userId);
     const answers = Array.isArray(req.body?.answers) ? req.body.answers : null;
     if (!userId || !answers || answers.length !== 5) {
       return envErr(res, 400, 'bad_request', 'Exactly 5 answers required');
@@ -722,7 +759,7 @@ router.post('/security-questions/save', async (req, res) => {
 // POST /auth/mpin/set — argon2id-hash; marks onboarding_complete.
 router.post('/mpin/set', async (req, res) => {
   try {
-    const userId = (req.body?.userId || '').toString();
+    const userId = canonUserId(req.body?.userId);
     const mpin   = (req.body?.mpin   || '').toString();
     if (!userId) return envErr(res, 400, 'bad_request', 'userId required');
     if (isWeakMpin(mpin)) return envErr(res, 400, 'weak_mpin', 'Choose a less predictable MPIN');
@@ -751,7 +788,7 @@ router.post('/mpin/set', async (req, res) => {
 // POST /auth/mpin/verify — Redis-backed 5-attempt / 15-min lockout; issues JWTs.
 router.post('/mpin/verify', async (req, res) => {
   try {
-    const userId = (req.body?.userId || '').toString();
+    const userId = canonUserId(req.body?.userId);
     const mpin   = (req.body?.mpin   || '').toString();
     if (!userId || !mpin) return envErr(res, 400, 'bad_request', 'userId and mpin required');
 
@@ -779,9 +816,11 @@ router.post('/mpin/verify', async (req, res) => {
 // answers) so the recovery screen can show them. (userId is known from /lookup.)
 router.get('/security-questions/:userId', async (req, res) => {
   try {
+    const userId = canonUserId(req.params.userId);
+    if (!userId) return envErr(res, 400, 'bad_request', 'userId required');
     const r = await db.query(
       `SELECT question_code FROM user_security_questions WHERE user_id = $1 ORDER BY created_at`,
-      [req.params.userId],
+      [userId],
     );
     return res.json({ questions: r.rows.map(x => x.question_code) });
   } catch (err) {
@@ -793,9 +832,12 @@ router.get('/security-questions/:userId', async (req, res) => {
 // POST /auth/security-questions/verify — recovery: ≥3 correct answers → ticket.
 router.post('/security-questions/verify', async (req, res) => {
   try {
-    const userId  = (req.body?.userId || '').toString();
+    const userId  = canonUserId(req.body?.userId);
     const answers = Array.isArray(req.body?.answers) ? req.body.answers : null;
-    if (!userId || !answers || !answers.length) return envErr(res, 400, 'bad_request', 'answers required');
+    // One answer per question, so never more answers than there are questions.
+    if (!userId || !answers || !answers.length || answers.length > SECURITY_QUESTION_CODES.size) {
+      return envErr(res, 400, 'bad_request', 'answers required');
+    }
 
     const gate = await rateLimit.consume(`recover:${userId}`, 5, 900);
     if (!gate.allowed) return envErr(res, 423, 'locked', `Too many attempts. Try again in ${gate.resetInSec || 900}s`);
@@ -804,14 +846,23 @@ router.post('/security-questions/verify', async (req, res) => {
       `SELECT question_code, answer_hash FROM user_security_questions WHERE user_id = $1`, [userId],
     )).rows;
     const byCode = new Map(rows.map(x => [x.question_code, x.answer_hash]));
+    // Each QUESTION counts once. Counting each entry let one known answer,
+    // sent three times, pass as "three correct" — and a single request carry
+    // any number of guesses at the same question.
     let correct = 0;
+    const seen = new Set();
     for (const a of answers) {
-      const h = byCode.get((a?.questionCode || '').toString());
-      if (h && await vault.verifySecret(vault.normalizeAnswer(a?.answer), h)) correct++;
+      const code = (a?.questionCode || '').toString();
+      const h = byCode.get(code);
+      if (!h || seen.has(code)) continue;
+      seen.add(code);
+      if (await vault.verifySecret(vault.normalizeAnswer(a?.answer), h)) correct++;
     }
     const ok = correct >= 3;
     await auditAttempt(userId, req.ip, 'recover', ok);
-    if (!ok) return envErr(res, 401, 'insufficient_answers', `Need at least 3 correct answers (got ${correct})`);
+    // No count of how many were right: sent one answer at a time, that confirmed
+    // each answer on its own, so the three could be guessed separately.
+    if (!ok) return envErr(res, 401, 'insufficient_answers', "Those answers don't match. At least 3 must be correct.");
     await rateLimit.reset(`recover:${userId}`);
     return res.json({ ok: true, recoveryTicket: vault.signTicket(`recover:${userId}`) });
   } catch (err) {
@@ -823,7 +874,7 @@ router.post('/security-questions/verify', async (req, res) => {
 // POST /auth/mpin/recover — set a new MPIN using a valid recovery ticket → JWTs.
 router.post('/mpin/recover', async (req, res) => {
   try {
-    const userId = (req.body?.userId || '').toString();
+    const userId = canonUserId(req.body?.userId);
     const ticket = (req.body?.recoveryTicket || '').toString();
     const mpin   = (req.body?.mpin || '').toString();
     if (!userId) return envErr(res, 400, 'bad_request', 'userId required');
@@ -833,7 +884,12 @@ router.post('/mpin/recover', async (req, res) => {
     const u = await db.query(`SELECT * FROM users WHERE id = $1 AND is_deleted = FALSE`, [userId]);
     if (!u.rows[0]) return envErr(res, 404, 'not_found', 'User not found');
 
-    await db.query(`UPDATE users SET mpin_hash = $1, updated_at = NOW() WHERE id = $2`, [await vault.hashSecret(mpin), userId]);
+    // An account that has recovery answers and now an MPIN is a finished one;
+    // leaving onboarding_complete false kept the sign-up routes open on it.
+    await db.query(
+      `UPDATE users SET mpin_hash = $1, onboarding_complete = TRUE, updated_at = NOW() WHERE id = $2`,
+      [await vault.hashSecret(mpin), userId],
+    );
     await rateLimit.reset(`mpin:${userId}`);          // clear any verify-lockout
     const tokens = await issueTokens(u.rows[0], req);
     return res.json(tokens);

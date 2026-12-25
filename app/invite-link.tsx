@@ -3,14 +3,20 @@
 // Backed by /chats/:id/invite-links (create/list/revoke) and POST /chats/join/:code.
 // Links look like https://vaultchat.app/join/CODE. Admins set an optional
 // expiry and revoke anytime. No Firestore.
+//
+// The https link is not registered with Android or iOS as an app link, so
+// tapping it opens a browser. What does reach the app: the vaultchat:// form
+// (used for the QR, as "My QR" does), VaultChat's own scanner, and pasting the
+// link under New chat → Join a group with an invite link. The share text says so.
 
 import { brandAlpha } from '../constants/theme';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, Share, ActivityIndicator, Modal,
 } from 'react-native';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import QRCode from 'react-native-qrcode-svg';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -20,6 +26,7 @@ import { LoadError } from '../components/ui/LoadError';
 import { listInviteLinks, createInviteLink, revokeInviteLink, type InviteLink } from '../lib/chatService';
 
 const JOIN_BASE = 'https://vaultchat.app/join/';
+const JOIN_APP = 'vaultchat://join/';   // opens the app directly; see the header
 const EXPIRY_OPTS = [
   { label: 'Permanent', hours: 0 },
   { label: '1 hour', hours: 1 },
@@ -36,6 +43,7 @@ export default function InviteLinkScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId, groupName } = useLocalSearchParams<{ chatId: string; groupName: string }>();
   const [links, setLinks] = useState<InviteLink[]>([]);
   const [loading, setLoading] = useState(true);
@@ -44,7 +52,8 @@ export default function InviteLinkScreen() {
   const [qrCode, setQrCode] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    if (!chatId) { setLoading(false); return; }
+    // Opened without a group: "No invite links yet" would be a false statement.
+    if (!chatId) { setLoadError("This group couldn't be opened."); setLoading(false); return; }
     setLoading(true);
     try { setLinks(await listInviteLinks(chatId)); setLoadError(null); }
     catch (e) { setLoadError(e); }
@@ -53,8 +62,10 @@ export default function InviteLinkScreen() {
 
   useEffect(() => { load(); }, [load]);
 
+  const inFlight = useRef(false);   // `creating` lags a render: a double tap made two links
   const createLink = async (hours: number) => {
-    if (!chatId) return;
+    if (!chatId || inFlight.current) return;
+    inFlight.current = true;
     setCreating(true);
     try {
       const link = await createInviteLink(chatId, { expiresInHours: hours });
@@ -63,16 +74,22 @@ export default function InviteLinkScreen() {
     } catch (e: any) {
       Alert.alert('Error', friendlyError(e, 'Could not create the link.'));
     } finally {
+      inFlight.current = false;
       setCreating(false);
     }
   };
 
-  const shareLink = (code: string) =>
-    Share.share({ message: `Join ${groupName || 'our group'} on VaultChat!\n${JOIN_BASE}${code}` });
+  const shareLink = (code: string) => {
+    Share.share({
+      message: `Join ${groupName || 'our group'} on VaultChat!\n${JOIN_BASE}${code}\n\nIf the link opens in a browser: copy it, then in VaultChat open New chat → Join a group with an invite link.`,
+    }).catch(() => {});
+  };
 
   const copyLink = async (code: string) => {
-    await copyAndAutoClear(JOIN_BASE + code);
-    Alert.alert('Copied', 'Invite link copied to clipboard');
+    try {
+      await copyAndAutoClear(JOIN_BASE + code);
+      Alert.alert('Copied', 'Invite link copied. It is cleared from the clipboard after 30 seconds.');
+    } catch { Alert.alert('Could not copy', 'Use Share instead.'); }
   };
 
   const revoke = (link: InviteLink) => {
@@ -99,7 +116,8 @@ export default function InviteLinkScreen() {
     return hrs < 24 ? `${hrs}h remaining` : `${Math.round(hrs / 24)}d remaining`;
   };
 
-  const activeCount = useMemo(() => links.filter(l => !l.revoked).length, [links]);
+  const isExpired = (l: InviteLink) => !!l.expiresAt && new Date(l.expiresAt).getTime() < Date.now();
+  const activeCount = links.filter(l => !l.revoked && !isExpired(l)).length;
 
   return (
     <View style={s.container}>
@@ -144,16 +162,20 @@ export default function InviteLinkScreen() {
           <FlatList
             data={links}
             keyExtractor={l => String(l.id)}
+            contentContainerStyle={{ paddingBottom: insets.bottom }}
             renderItem={({ item }) => (
               <View style={[s.linkRow, item.revoked && { opacity: 0.45 }]}>
                 <Text style={s.linkCode} numberOfLines={1}>vaultchat.app/join/{item.code}</Text>
                 <View style={{ flexDirection: 'row', gap: 12, marginTop: 4 }}>
-                  <Text style={s.linkMeta}>{item.uses} joins</Text>
+                  <Text style={s.linkMeta}>{item.uses} {item.uses === 1 ? 'join' : 'joins'}</Text>
                   <Text style={s.linkMeta}>{formatExpiry(item.expiresAt)}</Text>
                   {item.revoked && <Text style={[s.linkMeta, { color: colors.danger }]}>Revoked</Text>}
                 </View>
                 {!item.revoked && (
                   <View style={s.linkBtns}>
+                    {/* An expired link no longer works: nothing to hand out, only to remove. */}
+                    {!isExpired(item) && (
+                    <>
                     <TouchableOpacity style={s.linkBtn} onPress={() => copyLink(item.code)}>
                       <Ionicons name="copy-outline" size={15} color={colors.text} />
                       <Text style={s.linkBtnTxt}>Copy</Text>
@@ -166,6 +188,8 @@ export default function InviteLinkScreen() {
                       <Ionicons name="qr-code-outline" size={15} color={colors.text} />
                       <Text style={s.linkBtnTxt}>QR</Text>
                     </TouchableOpacity>
+                    </>
+                    )}
                     <TouchableOpacity style={s.linkBtn} onPress={() => revoke(item)}>
                       <Ionicons name="trash-outline" size={15} color={colors.danger} />
                       <Text style={[s.linkBtnTxt, { color: colors.danger }]}>Revoke</Text>
@@ -179,13 +203,14 @@ export default function InviteLinkScreen() {
         )}
       </View>
 
-      {/* QR for an invite link — scannable from the other device's camera */}
+      {/* QR for an invite link — the vaultchat:// form, which the phone camera
+          and VaultChat's own scanner both open in the app. */}
       <Modal visible={qrCode != null} transparent animationType="fade" onRequestClose={() => setQrCode(null)}>
         <View style={s.qrBackdrop}>
           <View style={s.qrCard}>
             <Text style={s.qrTitle}>Scan to join {groupName || 'group'}</Text>
             <View style={s.qrBox}>
-              {qrCode && <QRCode value={JOIN_BASE + qrCode} size={220} backgroundColor="#FFFFFF" color="#0A0A0F" />}
+              {qrCode && <QRCode value={JOIN_APP + qrCode} size={220} backgroundColor="#FFFFFF" color="#0A0A0F" />}
             </View>
             <Text style={s.qrCode} numberOfLines={1}>vaultchat.app/join/{qrCode}</Text>
             <TouchableOpacity style={s.qrClose} onPress={() => setQrCode(null)}>
@@ -216,7 +241,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   linkRow: { backgroundColor: c.card, borderRadius: 12, padding: 14, marginBottom: 8, borderWidth: 1, borderColor: c.border },
   linkCode: { color: c.text, fontSize: 13, fontWeight: '600', fontFamily: 'monospace' },
   linkMeta: { color: c.textDim, fontSize: 11 },
-  linkBtns: { flexDirection: 'row', gap: 8, marginTop: 10 },
+  linkBtns: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 },
   linkBtn: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 12, paddingVertical: 7, borderRadius: 8, borderWidth: 1, borderColor: c.border, backgroundColor: c.surface },
   linkBtnTxt: { color: c.text, fontSize: 11, fontWeight: '700' },
   empty: { color: c.textDim, fontSize: 13 },

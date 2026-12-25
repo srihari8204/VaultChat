@@ -42,6 +42,7 @@ import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
 import { getAccessToken } from '../../lib/api';
 import { friendlyError } from '../../lib/friendlyError';
+import { LoadError } from '../../components/ui/LoadError';
 import { getSocket } from '../../lib/socket';
 import {
   addStory,
@@ -131,7 +132,8 @@ export default function StatusScreen() {
     (async () => {
       try {
         const raw = await AsyncStorage.getItem(FEED_CACHE);
-        if (raw && !cancel) { setFeed(JSON.parse(raw)); setLoading(false); }
+        const cached = raw ? JSON.parse(raw) : null;
+        if (Array.isArray(cached) && !cancel) { setFeed(cached); setLoading(false); }
       } catch {}
       await load();
       if (!cancel) setLoading(false);
@@ -149,7 +151,14 @@ export default function StatusScreen() {
   useEffect(() => {
     let off: (() => void) | null = null; let cancel = false;
     (async () => {
-      try { const s = await getSocket(); const onPosted = () => load(); s.on('story_posted', onPosted); if (!cancel) off = () => s.off('story_posted', onPosted); } catch {}
+      try {
+        const s = await getSocket();
+        if (cancel) return;   // unmounted while connecting: attach nothing
+        const onPosted = () => load();
+        s.on('story_posted', onPosted);
+        off = () => s.off('story_posted', onPosted);
+        if (cancel) off();
+      } catch {}
     })();
     return () => { cancel = true; if (off) off(); };
   }, [load]);
@@ -207,6 +216,7 @@ export default function StatusScreen() {
   const postPreview = useCallback(async () => {
     if (posting || !previewAssets.length) return;
     setPosting(true);
+    let posted = 0;
     try {
       for (const a of previewAssets) {
         const cap = a.caption.trim() || undefined;
@@ -223,11 +233,18 @@ export default function StatusScreen() {
           const up = await uploadAttachment(a.uri, a.filename, a.mime);
           await addStory(up.id, a.type, cap);
         }
+        posted++;
       }
       setPreviewAssets([]); setPreviewIdx(0);
       await load();
     } catch (e: any) {
-      Alert.alert('Could not post story', friendlyError(e, 'Couldn’t post your status.'));
+      // Keep only what was not posted, so trying again can't post the first
+      // ones a second time.
+      if (posted > 0) { setPreviewAssets(prev => prev.slice(posted)); setPreviewIdx(0); load(); }
+      Alert.alert(
+        posted > 0 ? `Posted ${posted} of ${previewAssets.length}` : 'Could not post story',
+        friendlyError(e, posted > 0 ? 'Couldn’t post the rest.' : 'Couldn’t post your status.'),
+      );
     } finally {
       setPosting(false);
     }
@@ -404,7 +421,7 @@ export default function StatusScreen() {
         </KeyboardAvoid>
       </Modal>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {error && feed.length > 0 && <Text style={S.errorTxt}>{error}</Text>}
 
       <FlatList
         data={others}
@@ -445,7 +462,10 @@ export default function StatusScreen() {
             )}
           </View>
         }
-        ListEmptyComponent={others.length === 0 && mutedOthers.length === 0 ? (
+        ListEmptyComponent={error && feed.length === 0 ? (
+          // Nothing saved and the load failed: that is not "No updates yet".
+          <LoadError error={error} fallback="Couldn't load status updates." onRetry={onRefresh} retrying={refreshing} />
+        ) : others.length === 0 && mutedOthers.length === 0 ? (
           <View style={[S.center, { paddingHorizontal: 32, paddingTop: 48 }]}>
             <Text style={S.emptyTitle}>No updates yet</Text>
             <Text style={S.emptySub}>

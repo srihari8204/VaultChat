@@ -21,6 +21,7 @@ import {
   type AuditSeverity, type ChainStatus, type SecurityEvent,
 } from '../../services/security/auditChain';
 import { scanDeviceAndRecord } from '../../services/securityService';
+import { LoadError } from '../../components/ui/LoadError';
 
 const SEV_COLOR: Record<AuditSeverity, string> = {
   critical: '#EF4444',
@@ -65,14 +66,23 @@ export default function AlertsScreen() {
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [status, setStatus] = useState<ChainStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [expanded, setExpanded] = useState<number | null>(null);
 
   const load = useCallback(async () => {
-    const [evs, st] = await Promise.all([listSecurityEvents(), verifyAuditChain()]);
-    setEvents(evs);
-    setStatus(st);
-    setLoading(false);
+    try {
+      const [evs, st] = await Promise.all([listSecurityEvents(), verifyAuditChain()]);
+      setEvents(evs);
+      setStatus(st);
+      setLoadFailed(false);
+    } catch {
+      // The log is on-device. If it can't be read, keep what is shown and say
+      // so — it used to spin forever.
+      setLoadFailed(true);
+    } finally {
+      setLoading(false);
+    }
     markAllSeen().catch(() => {});
     // Background: mirror new events to the zero-knowledge backup and restore on
     // a fresh install, then refresh the feed if anything changed.
@@ -136,7 +146,7 @@ export default function AlertsScreen() {
         </View>
       </TouchableOpacity>
     );
-  }, [expanded]);
+  }, [expanded, S]);
 
   return (
     <View style={S.screen}>
@@ -179,7 +189,9 @@ export default function AlertsScreen() {
           refreshControl={
             <RefreshControl refreshing={false} onRefresh={load} tintColor={colors.primary} />
           }
-          ListEmptyComponent={
+          ListEmptyComponent={loadFailed ? (
+            <LoadError fallback="Couldn't read the security log on this device." onRetry={load} />
+          ) : (
             <View style={S.empty}>
               <Ionicons name="shield-checkmark-outline" size={56} color={colors.textFaint} />
               <Text style={S.emptyTitle}>No security events yet</Text>
@@ -188,7 +200,7 @@ export default function AlertsScreen() {
                 here in a tamper-evident on-device log. Tap “Scan device” to run a check now.
               </Text>
             </View>
-          }
+          )}
         />
       )}
     </View>

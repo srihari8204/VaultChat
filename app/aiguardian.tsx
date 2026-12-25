@@ -17,6 +17,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getCurrentSnapshot } from '../services/security/deviceSecurity/postureStore';
@@ -28,6 +29,17 @@ const STATUS_ICON: Record<string, keyof typeof Ionicons.glyphMap> = {
   pending: 'help-circle', not_applicable: 'remove-circle',
 };
 
+const NOT_EVALUATED = '#9CA3AF';
+
+// How much of the scan actually ran. A check the collectors could not run adds
+// nothing to the score, so with most checks unevaluated the result still read
+// "Low risk — No security indicators were found on this device".
+function coverage(vm: DashboardVM) {
+  const evaluated = vm.factors.filter(f => f.status === 'clear' || f.status === 'warning' || f.status === 'critical').length;
+  const skipped = vm.factors.filter(f => f.status === 'pending').length;
+  return { evaluated, skipped, none: vm.hasScanned && evaluated === 0 };
+}
+
 function useS() {
   const { colors } = useTheme();
   return useMemo(() => makeStyles(colors), [colors]);
@@ -37,12 +49,16 @@ export default function SecurityHubScreen() {
   const { colors } = useTheme();
   const S = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [vm, setVm] = useState<DashboardVM>(() => buildDashboardViewModel(null, Date.now()));
   const [scanning, setScanning] = useState(false);
+  const cov = coverage(vm);
 
   const load = useCallback(async () => {
-    const snap = await getCurrentSnapshot();
-    setVm(buildDashboardViewModel(snap, Date.now()));
+    try {
+      const snap = await getCurrentSnapshot();
+      setVm(buildDashboardViewModel(snap, Date.now()));
+    } catch { /* keep what is on screen; the last result is still the last result */ }
   }, []);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
@@ -57,12 +73,20 @@ export default function SecurityHubScreen() {
       const snapshot = outcome?.snapshot ?? (await getCurrentSnapshot());
       const view = buildDashboardViewModel(snapshot, Date.now());
       setVm(view);
-      Alert.alert(
-        `Scan complete — ${view.bandLabel}`,
-        view.actions.length
-          ? view.actions.map((a) => `• ${a.text}`).join('\n')
-          : 'No security indicators were found.\n\nNote: a sandboxed app cannot detect kernel-level implants, so clean does not guarantee safety.',
-      );
+      const c = coverage(view);
+      if (c.none) {
+        Alert.alert('Scan finished', 'None of the checks could be evaluated on this device, so there is no result to show.');
+      } else {
+        const skipped = c.skipped
+          ? `\n\n${c.skipped} of ${c.evaluated + c.skipped} checks could not be evaluated, so this result covers only the rest.`
+          : '';
+        Alert.alert(
+          `Scan complete — ${view.bandLabel}`,
+          view.actions.length
+            ? view.actions.map((a) => `• ${a.text}`).join('\n') + skipped
+            : `No security indicators were found in the checks that ran.${skipped}\n\nNote: a sandboxed app cannot detect kernel-level implants, so clean does not guarantee safety.`,
+        );
+      }
     } catch {
       Alert.alert('Scan failed', 'The device scan could not complete. Please try again.');
     } finally {
@@ -73,7 +97,7 @@ export default function SecurityHubScreen() {
 
   return (
     <View style={S.container}>
-      <View style={S.header}>
+      <View style={[S.header, { paddingTop: insets.top + 10 }]}>
         <TouchableOpacity onPress={() => router.back()} style={S.backBtn} hitSlop={10}>
           <Ionicons name="chevron-back" size={26} color={colors.text} />
         </TouchableOpacity>
@@ -83,17 +107,34 @@ export default function SecurityHubScreen() {
         </View>
       </View>
 
-      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
-        {/* Score hero — risk 0–100 (lower is safer). */}
-        <View style={S.hero}>
-          <View style={[S.ring, { borderColor: vm.bandColor }]}>
-            <Text style={[S.scoreNum, { color: vm.bandColor }]}>{vm.score ?? '—'}</Text>
-            {vm.score != null && <Text style={S.scoreMax}>/100</Text>}
+      <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 + insets.bottom }}>
+        {/* Score hero — risk 0–100 (lower is safer). No score when nothing
+            could be evaluated: a 0 there would read as a clean result. */}
+        {cov.none ? (
+          <View style={S.hero}>
+            <View style={[S.ring, { borderColor: NOT_EVALUATED }]}>
+              <Text style={[S.scoreNum, { color: NOT_EVALUATED }]}>—</Text>
+            </View>
+            <Text style={[S.bandLabel, { color: NOT_EVALUATED }]}>Not evaluated</Text>
+            <Text style={S.heroSub}>None of the checks could run on this device, so there is no result to show.</Text>
+            <Text style={S.lastScan}>Last scan {vm.lastScanText}</Text>
           </View>
-          <Text style={[S.bandLabel, { color: vm.bandColor }]}>{vm.bandLabel}</Text>
-          <Text style={S.heroSub}>{vm.hasScanned ? vm.bandBlurb : 'Run a device scan to evaluate this device.'}</Text>
-          {vm.hasScanned && <Text style={S.lastScan}>Last scan {vm.lastScanText} · lower risk is safer</Text>}
-        </View>
+        ) : (
+          <View style={S.hero}>
+            <View style={[S.ring, { borderColor: vm.bandColor }]}>
+              <Text style={[S.scoreNum, { color: vm.bandColor }]}>{vm.score ?? '—'}</Text>
+              {vm.score != null && <Text style={S.scoreMax}>/100</Text>}
+            </View>
+            <Text style={[S.bandLabel, { color: vm.bandColor }]}>{vm.bandLabel}</Text>
+            <Text style={S.heroSub}>{vm.hasScanned ? vm.bandBlurb : 'Run a device scan to evaluate this device.'}</Text>
+            {cov.skipped > 0 && (
+              <Text style={S.heroSub}>
+                {cov.skipped} of {cov.evaluated + cov.skipped} checks could not be evaluated. This result covers only the rest.
+              </Text>
+            )}
+            {vm.hasScanned && <Text style={S.lastScan}>Last scan {vm.lastScanText} · lower risk is safer</Text>}
+          </View>
+        )}
 
         <TouchableOpacity style={S.scanBtn} onPress={onScan} disabled={scanning} activeOpacity={0.85}>
           {scanning ? <ActivityIndicator size="small" color="#fff" /> : <Ionicons name="shield-checkmark" size={18} color="#fff" />}
@@ -147,7 +188,7 @@ export default function SecurityHubScreen() {
         )}
 
         {/* Permanent honesty disclosure. */}
-        <Text style={S.sectionTitle}>WHAT THIS CAN &amp; CAN'T DETECT</Text>
+        <Text style={S.sectionTitle}>WHAT THIS CAN &amp; CAN&apos;T DETECT</Text>
         <View style={[S.card, S.discCard]}>
           <Text style={S.discText}>
             This checks for indicators a phone app can see — root/jailbreak, instrumentation, debuggers,
@@ -168,7 +209,7 @@ export default function SecurityHubScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
-  header: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingTop: 54, paddingBottom: 14, paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: c.border },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingBottom: 14, paddingHorizontal: 12, borderBottomWidth: 1, borderBottomColor: c.border },
   backBtn: { padding: 4 },
   headerTitle: { color: c.text, fontSize: 18, fontWeight: '800' },
   headerSub: { color: c.textDim, fontSize: 12, marginTop: 1 },

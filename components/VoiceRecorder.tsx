@@ -2,7 +2,7 @@
 // Hold to record voice message
 
 import { friendlyError } from '../lib/friendlyError';
-import React, { useState, useRef } from 'react';
+import React, { useEffect, useState, useRef } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } from 'react-native';
 import { Audio } from 'expo-av';
 
@@ -16,6 +16,13 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
   const [seconds,   setSeconds]     = useState(0);
   const [uploading, setUploading]   = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recRef = useRef<Audio.Recording | null>(null);
+  // Closed mid-recording: stop the timer and let go of the microphone.
+  useEffect(() => () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    recRef.current?.stopAndUnloadAsync().catch(() => {});
+    recRef.current = null;
+  }, []);
 
   const startRecording = async () => {
     try {
@@ -26,6 +33,7 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
       const { recording: rec } = await Audio.Recording.createAsync(
         Audio.RecordingOptionsPresets.HIGH_QUALITY
       );
+      recRef.current = rec;
       setRecording(rec);
       setSeconds(0);
       timerRef.current = setInterval(() => setSeconds(s => s + 1), 1000);
@@ -42,7 +50,7 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
       const uri = recording.getURI();
       if (uri) onSend(uri, seconds);
     } catch (e: any) { Alert.alert('Error', friendlyError(e)); }
-    finally { setUploading(false); setRecording(null); }
+    finally { recRef.current = null; setUploading(false); setRecording(null); }
   };
 
   const cancel = async () => {
@@ -50,6 +58,7 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
     if (recording) {
       try { await recording.stopAndUnloadAsync(); } catch {}
     }
+    recRef.current = null;
     setRecording(null); setSeconds(0); onCancel();
   };
 

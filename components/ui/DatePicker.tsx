@@ -11,6 +11,9 @@
 // does nothing at all on iOS, and several treated a cancelled Android dialog as
 // a pick (so Cancel still changed the date). Here `onPick` runs only when the
 // user confirms; `onClear`, if given, adds a way to remove an optional date.
+//
+// The Date handed to `onPick` is the picked wall-clock date/time in the
+// device's own time zone. In 'date' mode it keeps the time of day `value` had.
 import React, { useCallback, useMemo, useState } from 'react';
 import { Modal, Platform, Pressable, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import DateTimePicker, { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
@@ -26,7 +29,7 @@ export interface DatePickOptions {
   maximumDate?: Date;
   /** Called only when the user confirms a value. */
   onPick: (d: Date) => void;
-  /** When set, the picker offers "Clear" (iOS sheet) and reports it here. */
+  /** When set, the picker offers "Clear" and reports it here. */
   onClear?: () => void;
   title?: string;
 }
@@ -35,6 +38,13 @@ function toDate(v: Date | number | null | undefined): Date {
   if (v instanceof Date && !isNaN(v.getTime())) return v;
   if (typeof v === 'number' && isFinite(v)) return new Date(v);
   return new Date();
+}
+
+/** Keep a picked instant inside [min, max]. */
+function clampDate(d: Date, min?: Date, max?: Date): Date {
+  if (min && d.getTime() < min.getTime()) return new Date(min.getTime());
+  if (max && d.getTime() > max.getTime()) return new Date(max.getTime());
+  return d;
 }
 
 export function useDatePicker(): { open: (o: DatePickOptions) => void; element: React.ReactElement | null } {
@@ -46,26 +56,36 @@ export function useDatePicker(): { open: (o: DatePickOptions) => void; element: 
     const start = toDate(o.value);
     const mode = o.mode ?? 'date';
     if (Platform.OS === 'android') {
-      const ask = (m: 'date' | 'time', value: Date, done: (d: Date) => void) => {
+      // The date dialog enforces the limits itself (by day); the time dialog
+      // knows nothing about them, so a time is brought back inside here.
+      const clamp = (d: Date) => clampDate(d, o.minimumDate, o.maximumDate);
+      const ask = (m: 'date' | 'time', value: Date, done: (d: Date) => void, dismissed?: () => void) => {
         DateTimePickerAndroid.open({
           value, mode: m, is24Hour: false,
           minimumDate: o.minimumDate, maximumDate: o.maximumDate,
-          // `dismissed` (Cancel / Back / tap outside) must not count as a pick.
-          onChange: (ev, d) => { if (ev?.type === 'set' && d) done(d); },
+          neutralButton: o.onClear ? { label: 'Clear' } : undefined,
+          onValueChange: (_e, d) => { if (d) done(d); },
+          // Cancel / Back / tap outside must not count as a pick.
+          onDismiss: () => dismissed?.(),
+          onNeutralButtonPress: () => o.onClear?.(),
         });
       };
       if (mode === 'datetime') {
         ask('date', start, (day) => {
-          const base = new Date(day);
-          base.setHours(start.getHours(), start.getMinutes(), 0, 0);
-          ask('time', base, (t) => {
+          const at = (h: number, min: number) => {
             const out = new Date(day);
-            out.setHours(t.getHours(), t.getMinutes(), 0, 0);
-            o.onPick(out);
-          });
+            out.setHours(h, min, 0, 0);
+            return clamp(out);
+          };
+          const asWas = at(start.getHours(), start.getMinutes());
+          // The day is confirmed by now. Cancelling the time step keeps it,
+          // at the time it had, rather than throwing the whole pick away.
+          ask('time', asWas, (t) => o.onPick(at(t.getHours(), t.getMinutes())), () => o.onPick(asWas));
         });
+      } else if (mode === 'time') {
+        ask('time', start, (t) => o.onPick(clamp(t)));
       } else {
-        ask(mode, start, o.onPick);
+        ask('date', start, o.onPick);
       }
       return;
     }
@@ -89,7 +109,11 @@ export function useDatePicker(): { open: (o: DatePickOptions) => void; element: 
                   <Text style={[s.barBtn, { color: colors.danger }]}>Clear</Text>
                 </TouchableOpacity>
               )}
-              <TouchableOpacity onPress={() => { const f = ios.onPick; const d = ios.draft; close(); f(d); }} hitSlop={10}>
+              <TouchableOpacity
+                // The wheel shows an out-of-range value clamped but only reports
+                // it once it is moved, so Done applies the same limits.
+                onPress={() => { const f = ios.onPick; const d = clampDate(ios.draft, ios.minimumDate, ios.maximumDate); close(); f(d); }}
+                hitSlop={10}>
                 <Text style={[s.barBtn, { color: colors.primary, fontWeight: '800' }]}>Done</Text>
               </TouchableOpacity>
             </View>
@@ -101,7 +125,7 @@ export function useDatePicker(): { open: (o: DatePickOptions) => void; element: 
             themeVariant={scheme === 'dark' ? 'dark' : 'light'}
             minimumDate={ios.minimumDate}
             maximumDate={ios.maximumDate}
-            onChange={(_e, d) => { if (d) setIos(cur => (cur ? { ...cur, draft: d } : cur)); }}
+            onValueChange={(_e, d) => { if (d) setIos(cur => (cur ? { ...cur, draft: d } : cur)); }}
           />
         </View>
       </Modal>

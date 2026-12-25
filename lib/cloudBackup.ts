@@ -35,11 +35,33 @@ import * as SecureStore from 'expo-secure-store';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { vaultEncrypt, vaultDecrypt } from './vaultCrypto';
 import { exportAll, importAll } from './localDb';
-import { api } from './api';
+import { api, timedFetch } from './api';
 import { BACKUP_ROOT, ensureDir } from './storageRoots';
 import { e2eeGetCached, e2eeCachePlaintext } from '../services/crypto/e2eeSession.rn';
 
-export interface BackupMeta { exists: boolean; sizeBytes?: number; messageCount?: number; updatedAt?: string }
+export interface BackupMeta {
+  exists: boolean; sizeBytes?: number; messageCount?: number; updatedAt?: string;
+  /** The lookup itself failed (offline…): not the same as "no backup". */
+  unknown?: boolean;
+}
+
+// A whole backup travels in one request; give it far longer than the default.
+const TRANSFER_TIMEOUT_MS = 300_000;
+
+// AsyncStorage keys that describe THIS INSTALL rather than the user. They are
+// left out of a backup and ignored when one is restored (bundles written before
+// a key was listed here still carry it). Restoring them makes a device lie
+// about its own state — e.g. carrying the media-migration flag across would
+// convince a device that still has a legacy external tree that it had already
+// been drained, stranding those files outside the sandbox permanently.
+// The send queues are here too: they are read straight from storage, so a
+// restore replaced whatever was waiting to go out with the queue as it stood
+// when the backup was made, dropping unsent messages and re-sending old ones.
+const DEVICE_LOCAL_KEYS = new Set([
+  'vc_media_migrated_v1', 'vc_restore_prompted', 'vc_owner_uid',
+  'vc_netstate_v1', 'vc_call_reliability_done',
+  'vc_msg_queue_v1', 'vc_media_outbox_v1', 'vc_mp_sessions_v1', 'vc_vaultbeam_sends',
+]);
 
 // Account-managed backup key: fetched once from the server (which generates and
 // stores it), cached on-device. No user passphrase needed — and, as set out
@@ -56,12 +78,7 @@ export async function getBackupKey(): Promise<string> {
 
 /** Gather everything + encrypt with a secret. Returns the opaque blob. */
 async function buildEncryptedBackup(secret: string): Promise<{ blob: string; messageCount: number; sizeBytes: number }> {
-  // 1. AsyncStorage prefs, minus keys that describe THIS INSTALL rather than the
-  //    user. Restoring those onto another device makes it lie about its own
-  //    state — e.g. carrying the media-migration flag across would convince a
-  //    device that still has a legacy external tree that it had already been
-  //    drained, stranding those files outside the sandbox permanently.
-  const DEVICE_LOCAL_KEYS = new Set(['vc_media_migrated_v1', 'vc_restore_prompted']);
+  // 1. AsyncStorage prefs, minus DEVICE_LOCAL_KEYS.
   const keys = await AsyncStorage.getAllKeys();
   const pairs = await AsyncStorage.multiGet(keys);
   const asyncStorage: Record<string, string | null> = {};
@@ -98,9 +115,11 @@ async function buildEncryptedBackup(secret: string): Promise<{ blob: string; mes
 async function applyEncryptedBackup(secret: string, blob: string): Promise<number> {
   const json = vaultDecrypt(secret, JSON.parse(blob)); // throws on wrong key
   const data = JSON.parse(json);
+  if (!data || typeof data !== 'object') throw new Error('backup: not a bundle');
 
-  if (data.asyncStorage) {
-    const entries = Object.entries(data.asyncStorage).filter(([, v]) => v != null) as [string, string][];
+  if (data.asyncStorage && typeof data.asyncStorage === 'object') {
+    const entries = Object.entries(data.asyncStorage)
+      .filter(([k, v]) => typeof v === 'string' && !DEVICE_LOCAL_KEYS.has(k)) as [string, string][];
     if (entries.length) await AsyncStorage.multiSet(entries);
   }
   const n = await importAll({ messages: data.messages, chats: data.chats });
@@ -111,21 +130,21 @@ async function applyEncryptedBackup(secret: string, blob: string): Promise<numbe
   if (data.e2eeKeys) {
     console.warn('[backup] legacy v2 bundle: ignoring embedded E2EE identity keys — sessions will re-key');
   }
-  if (data.plaintexts) {
+  if (data.plaintexts && typeof data.plaintexts === 'object') {
     for (const [k, pt] of Object.entries(data.plaintexts as Record<string, string>)) {
       const i = k.lastIndexOf(':');
       const chatId = k.slice(0, i);
       const id = parseInt(k.slice(i + 1), 10);
-      if (chatId && id > 0) { try { await e2eeCachePlaintext(chatId, id, pt); } catch {} }
+      if (chatId && id > 0 && typeof pt === 'string') { try { await e2eeCachePlaintext(chatId, id, pt); } catch {} }
     }
   }
   return n;
 }
 
-// ── Cloud (zero-knowledge server storage) ───────────────────────────────
+// ── Cloud (our server / object storage; NOT zero-knowledge — see the header) ──
 export async function cloudBackupMeta(): Promise<BackupMeta> {
   try { return await api<BackupMeta>('/user/backup/meta'); }
-  catch { return { exists: false }; }
+  catch { return { exists: false, unknown: true }; }
 }
 
 export async function uploadCloudBackup(): Promise<{ messageCount: number; sizeBytes: number }> {
@@ -137,25 +156,33 @@ export async function uploadCloudBackup(): Promise<{ messageCount: number; sizeB
     '/user/backup/presign', { method: 'POST', json: { sizeBytes, messageCount } },
   );
   if (presign.mode === 'object' && presign.uploadUrl && presign.key) {
-    const put = await fetch(presign.uploadUrl, {
+    const put = await timedFetch(presign.uploadUrl, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: blob,
-    });
+    }, TRANSFER_TIMEOUT_MS);
     if (!put.ok) throw new Error(`backup upload failed (${put.status})`);
     await api('/user/backup/commit', { method: 'POST', json: { key: presign.key, sizeBytes, messageCount } });
   } else {
-    // The whole backup rides in this request — give it far longer than the default.
-    await api('/user/backup', { method: 'PUT', json: { blob, sizeBytes, messageCount }, timeoutMs: 300_000 });
+    await api('/user/backup', { method: 'PUT', json: { blob, sizeBytes, messageCount }, timeoutMs: TRANSFER_TIMEOUT_MS });
   }
   return { messageCount, sizeBytes };
 }
 
 export async function restoreCloudBackup(): Promise<number> {
-  const r = await api<{ mode?: string; downloadUrl?: string; blob?: string }>('/user/backup', { timeoutMs: 300_000 });
+  let r: { mode?: string; downloadUrl?: string; blob?: string } | undefined;
+  try {
+    r = await api('/user/backup', { timeoutMs: TRANSFER_TIMEOUT_MS });
+  } catch (e: any) {
+    // The server answers 404 when the account has no backup. Callers tell that
+    // apart from a failed restore by this exact message.
+    if (e?.status === 404) throw new Error('No backup found');
+    throw e;
+  }
   let blob = r?.blob;
   if (r?.mode === 'object' && r.downloadUrl) {
-    const resp = await fetch(r.downloadUrl);
+    const resp = await timedFetch(r.downloadUrl, {}, TRANSFER_TIMEOUT_MS);
+    if (resp.status === 404) throw new Error('No backup found');
     if (!resp.ok) throw new Error(`backup download failed (${resp.status})`);
     blob = await resp.text();
   }

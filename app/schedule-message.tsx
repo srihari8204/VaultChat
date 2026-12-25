@@ -1,6 +1,6 @@
 // app/schedule-message.tsx — Schedule a text message to a specific chat.
 //
-// Reachable from the chat composer (long-press Send). The list of all
+// Reachable from a chat's menu ("Schedule a message"). The list of all
 // scheduled messages lives at /scheduled (separate screen).
 //
 // Backend route: POST /user/scheduled-messages
@@ -9,7 +9,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useState , useMemo} from 'react';
+import { useCallback, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -65,6 +65,7 @@ export default function ScheduleMessageScreen() {
 
   const [message,    setMessage]    = useState(typeof initial === 'string' ? initial : '');
   const [scheduling, setScheduling] = useState(false);
+  const inFlight = useRef(false);   // two quick taps must not schedule the message twice
   const [customWhen, setCustomWhen] = useState<Date | null>(null);
 
   // Reliable delivery via the SERVER sweep (fires even if the app is killed),
@@ -75,6 +76,8 @@ export default function ScheduleMessageScreen() {
     if (!text) { Alert.alert('Empty message', 'Type something before scheduling.'); return; }
     if (!chatId) { Alert.alert('Missing chat', 'No chat context — open this screen from a chat.'); return; }
     if (when.getTime() <= Date.now() + 5000) { Alert.alert('Pick a future time', 'Choose a time at least a moment ahead.'); return; }
+    if (inFlight.current) return;
+    inFlight.current = true;
     setScheduling(true);
     try {
       const row = await scheduleEncryptedMessage(chatId as string, text, when.toISOString());
@@ -87,6 +90,7 @@ export default function ScheduleMessageScreen() {
     } catch (e: any) {
       Alert.alert('Could not schedule', friendlyError(e, 'Couldn’t schedule your message.'));
     } finally {
+      inFlight.current = false;
       setScheduling(false);
     }
   }, [chatId, message, router]);
@@ -115,7 +119,7 @@ export default function ScheduleMessageScreen() {
         <Text style={S.title}>Schedule message</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }} keyboardShouldPersistTaps="handled">
         <Text style={S.label}>TO</Text>
         <Text style={S.who}>{peerName || 'Chat'}</Text>
 

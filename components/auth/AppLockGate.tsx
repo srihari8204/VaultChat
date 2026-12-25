@@ -142,6 +142,7 @@ export function AppLockGate() {
 function AppLockView({ onUnlock }: { onUnlock: () => void }) {
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
+  const router = useRouter();
   const [mode, setMode] = useState<'bio' | 'mpin'>('bio');
   const [mpin, setMpin] = useState('');
   const [busy, setBusy] = useState(false);
@@ -189,6 +190,16 @@ function AppLockView({ onUnlock }: { onUnlock: () => void }) {
     } finally { setBusy(false); }
   };
 
+  // Without this a forgotten MPIN on a phone whose biometrics fail (or were
+  // removed) left no way past the lock short of clearing the app's data. The
+  // recovery screen is the same one sign-in uses: three security answers,
+  // checked by the server, then a new MPIN.
+  const forgot = async () => {
+    const userId = (await getCachedUser().catch(() => null))?.id;
+    if (!userId) { setError('Session error — sign in again.'); return; }
+    router.push({ pathname: '/mpin-recover', params: { userId } } as any);
+  };
+
   return (
     <View style={s.screen}>
       <View style={s.body}>
@@ -214,6 +225,9 @@ function AppLockView({ onUnlock }: { onUnlock: () => void }) {
             {!!error && <Text style={s.error}>{error}</Text>}
             <TouchableOpacity onPress={tryBiometric} style={{ marginTop: 16 }}>
               <Text style={s.alt}>Use biometrics</Text>
+            </TouchableOpacity>
+            <TouchableOpacity onPress={forgot} style={{ marginTop: 18 }}>
+              <Text style={s.alt}>Forgot MPIN?</Text>
             </TouchableOpacity>
           </>
         )}

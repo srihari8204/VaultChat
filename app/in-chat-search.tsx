@@ -4,10 +4,8 @@
 // holds ciphertext and never sees the query or the content. Covers the chat
 // history cached on this device. Debounced, highlighted, Obsidian colors.
 //
-// NOTE: tapping a result returns to the chat. Scroll-to-message requires
-// pagination-aware loading in app/chat.tsx (the history is keyset-paginated,
-// so an old match may not be in memory) — tracked as a follow-up rather than
-// faked here.
+// Tapping a result goes back to the chat, which scrolls to that message
+// (lib/chatJump).
 
 import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useRef, useCallback , useMemo} from 'react';
@@ -20,7 +18,8 @@ import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { searchInChat, type InChatMessageHit } from '../lib/chatService';
+import { looksEncrypted, searchInChat, type InChatMessageHit } from '../lib/chatService';
+import { getCachedMessagesByIds } from '../lib/localDb';
 import { setPendingJump } from '../lib/chatJump';
 import { friendlyError } from '../lib/friendlyError';
 
@@ -53,7 +52,17 @@ export default function InChatSearchScreen() {
     debounce.current = setTimeout(async () => {
       const seq = ++reqSeq.current;
       try {
-        const hits = await searchInChat(chatId, term, 80);
+        // A message this device could not decrypt comes back as its envelope
+        // or as the "unable to decrypt" placeholder. Neither is message text:
+        // matching a query against them listed ciphertext as results.
+        const found = (await searchInChat(chatId, term, 80))
+          .filter(h => typeof h.content === 'string' && !looksEncrypted(h.content) && !h.content.startsWith('🔒 unable to decrypt'));
+        // searchInChat does not look at expiry: a disappearing message whose
+        // time has passed must not come back as a search result.
+        const rows = await getCachedMessagesByIds(chatId, found.map(h => h.id)).catch(() => []);
+        const now = Date.now();
+        const gone = new Set(rows.filter(m => m.expiresAt && new Date(m.expiresAt).getTime() <= now).map(m => m.id));
+        const hits = found.filter(h => !gone.has(h.id));
         if (seq === reqSeq.current) { setResults(hits); setError(null); }
       } catch (e: any) {
         if (seq === reqSeq.current) { setError(friendlyError(e, 'Couldn’t search this chat.')); setResults([]); }
@@ -103,8 +112,11 @@ export default function InChatSearchScreen() {
 
   const onTapResult = (messageId: number) => {
     // Hand the target to the chat screen, then return to it; it scrolls there.
-    if (chatId) setPendingJump(chatId, messageId);
-    router.back();
+    // This screen is opened from contact info, so a plain back() landed there
+    // and the jump stayed pending until the chat was next opened.
+    if (!chatId) { router.back(); return; }
+    setPendingJump(chatId, messageId);
+    router.dismissTo({ pathname: '/chat', params: { id: chatId } } as any);
   };
 
   const renderItem = ({ item }: { item: InChatMessageHit }) => (

@@ -4,18 +4,19 @@
 // 2. 9 Categories                      8. Encrypted Search
 // 3. Rich Text Editor (Bold/Lists)     9. File Attachments in Notes
 // 4. Password Generator (Built-In)    10. Tags & Color Labels
-// 5. Show/Hide Sensitive Fields       11. Secure Trash (30-Day Recovery)
+// 5. Show/Hide Sensitive Fields       11. Trash (restore until deleted there)
 // 6. Copy with Auto-Clear (30s)       12. Reminders on Notes
 
 import { Ionicons } from '@expo/vector-icons';
 import { BRAND_ACCENT } from '../constants/theme';
-import React, { useState, useEffect, useCallback , useMemo} from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, FlatList, TextInput,
   Alert, Modal, Platform, ScrollView, Image, ActivityIndicator,
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import Markdown from 'react-native-markdown-display';
 import {
@@ -30,6 +31,8 @@ import { copyAndAutoClear } from '../lib/clipboardSafe';
 import { decryptNotes, encryptNotes } from '../lib/notesCrypto';
 import { hasBiometric, verifyBiometric } from '../lib/chatLock';
 import { friendlyError } from '../lib/friendlyError';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { LoadError } from '../components/ui/LoadError';
 import 'react-native-get-random-values';
 import { randomBytes } from '@noble/hashes/utils.js';
 
@@ -68,7 +71,13 @@ interface Note {
 }
 
 const STORAGE_KEY = 'vc_encrypted_notes';
-const TRASH_DAYS = 30;
+
+// The pickers hand over a readable copy in the cache folder. Once the encrypted
+// copy exists, that one has no reason to stay on disk.
+const dropPickerCopy = (uri: string) => {
+  const cache = FileSystem.cacheDirectory;
+  if (cache && uri.startsWith(cache)) FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+};
 
 function useS() {
   const { colors } = useTheme();
@@ -104,37 +113,97 @@ export default function EncryptedNotesScreen() {
   const [edPreview, setEdPreview] = useState(false);
   const [edSel, setEdSel] = useState({ start: 0, end: 0 });
 
-  useEffect(() => { loadNotes(); }, []);
+  const [edTagText, setEdTagText] = useState('');
+  const [saving, setSaving] = useState(false);
+  // Files encrypted for the note being edited but not saved with it yet.
+  const addedAttachments = useRef<NoteAttachment[]>([]);
+  const opening = useRef(false);
 
-  const loadNotes = async () => {
+  // 'failed': the stored notes could not be read or opened. Nothing is saved in
+  // that state — a save would replace them with whatever is on screen. (An
+  // unreadable store used to show as "No notes yet", and the first new note
+  // then overwrote every existing one.)
+  const [loadState, setLoadState] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [loadFailure, setLoadFailure] = useState<{ error: unknown; unreadable: boolean } | null>(null);
+
+  const loadNotes = useCallback(async () => {
+    setLoadState('loading'); setLoadFailure(null);
     try {
       const raw = await AsyncStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const dec = await decryptNotes(raw);
-      if (!dec) return; // sealed blob we can't open — don't clobber it
-      const parsed: Note[] = JSON.parse(dec.text);
-      setNotes(parsed);
-      // Migrate legacy plaintext storage to an encrypted blob in place.
-      if (!dec.wasEncrypted) {
-        await AsyncStorage.setItem(STORAGE_KEY, await encryptNotes(JSON.stringify(parsed)));
+      if (raw) {
+        const dec = await decryptNotes(raw);
+        if (!dec) {
+          setLoadFailure({ error: 'These notes can’t be opened on this phone. The key they were locked with is missing.', unreadable: true });
+          setLoadState('failed');
+          return;
+        }
+        const parsed = JSON.parse(dec.text);
+        if (!Array.isArray(parsed)) throw new Error('notes are not a list');
+        const list: Note[] = parsed.filter(Boolean).map((n: any) => ({
+          ...n, title: String(n.title ?? ''), content: String(n.content ?? ''), tags: Array.isArray(n.tags) ? n.tags : [],
+        }));
+        setNotes(list);
+        // Migrate legacy plaintext storage to an encrypted blob in place.
+        if (!dec.wasEncrypted) {
+          try { await AsyncStorage.setItem(STORAGE_KEY, await encryptNotes(JSON.stringify(list))); } catch {}
+        }
       }
-    } catch {}
+      setLoadState('ready');
+    } catch (e) {
+      setLoadFailure({ error: e, unreadable: false });
+      setLoadState('failed');
+    }
+  }, []);
+
+  useEffect(() => { loadNotes(); }, [loadNotes]);
+
+  const startOver = () => {
+    Alert.alert('Erase these notes?', 'The notes stored on this phone can’t be opened. Starting over deletes them for good.', [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Erase and start over', style: 'destructive', onPress: async () => {
+        try {
+          await AsyncStorage.removeItem(STORAGE_KEY);
+          setNotes([]); setLoadFailure(null); setLoadState('ready');
+        } catch (e) {
+          Alert.alert('Could not erase', friendlyError(e, 'Please try again.'));
+        }
+      }},
+    ]);
   };
 
-  const saveNotes = async (updated: Note[]) => {
+  // Written first, shown second: a note that could not be stored must not look saved.
+  const saveNotes = async (updated: Note[]): Promise<boolean> => {
+    if (loadState !== 'ready') return false;
+    try {
+      await AsyncStorage.setItem(STORAGE_KEY, await encryptNotes(JSON.stringify(updated)));
+    } catch (e) {
+      Alert.alert('Could not save', friendlyError(e, 'Your notes were not saved. Please try again.'));
+      return false;
+    }
     setNotes(updated);
-    await AsyncStorage.setItem(STORAGE_KEY, await encryptNotes(JSON.stringify(updated)));
+    return true;
+  };
+
+  // Per-note lock: the phone confirms who is holding it before a locked note is
+  // shown, changed or thrown away.
+  const unlockNote = async (note: Note): Promise<boolean> => {
+    if (!note.isLocked) return true;
+    if (await verifyBiometric('Unlock note')) return true;
+    if (!(await hasBiometric())) {
+      Alert.alert('Locked note', 'Set up fingerprint or face unlock on this phone to open this note.');
+    }
+    return false;
   };
 
   const openEditor = async (note?: Note) => {
-    // Per-note lock: the note's content is only put on screen after the phone
-    // has confirmed who is holding it.
-    if (note?.isLocked && !(await verifyBiometric('Unlock note'))) {
-      if (!(await hasBiometric())) {
-        Alert.alert('Locked note', 'Set up fingerprint or face unlock on this phone to open this note.');
-      }
-      return;
-    }
+    if (loadState !== 'ready' || opening.current) return;
+    opening.current = true;
+    try {
+      if (note && !(await unlockNote(note))) return;
+    } finally { opening.current = false; }
+    addedAttachments.current = [];
+    setEdTagText('');
+    setEdPreview(false);
     if (note) {
       setEditNote(note);
       setEdTitle(note.title);
@@ -159,6 +228,15 @@ export default function EncryptedNotesScreen() {
     setShowEditor(true);
   };
 
+  // Leaving without saving: the note keeps the attachments it had, and files
+  // added in this visit are not kept.
+  const closeEditor = () => {
+    if (saving) return;
+    for (const a of addedAttachments.current) deleteAttachment(a.id);
+    addedAttachments.current = [];
+    setShowEditor(false);
+  };
+
   // ── Attachments (encrypted via lib/notesAttachments) ──────────────────────
   const attachImage = async () => {
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -169,10 +247,11 @@ export default function EncryptedNotesScreen() {
     setAttaching(true);
     try {
       const att = await addAttachment(a.uri, a.fileName ?? `image_${Date.now()}.jpg`, a.mimeType ?? 'image/jpeg');
+      addedAttachments.current.push(att);
       setEdAttachments(prev => [...prev, att]);
     } catch (e: any) {
       Alert.alert('Could not attach', friendlyError(e, 'Could not attach that file. Try again.'));
-    } finally { setAttaching(false); }
+    } finally { setAttaching(false); dropPickerCopy(a.uri); }
   };
 
   const attachFile = async () => {
@@ -182,22 +261,25 @@ export default function EncryptedNotesScreen() {
     setAttaching(true);
     try {
       const att = await addAttachment(a.uri, a.name, a.mimeType ?? 'application/octet-stream');
+      addedAttachments.current.push(att);
       setEdAttachments(prev => [...prev, att]);
     } catch (e: any) {
       Alert.alert('Could not attach', friendlyError(e, 'Could not attach that file. Try again.'));
-    } finally { setAttaching(false); }
+    } finally { setAttaching(false); dropPickerCopy(a.uri); }
   };
 
   const addAttachmentMenu = () => {
-    Alert.alert('Add attachment', 'Encrypted with your notes key before it touches disk.', [
+    Alert.alert('Add attachment', 'It is stored encrypted with your notes key.', [
       { text: 'Photo / Image', onPress: attachImage },
       { text: 'File', onPress: attachFile },
       { text: 'Cancel', style: 'cancel' },
     ]);
   };
 
-  const removeAttachment = async (att: NoteAttachment) => {
-    await deleteAttachment(att.id);
+  // Only taken off the list here. The file itself goes when the note is saved:
+  // it used to be deleted straight away, so "remove" followed by "Cancel" left
+  // the note pointing at a file that no longer existed.
+  const removeAttachment = (att: NoteAttachment) => {
     setEdAttachments(prev => prev.filter(x => x.id !== att.id));
   };
 
@@ -205,8 +287,15 @@ export default function EncryptedNotesScreen() {
     const uri = await openAttachment(att);
     if (!uri) { Alert.alert('Could not open', 'This attachment is unavailable or corrupted.'); return; }
     if (isImage(att)) { setViewerImg(uri); return; }
-    if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: att.mime, dialogTitle: att.name });
-    else Alert.alert('Saved', 'Opened a decrypted copy.');
+    if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: att.mime, dialogTitle: att.name }).catch(() => {});
+    else Alert.alert('Can’t open this file here', 'This device has no app picker for files.');
+  };
+
+  // The viewer shows a decrypted copy written to the cache folder; remove it
+  // when the viewer closes.
+  const closeViewer = () => {
+    if (viewerImg) FileSystem.deleteAsync(viewerImg, { idempotent: true }).catch(() => {});
+    setViewerImg(null);
   };
 
   // ── Markdown formatting (#142) ────────────────────────────────────────────
@@ -236,28 +325,41 @@ export default function EncryptedNotesScreen() {
   };
 
   const saveNote = async () => {
-    if (!edTitle.trim()) { Alert.alert('Error', 'Title required'); return; }
-    const now = Date.now();
-    if (editNote) {
-      const updated = notes.map(n => n.id === editNote.id ? { ...n, title: edTitle.trim(), content: edContent, category: edCategory, tags: edTags, tagColor: edTagColor, isSensitive: edSensitive, isLocked: edLocked, attachments: edAttachments, updatedAt: now } : n);
-      await saveNotes(updated);
-    } else {
-      const newNote: Note = {
-        id: `note_${now}`, title: edTitle.trim(), content: edContent,
-        category: edCategory, tags: edTags, tagColor: edTagColor,
-        isSensitive: edSensitive, isLocked: edLocked, attachments: edAttachments,
-        createdAt: now, updatedAt: now,
-      };
-      await saveNotes([newNote, ...notes]);
-    }
-    setShowEditor(false);
+    if (saving) return;
+    if (!edTitle.trim()) { Alert.alert('Title needed', 'Give the note a title.'); return; }
+    setSaving(true);
+    try {
+      const now = Date.now();
+      let ok: boolean;
+      if (editNote) {
+        const updated = notes.map(n => n.id === editNote.id ? { ...n, title: edTitle.trim(), content: edContent, category: edCategory, tags: edTags, tagColor: edTagColor, isSensitive: edSensitive, isLocked: edLocked, attachments: edAttachments, updatedAt: now } : n);
+        ok = await saveNotes(updated);
+      } else {
+        const newNote: Note = {
+          id: `note_${now}`, title: edTitle.trim(), content: edContent,
+          category: edCategory, tags: edTags, tagColor: edTagColor,
+          isSensitive: edSensitive, isLocked: edLocked, attachments: edAttachments,
+          createdAt: now, updatedAt: now,
+        };
+        ok = await saveNotes([newNote, ...notes]);
+      }
+      if (!ok) return;
+      // Now that the note is stored, drop the files it no longer lists.
+      const kept = new Set(edAttachments.map(a => a.id));
+      for (const a of [...(editNote?.attachments ?? []), ...addedAttachments.current]) {
+        if (!kept.has(a.id)) deleteAttachment(a.id);
+      }
+      addedAttachments.current = [];
+      setShowEditor(false);
+    } finally { setSaving(false); }
   };
 
-  const deleteNote = (id: string) => {
-    Alert.alert('Move to Trash?', '30-day recovery available', [
+  const deleteNote = async (note: Note) => {
+    if (!(await unlockNote(note))) return;
+    Alert.alert('Move to Trash?', 'You can restore it from the trash until you delete it there.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Trash', style: 'destructive', onPress: async () => {
-        const updated = notes.map(n => n.id === id ? { ...n, isDeleted: true, deletedAt: Date.now() } : n);
+        const updated = notes.map(n => n.id === note.id ? { ...n, isDeleted: true, deletedAt: Date.now() } : n);
         await saveNotes(updated);
       }},
     ]);
@@ -270,8 +372,9 @@ export default function EncryptedNotesScreen() {
 
   const permanentDelete = async (id: string) => {
     const gone = notes.find(n => n.id === id);
-    if (gone?.attachments?.length) await Promise.all(gone.attachments.map(a => deleteAttachment(a.id)));
-    await saveNotes(notes.filter(n => n.id !== id));
+    if (!gone || !(await unlockNote(gone))) return;
+    if (!(await saveNotes(notes.filter(n => n.id !== id)))) return;
+    if (gone.attachments?.length) await Promise.all(gone.attachments.map(a => deleteAttachment(a.id)));
   };
 
   // Password generator — CSPRNG (@noble randomBytes) with rejection sampling so
@@ -319,15 +422,15 @@ export default function EncryptedNotesScreen() {
       <Stack.Screen options={{ headerShown: false }} />
 
       {/* Header */}
-      <View style={s.header}>
-        <TouchableOpacity onPress={() => router.back()} style={s.backBtn}>
+      <View style={[s.header, { paddingTop: insets.top + 12 }]}>
+        <TouchableOpacity onPress={() => router.back()} style={s.backBtn} accessibilityRole="button" accessibilityLabel="Back">
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
         <View style={{ flex: 1 }}>
           <Text style={s.headerTitle}>{'\uD83D\uDCDD'} Encrypted Notes</Text>
           <Text style={s.headerSub}>AES-256-GCM {'\u2022'} Per-note biometric lock {'\u2022'} On-device only</Text>
         </View>
-        <TouchableOpacity onPress={() => setShowTrash(true)} style={s.trashBtn}>
+        <TouchableOpacity onPress={() => setShowTrash(true)} style={s.trashBtn} accessibilityRole="button" accessibilityLabel="Trash">
           <Ionicons name="trash-outline" size={18} color={colors.text} />
         </TouchableOpacity>
       </View>
@@ -335,14 +438,15 @@ export default function EncryptedNotesScreen() {
       {/* Search */}
       <View style={s.searchBar}>
         <Ionicons name="search" size={16} color={colors.textDim} style={s.searchIcon} />
-        <TextInput style={s.searchInput} placeholder="Encrypted search..." placeholderTextColor="#555" value={search} onChangeText={setSearch} />
+        <TextInput style={s.searchInput} placeholder="Search notes…" placeholderTextColor={colors.textFaint} value={search} onChangeText={setSearch} />
         <TouchableOpacity onPress={() => generatePassword()}>
           <Text style={s.passGenBtn}>{'\uD83D\uDD11'}</Text>
         </TouchableOpacity>
       </View>
 
       {/* Categories */}
-      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.catRow}>
+      {/* flexGrow 0: a horizontal ScrollView otherwise takes a share of the column's height */}
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={s.catRow}>
         <TouchableOpacity style={[s.catChip, !activeCategory && s.catChipActive]} onPress={() => setActiveCategory(null)}>
           <Text style={[s.catTxt, !activeCategory && s.catTxtActive]}>All ({activeNotes.length})</Text>
         </TouchableOpacity>
@@ -363,7 +467,7 @@ export default function EncryptedNotesScreen() {
         renderItem={({ item: n }) => {
           const cat = CATEGORIES.find(c => c.key === n.category);
           return (
-            <TouchableOpacity style={s.noteCard} onPress={() => openEditor(n)} onLongPress={() => deleteNote(n.id)} activeOpacity={0.7}>
+            <TouchableOpacity style={s.noteCard} onPress={() => openEditor(n)} onLongPress={() => deleteNote(n)} activeOpacity={0.7}>
               <View style={s.noteHeader}>
                 <Text style={s.noteIcon}>{cat?.icon ?? '\uD83D\uDCDD'}</Text>
                 <Text style={s.noteTitle} numberOfLines={1}>{n.title}</Text>
@@ -390,11 +494,27 @@ export default function EncryptedNotesScreen() {
           );
         }}
         ListEmptyComponent={
-          <View style={s.empty}>
-            <Text style={s.emptyIcon}>{'\uD83D\uDCDD'}</Text>
-            <Text style={s.emptyTxt}>{search ? 'No notes found' : 'No notes yet'}</Text>
-            <Text style={s.emptySub}>Tap + to create your first encrypted note</Text>
-          </View>
+          loadState === 'loading' ? <ActivityIndicator color={colors.primary} style={{ marginTop: 60 }} />
+          : loadState === 'failed' ? (
+            <View>
+              <LoadError
+                error={loadFailure?.error}
+                fallback="Couldn’t open your notes."
+                onRetry={loadFailure?.unreadable ? undefined : loadNotes}
+              />
+              {loadFailure?.unreadable && (
+                <TouchableOpacity onPress={startOver} style={{ alignSelf: 'center', padding: 10 }}>
+                  <Text style={{ color: colors.danger, fontSize: 14, fontWeight: '600' }}>Erase them and start over</Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          ) : (
+            <View style={s.empty}>
+              <Text style={s.emptyIcon}>{'\uD83D\uDCDD'}</Text>
+              <Text style={s.emptyTxt}>{search || activeCategory ? 'No notes found' : 'No notes yet'}</Text>
+              {!search && !activeCategory && <Text style={s.emptySub}>Tap + to create your first encrypted note</Text>}
+            </View>
+          )
         }
       />
 
@@ -404,15 +524,17 @@ export default function EncryptedNotesScreen() {
       </TouchableOpacity>
 
       {/* FAB */}
-      <TouchableOpacity style={[s.fab, { bottom: 24 + insets.bottom }]} onPress={() => openEditor()} activeOpacity={0.8}>
-        <Ionicons name="add" size={28} color="#FFF" />
-      </TouchableOpacity>
+      {loadState === 'ready' && (
+        <TouchableOpacity style={[s.fab, { bottom: 24 + insets.bottom }]} onPress={() => openEditor()} activeOpacity={0.8} accessibilityRole="button" accessibilityLabel="New note">
+          <Ionicons name="add" size={28} color="#FFF" />
+        </TouchableOpacity>
+      )}
 
       {/* Note Editor Modal */}
-      <Modal visible={showEditor} animationType="slide" onRequestClose={() => setShowEditor(false)}>
-        <View style={s.editorScreen}>
-          <View style={s.editorHeader}>
-            <TouchableOpacity onPress={() => setShowEditor(false)}>
+      <Modal visible={showEditor} animationType="slide" onRequestClose={closeEditor}>
+        <KeyboardAvoid style={s.editorScreen}>
+          <View style={[s.editorHeader, { paddingTop: insets.top + 12 }]}>
+            <TouchableOpacity onPress={closeEditor}>
               <Text style={s.editorCancel}>Cancel</Text>
             </TouchableOpacity>
             <Text style={s.editorTitle}>{editNote ? 'Edit Note' : 'New Note'}</Text>
@@ -420,14 +542,14 @@ export default function EncryptedNotesScreen() {
               <TouchableOpacity onPress={() => setEdPreview(p => !p)}>
                 <Text style={[s.editorCancel, edPreview && { color: colors.primary }]}>{edPreview ? 'Edit' : 'Preview'}</Text>
               </TouchableOpacity>
-              <TouchableOpacity onPress={saveNote}>
-                <Text style={s.editorSave}>Save</Text>
+              <TouchableOpacity onPress={saveNote} disabled={saving || attaching}>
+                <Text style={[s.editorSave, (saving || attaching) && { opacity: 0.5 }]}>Save</Text>
               </TouchableOpacity>
             </View>
           </View>
 
-          <ScrollView style={s.editorBody}>
-            <TextInput style={s.editorTitleInput} placeholder="Title" placeholderTextColor="#555" value={edTitle} onChangeText={setEdTitle} />
+          <ScrollView style={s.editorBody} keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingBottom: 32 + insets.bottom }}>
+            <TextInput style={s.editorTitleInput} placeholder="Title" placeholderTextColor={colors.textFaint} value={edTitle} onChangeText={setEdTitle} />
 
             {/* Category picker */}
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingVertical: 8 }}>
@@ -466,7 +588,7 @@ export default function EncryptedNotesScreen() {
                 <TextInput
                   style={s.editorContent}
                   placeholder="Note content… (Markdown supported — tap Preview)"
-                  placeholderTextColor="#555"
+                  placeholderTextColor={colors.textFaint}
                   value={edContent}
                   onChangeText={setEdContent}
                   onSelectionChange={(e) => setEdSel(e.nativeEvent.selection)}
@@ -484,7 +606,7 @@ export default function EncryptedNotesScreen() {
                   {attaching ? <ActivityIndicator size="small" color={colors.primary} /> : <Text style={s.attachBtnTxt}>＋ Attach</Text>}
                 </TouchableOpacity>
               </View>
-              <Text style={s.attachHint}>🔒 Encrypted with your notes key before it’s written to disk.</Text>
+              <Text style={s.attachHint}>🔒 Stored encrypted with your notes key.</Text>
               {edAttachments.map(att => (
                 <View key={att.id} style={s.attachRow}>
                   <TouchableOpacity style={{ flexDirection: 'row', alignItems: 'center', flex: 1, gap: 10 }} onPress={() => openAttachmentFile(att)}>
@@ -509,8 +631,14 @@ export default function EncryptedNotesScreen() {
                   <TouchableOpacity key={c} style={[s.colorDot, { backgroundColor: c }, edTagColor === c && s.colorDotActive]} onPress={() => setEdTagColor(c)} />
                 ))}
               </ScrollView>
-              <TextInput style={s.tagInput} placeholder="Add tag (press enter)" placeholderTextColor="#555"
-                onSubmitEditing={(e) => { if (e.nativeEvent.text.trim()) { setEdTags([...edTags, e.nativeEvent.text.trim()]); } }}
+              <TextInput style={s.tagInput} placeholder="Add tag (press enter)" placeholderTextColor={colors.textFaint}
+                value={edTagText}
+                onChangeText={setEdTagText}
+                onSubmitEditing={() => {
+                  const t = edTagText.trim();
+                  if (t && !edTags.includes(t)) setEdTags([...edTags, t]);
+                  setEdTagText('');
+                }}
                 blurOnSubmit={false}
               />
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 6 }}>
@@ -541,7 +669,7 @@ export default function EncryptedNotesScreen() {
               </TouchableOpacity>
             )}
           </ScrollView>
-        </View>
+        </KeyboardAvoid>
       </Modal>
 
       {/* Password Generator Modal */}
@@ -568,10 +696,10 @@ export default function EncryptedNotesScreen() {
       </Modal>
 
       {/* Encrypted image viewer */}
-      <Modal visible={!!viewerImg} transparent animationType="fade" onRequestClose={() => setViewerImg(null)}>
+      <Modal visible={!!viewerImg} transparent animationType="fade" onRequestClose={closeViewer}>
         <View style={s.imgViewer}>
           {viewerImg && <Image source={{ uri: viewerImg }} style={s.imgViewerImg} resizeMode="contain" />}
-          <TouchableOpacity style={s.imgViewerClose} onPress={() => setViewerImg(null)}>
+          <TouchableOpacity style={s.imgViewerClose} onPress={closeViewer}>
             <Text style={{ color: '#fff', fontSize: 16, fontWeight: '700' }}>Close</Text>
           </TouchableOpacity>
         </View>
@@ -580,18 +708,18 @@ export default function EncryptedNotesScreen() {
       {/* Secure Trash Modal */}
       <Modal visible={showTrash} animationType="slide" onRequestClose={() => setShowTrash(false)}>
         <View style={s.editorScreen}>
-          <View style={s.editorHeader}>
+          <View style={[s.editorHeader, { paddingTop: insets.top + 12 }]}>
             <TouchableOpacity onPress={() => setShowTrash(false)} style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
               <Ionicons name="arrow-back" size={16} color={colors.textDim} />
               <Text style={s.editorCancel}>Back</Text>
             </TouchableOpacity>
-            <Text style={s.editorTitle}>{'\uD83D\uDDD1\uFE0F'} Secure Trash</Text>
+            <Text style={s.editorTitle}>{'\uD83D\uDDD1\uFE0F'} Trash</Text>
             <View style={{ width: 50 }} />
           </View>
           <FlatList
             data={trashedNotes}
             keyExtractor={n => n.id}
-            contentContainerStyle={{ padding: 16 }}
+            contentContainerStyle={{ padding: 16, paddingBottom: 16 + insets.bottom }}
             renderItem={({ item: n }) => (
               <View style={s.trashCard}>
                 <Text style={s.trashTitle}>{n.title}</Text>
@@ -636,18 +764,18 @@ const mdStyles = (c: Palette) => ({
 const makeStyles = (c: Palette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: c.bg },
   header: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: Platform.OS === 'ios' ? 56 : 44, paddingBottom: 14, paddingHorizontal: 16, backgroundColor: c.card, borderBottomWidth: 1, borderBottomColor: c.border },
-  backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#2A2D3A', alignItems: 'center', justifyContent: 'center' },
+  backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: c.surface, borderWidth: 1, borderColor: c.border, alignItems: 'center', justifyContent: 'center' },
   backTxt: { fontSize: 18, color: c.text },
   headerTitle: { fontSize: 16, fontWeight: '700', color: c.text },
   headerSub: { fontSize: 10, color: c.textDim, marginTop: 1 },
-  trashBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#2A2D3A', alignItems: 'center', justifyContent: 'center' },
+  trashBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: c.surface, borderWidth: 1, borderColor: c.border, alignItems: 'center', justifyContent: 'center' },
 
   searchBar: { flexDirection: 'row', alignItems: 'center', gap: 8, margin: 12, backgroundColor: c.card, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 8, borderWidth: 1, borderColor: c.border },
   searchIcon: { fontSize: 16 },
   searchInput: { flex: 1, color: c.text, fontSize: 14 },
   passGenBtn: { fontSize: 20 },
 
-  catRow: { paddingHorizontal: 12, gap: 8, paddingBottom: 8 },
+  catRow: { paddingHorizontal: 12, gap: 8, paddingBottom: 8, alignItems: 'center' },
   catChip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: c.card, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 6, borderWidth: 1, borderColor: c.border },
   catChipActive: { backgroundColor: c.purple + '20', borderColor: c.purple },
   catIcon: { fontSize: 14 },
@@ -662,7 +790,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   noteTitle: { flex: 1, fontSize: 15, fontWeight: '700', color: c.text },
   notePreview: { fontSize: 13, color: c.textDim, lineHeight: 18, marginBottom: 8 },
   noteFooter: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
-  noteDate: { fontSize: 11, color: '#4B5563' },
+  noteDate: { fontSize: 11, color: c.textFaint },
   tagRow: { flexDirection: 'row', gap: 4 },
   tag: { borderRadius: 6, paddingHorizontal: 8, paddingVertical: 2 },
   tagTxt: { fontSize: 10, fontWeight: '600' },
@@ -707,7 +835,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   imgViewerImg: { width: '100%', height: '80%' },
   imgViewerClose: { position: 'absolute', bottom: 50, paddingHorizontal: 28, paddingVertical: 12, backgroundColor: 'rgba(255,255,255,0.15)', borderRadius: 24 },
   colorDot: { width: 28, height: 28, borderRadius: 14 },
-  colorDotActive: { borderWidth: 3, borderColor: '#FFF' },
+  colorDotActive: { borderWidth: 3, borderColor: c.text },
   tagInput: { backgroundColor: c.card, borderRadius: 10, padding: 10, color: c.text, fontSize: 13, marginTop: 8, borderWidth: 1, borderColor: c.border },
 
   edToggle: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border },

@@ -5,11 +5,12 @@
 // and one-tap navigate-back. Auto-resolves to a green "safe" state on return.
 
 import React, { useEffect, useRef } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Animated } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Animated, Alert } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Costing } from '../lib/nav/routing';
 import { useLockSettings } from '../lib/lock/lockSettings';
+import { friendlyError } from '../lib/friendlyError';
 import {
   useLockView, stopLockAlarm, navigateBackToLock, restoreLock,
 } from '../lib/lock/lockService';
@@ -41,8 +42,15 @@ export default function LockAlertScreen() {
   const bg = flash.interpolate({ inputRange: [0, 1], outputRange: ['#7F1D1D', '#DC2626'] });
 
   const navBack = (costing: Costing) => {
-    navigateBackToLock(costing).catch(() => {});
-    router.replace('/navigate');
+    navigateBackToLock(costing).catch((e) => {
+      Alert.alert('Could not start navigation', friendlyError(e, "Couldn't plan the way back. Check your connection, then tap Start navigation."));
+    });
+    // The locked point goes along as the destination, so if the route could not
+    // be started the Navigate screen still knows where "back" is.
+    const c = lock.center;
+    router.replace(c
+      ? { pathname: '/navigate', params: { lat: String(c.lat), lng: String(c.lng), name: 'Locked location' } }
+      : '/navigate');
   };
 
   // Safe again (or lock gone) → green confirmation instead of red panic.
@@ -79,7 +87,7 @@ export default function LockAlertScreen() {
       </View>
 
       {lock.alarmPhase === 'alarming' ? (
-        <TouchableOpacity onPress={() => stopLockAlarm()} style={[st.btn, { backgroundColor: '#fff' }]}>
+        <TouchableOpacity onPress={() => { stopLockAlarm().catch(() => {}); }} style={[st.btn, { backgroundColor: '#fff' }]}>
           <Ionicons name="volume-mute" size={18} color="#DC2626" />
           <Text style={[st.btnTxt, { color: '#DC2626' }]}>Stop Alarm</Text>
         </TouchableOpacity>

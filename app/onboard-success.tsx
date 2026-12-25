@@ -48,6 +48,9 @@ export default function OnboardSuccess() {
         }
       }
       onboarding.reset();                                // wipe plaintext MPIN/answers
+      // Drop the sign-up screens first: replace() swaps only this one and left
+      // the profile and security-question screens one Back press from Chats.
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
       router.replace('/(tabs)/chats' as any);
     } catch (e: any) {
       setBusy(false);
@@ -59,7 +62,7 @@ export default function OnboardSuccess() {
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
       <View style={s.body}>
-        <View style={s.tick}><Text style={{ fontSize: 48 }}>✓</Text></View>
+        <View style={s.tick}><Text style={{ fontSize: 48, color: colors.primary }}>✓</Text></View>
         <Text style={s.title}>Account secured</Text>
         <Text style={s.sub}>Your profile is encrypted and your MPIN is set.</Text>
 

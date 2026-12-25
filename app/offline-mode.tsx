@@ -160,7 +160,10 @@ export default function OfflineModeScreen() {
     <View style={s.root}>
       <Stack.Screen options={{ headerShown: false }} />
 
-      <LinearGradient colors={['#F9FAFB', colors.bg]} style={s.header}>
+      {/* Every gradient here used to end in a fixed near-white (and start in a
+          fixed navy), so in dark mode the cards faded to white under light text
+          and in light mode they started dark under dark text. */}
+      <LinearGradient colors={[colors.surfaceSolid, colors.bg]} style={s.header}>
         <View style={[s.headerRow, { marginTop: TOP }]}>
           <TouchableOpacity onPress={() => router.back()} hitSlop={16}>
             <Ionicons name="arrow-back" size={24} color={colors.text} />
@@ -174,13 +177,13 @@ export default function OfflineModeScreen() {
 
         {/* ── Connection Status ───────────────────────── */}
         <LinearGradient
-          colors={isOnline ? ['#0A2E1A', '#F9FAFB'] : ['#2E0A0A', '#F9FAFB']}
-          style={s.card}
+          colors={[colors.card, colors.surfaceSolid]}
+          style={[s.card, { borderColor: isOnline ? colors.success : colors.danger }]}
         >
           <View style={s.statusRow}>
             <Animated.View style={[
               s.statusDot,
-              { backgroundColor: isOnline ? colors.primary : colors.danger, opacity: pulseAnim },
+              { backgroundColor: isOnline ? colors.success : colors.danger, opacity: pulseAnim },
             ]} />
             <View style={{ flex: 1, marginLeft: 14 }}>
               <Text style={[s.statusTitle, { color: isOnline ? colors.primary : colors.danger }]}>
@@ -201,7 +204,7 @@ export default function OfflineModeScreen() {
         </LinearGradient>
 
         {/* ── Message Queue ──────────────────────────── */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+        <LinearGradient colors={[colors.card, colors.surfaceSolid]} style={s.card}>
           <View style={s.sectionHeader}>
             <Ionicons name="mail-outline" size={20} color={colors.accent} />
             <Text style={s.cardTitle}>Message Queue</Text>
@@ -261,10 +264,10 @@ export default function OfflineModeScreen() {
             activeOpacity={0.7}
           >
             {retrying ? (
-              <ActivityIndicator size="small" color={colors.text} />
+              <ActivityIndicator size="small" color="#FFFFFF" />
             ) : (
               <>
-                <Ionicons name="refresh" size={20} color={colors.text} />
+                <Ionicons name="refresh" size={20} color="#FFFFFF" />
                 <Text style={s.retryBtnText}>Retry All ({queue.length})</Text>
               </>
             )}
@@ -272,7 +275,7 @@ export default function OfflineModeScreen() {
         )}
 
         {/* ── Offline Features Available ──────────────── */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+        <LinearGradient colors={[colors.card, colors.surfaceSolid]} style={s.card}>
           <View style={s.sectionHeader}>
             <Ionicons name="apps-outline" size={20} color={colors.accent} />
             <Text style={s.cardTitle}>Available Offline</Text>
@@ -304,7 +307,7 @@ export default function OfflineModeScreen() {
             "Clear Cache" removed stored app settings rather than cached files.
             The real figures and clean-up are in Storage. */}
         <TouchableOpacity activeOpacity={0.7} onPress={() => router.push('/storage-manager' as any)}>
-          <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+          <LinearGradient colors={[colors.card, colors.surfaceSolid]} style={s.card}>
             <View style={[s.sectionHeader, { marginBottom: 0 }]}>
               <Ionicons name="folder-outline" size={20} color={'#FF9F43'} />
               <Text style={[s.cardTitle, { flex: 1 }]}>Storage and cache</Text>
@@ -327,7 +330,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   scroll: { flex: 1 },
   scrollContent: { padding: 16, paddingBottom: 40 },
 
-  card: { borderRadius: 16, padding: 20, marginBottom: 16, borderWidth: 1, borderColor: '#112240' },
+  card: { borderRadius: 16, padding: 20, marginBottom: 16, borderWidth: 1, borderColor: c.border },
   cardTitle: { color: c.text, fontSize: 17, fontWeight: '700', marginLeft: 10 },
 
   statusRow: { flexDirection: 'row', alignItems: 'center' },
@@ -337,7 +340,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   sectionHeader: { flexDirection: 'row', alignItems: 'center', marginBottom: 14 },
   badge: { backgroundColor: c.accent, borderRadius: 10, paddingHorizontal: 8, paddingVertical: 2, marginLeft: 8 },
-  badgeText: { color: c.text, fontSize: 12, fontWeight: '700' },
+  badgeText: { color: '#FFFFFF', fontSize: 12, fontWeight: '700' },
 
   queueSummary: { flexDirection: 'row', gap: 14, marginBottom: 12 },
   queueText: { color: '#FF9F43', fontSize: 13, fontWeight: '600' },
@@ -345,14 +348,14 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   emptyQueue: { alignItems: 'center', paddingVertical: 20, gap: 8 },
   emptyText: { color: c.primary, fontSize: 14 },
 
-  msgRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#112240' },
+  msgRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: c.border },
   msgStatusDot: { width: 10, height: 10, borderRadius: 5 },
   msgChat: { color: c.text, fontSize: 14, fontWeight: '600' },
   msgPreview: { color: c.textDim, fontSize: 13, marginTop: 2 },
   msgTime: { color: c.textDim, fontSize: 11 },
   msgStatus: { fontSize: 11, marginTop: 2, textTransform: 'capitalize' },
 
-  autoRetryRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTopWidth: 1, borderTopColor: '#112240', gap: 8 },
+  autoRetryRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14, paddingTop: 12, borderTopWidth: 1, borderTopColor: c.border, gap: 8 },
   autoRetryText: { color: c.textDim, fontSize: 12 },
 
   retryBtn: {
@@ -360,8 +363,8 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     backgroundColor: c.accent, borderRadius: 12, paddingVertical: 14, marginBottom: 16, gap: 8,
   },
   retryBtnDisabled: { opacity: 0.4 },
-  retryBtnText: { color: c.text, fontSize: 16, fontWeight: '700' },
+  retryBtnText: { color: '#FFFFFF', fontSize: 16, fontWeight: '700' },
 
-  featureRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#112240' },
+  featureRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: c.border },
   featureLabel: { flex: 1, fontSize: 14, marginLeft: 10 },
 });

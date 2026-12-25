@@ -1,9 +1,11 @@
 // lib/chatLock.ts — real per-chat lock.
 //
 // Locked chats require biometric and/or a PIN before app/chat.tsx will render
-// their messages. The PIN is never stored in clear — only a salted SHA-256
-// hash. Config lives in AsyncStorage (device-local, like the rest of the
-// app-lock settings).
+// their messages. The PIN is not stored in clear, only as a SHA-256 hash; that
+// keeps it off the screen, but a 4–8 digit PIN can be recovered from the hash
+// by anyone able to read the app's storage. This lock stops someone holding the
+// unlocked phone — it is not encryption. Config lives in AsyncStorage
+// (device-local, like the rest of the app-lock settings).
 
 import 'react-native-get-random-values';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -23,7 +25,7 @@ export interface LockedChat {
   locked: boolean;
   lockMethod: LockMethod;
   autoLockTimer: AutoLockTimer;
-  pinHash?: string;       // salted SHA-256 — never the raw PIN
+  pinHash?: string;       // SHA-256 of the PIN — never the raw PIN
 }
 
 function hashPin(pin: string): string {
@@ -36,6 +38,13 @@ export async function getAllLocks(): Promise<Record<string, LockedChat>> {
 }
 async function saveAll(d: Record<string, LockedChat>): Promise<void> {
   await AsyncStorage.setItem(KEY, JSON.stringify(d));
+}
+// For the two writers below. A read that FAILED must not be taken for "no
+// locks": saving one lock would then write the list back without the others.
+async function readForWrite(): Promise<Record<string, LockedChat>> {
+  const raw = await AsyncStorage.getItem(KEY);
+  if (!raw) return {};
+  try { return JSON.parse(raw) || {}; } catch { return {}; }
 }
 
 export async function getLock(chatId: string): Promise<LockedChat | null> {
@@ -51,7 +60,7 @@ export async function isChatLocked(chatId: string): Promise<boolean> {
 export async function setChatLock(
   chatId: string, chatName: string, method: LockMethod, timer: AutoLockTimer, pin?: string,
 ): Promise<void> {
-  const all = await getAllLocks();
+  const all = await readForWrite();
   all[chatId] = {
     chatId, chatName, locked: true, lockMethod: method, autoLockTimer: timer,
     pinHash: pin ? hashPin(pin) : undefined,
@@ -60,7 +69,7 @@ export async function setChatLock(
 }
 
 export async function removeChatLock(chatId: string): Promise<void> {
-  const all = await getAllLocks();
+  const all = await readForWrite();
   delete all[chatId];
   await saveAll(all);
 }

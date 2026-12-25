@@ -10,6 +10,7 @@ import { Stack, useRouter } from 'expo-router';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Alert,
+  BackHandler,
   ScrollView,
   StyleSheet,
   Text,
@@ -39,8 +40,8 @@ const MINI_APPS_MAIN = [
 // ── Built-in utility mini apps ──────────────────────────────────
 const MINI_APPS_UTILS = [
   { id: 'todo',       icon: '\u2705',        name: 'Todo List',        gradient: [BRAND_ACCENT, '#059669'] as [string, string] },
-  { id: 'expense',    icon: '\uD83D\uDCB0',  name: 'Expense Tracker',  gradient: ['#7C3AED', '#EC4899'] as [string, string] },
-  { id: 'qr',         icon: '\uD83D\uDCF1',  name: 'QR Generator',     gradient: ['#06B6D4', '#0891B2'] as [string, string] },
+  { id: 'expense',    icon: '\uD83D\uDCB0',  name: 'Expense Tracker',  soon: true, gradient: ['#7C3AED', '#EC4899'] as [string, string] },
+  { id: 'qr',         icon: '\uD83D\uDCF1',  name: 'QR Generator',     soon: true, gradient: ['#06B6D4', '#0891B2'] as [string, string] },
 ];
 
 const TODO_STORAGE_KEY = 'vc_miniapp_todos';
@@ -71,18 +72,26 @@ export default function MiniAppsScreen() {
     loadTodos();
   }, []);
 
+  // Android Back closes the open mini app instead of leaving the tab.
+  useEffect(() => {
+    if (!activeApp) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { setActiveApp(null); return true; });
+    return () => sub.remove();
+  }, [activeApp]);
+
   const loadTodos = async () => {
     try {
       const raw = await AsyncStorage.getItem(TODO_STORAGE_KEY);
-      if (raw) setTodos(JSON.parse(raw));
+      const saved = raw ? JSON.parse(raw) : null;
+      if (Array.isArray(saved)) setTodos(saved);
     } catch {}
   };
 
   const saveTodos = async (items: TodoItem[]) => {
-    try {
-      await AsyncStorage.setItem(TODO_STORAGE_KEY, JSON.stringify(items));
-      setTodos(items);
-    } catch {}
+    // Show the change first: when the write failed the task simply vanished,
+    // after the input had already been cleared.
+    setTodos(items);
+    try { await AsyncStorage.setItem(TODO_STORAGE_KEY, JSON.stringify(items)); } catch {}
   };
 
   // ── Calculator logic ──────────────────────────────────────────
@@ -239,7 +248,7 @@ export default function MiniAppsScreen() {
             <Ionicons name="add" size={24} color="#FFFFFF" />
           </TouchableOpacity>
         </View>
-        <ScrollView style={{ maxHeight: 400 }} showsVerticalScrollIndicator={false}>
+        <ScrollView style={{ maxHeight: 400 }} showsVerticalScrollIndicator={false} nestedScrollEnabled keyboardShouldPersistTaps="handled">
           {todos.map(item => (
             <View key={item.id} style={styles.todoItem}>
               <TouchableOpacity
@@ -293,7 +302,7 @@ export default function MiniAppsScreen() {
     return (
       <View style={styles.container}>
         {/* header hidden by tab layout */}
-        <ScrollView contentContainerStyle={styles.scroll}>{renderTodoList()}</ScrollView>
+        <ScrollView contentContainerStyle={styles.scroll} keyboardShouldPersistTaps="handled">{renderTodoList()}</ScrollView>
       </View>
     );
   }
@@ -340,6 +349,7 @@ export default function MiniAppsScreen() {
                 <Text style={styles.appEmoji}>{app.icon}</Text>
               </LinearGradient>
               <Text style={styles.appName}>{app.name}</Text>
+              {'soon' in app && app.soon && <Text style={styles.comingSoon}>Soon</Text>}
             </TouchableOpacity>
           ))}
         </View>

@@ -1,27 +1,28 @@
 /**
  * app/group-admin.tsx — Group Admin Controls (Postgres-backed).
  *
- * Scoped to what the backend actually persists today:
+ * Scoped to what the backend actually persists and enforces:
  *   - Group Info: rename the group (admin/owner only) via PATCH /chats/:id
+ *   - Group Controls: who can send / send media / add members, slow mode,
+ *     member approval — all checked by the server when a message is posted
  *   - Members: per-member role + actions via /chats/:id/members*
- *       • promote member → admin / demote admin → member (owner-gated)
+ *       • promote member → admin / demote admin → member
  *       • remove member (admin/owner)
  *
- * Permission-matrix, slow-mode and moderation toggles from the old Firebase
- * screen are intentionally omitted: there are no Postgres tables backing them
- * yet, so rendering fake switches would be dishonest. They return when the
- * backend grows the tables to support them.
+ * A control is only drawn when something enforces it: a switch that changes
+ * nothing would be dishonest (see LINK_FILTER_WORKS below).
  */
 
 import { brandAlpha } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState , useMemo} from 'react';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator, Alert, Platform, ScrollView, StatusBar, Switch,
   StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
+import { E2EE_ENABLED, GROUP_E2EE } from '../constants/flags';
 import { useTheme } from '../lib/theme';
 import { friendlyError } from '../lib/friendlyError';
 import { LoadError } from '../components/ui/LoadError';
@@ -33,6 +34,11 @@ import {
 } from '../lib/chatService';
 
 type Policy = 'everyone' | 'admins';
+
+// "Block links from new members" is a server-side check of the message text.
+// With group encryption on the server only ever sees ciphertext, so the check
+// can never match and the switch would do nothing.
+const LINK_FILTER_WORKS = !(E2EE_ENABLED && GROUP_E2EE);
 
 const TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 44;
 
@@ -79,9 +85,13 @@ export default function GroupAdminScreen() {
   const [joinReqs, setJoinReqs] = useState<JoinRequest[]>([]);
   const [joinReqsError, setJoinReqsError] = useState<unknown>(null);
 
+  // One timer: an earlier banner's timeout used to clear the next banner early.
+  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (bannerTimer.current) clearTimeout(bannerTimer.current); }, []);
   const flash = useCallback((kind: 'ok' | 'err', text: string) => {
+    if (bannerTimer.current) clearTimeout(bannerTimer.current);
     setBanner({ kind, text });
-    setTimeout(() => setBanner(null), 2600);
+    bannerTimer.current = setTimeout(() => setBanner(null), 2600);
   }, []);
 
   // A failed fetch must not read as "No pending requests".
@@ -93,7 +103,8 @@ export default function GroupAdminScreen() {
   }, [chatId]);
 
   const load = useCallback(async () => {
-    if (!chatId) { setLoading(false); return; }
+    // Opened without a group: say so rather than drawing an empty, memberless one.
+    if (!chatId) { setLoadError("This group couldn't be opened."); setLoading(false); return; }
     try {
       const [chat, me] = await Promise.all([getChat(chatId), getCurrentUserAsync()]);
       const active = chat.members.filter(m => !m.leftAt);
@@ -276,7 +287,7 @@ export default function GroupAdminScreen() {
       {loadError != null && members.length === 0 ? (
         <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load this group." onRetry={retry} retrying={retrying} />
       ) : (
-      <ScrollView contentContainerStyle={{ paddingBottom: 60 }} showsVerticalScrollIndicator={false}>
+      <ScrollView contentContainerStyle={{ paddingBottom: 60 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {/* Group Info */}
         <View style={s.section}>
           <Text style={s.sectionTitle}>Group Info</Text>
@@ -347,6 +358,7 @@ export default function GroupAdminScreen() {
                 trackColor={{ false: colors.surface, true: brandAlpha(0.5) }} thumbColor={approve ? colors.primary : '#888'} />
             </View>
 
+            {LINK_FILTER_WORKS && (
             <View style={s.switchRow}>
               <View style={{ flex: 1 }}>
                 <Text style={s.switchLabel}>Block links from new members</Text>
@@ -355,6 +367,7 @@ export default function GroupAdminScreen() {
               <Switch value={antiSpam} onValueChange={toggleAntiSpam}
                 trackColor={{ false: colors.surface, true: brandAlpha(0.5) }} thumbColor={antiSpam ? colors.primary : '#888'} />
             </View>
+            )}
 
             <Text style={s.hint}>Admins are exempt from these limits.</Text>
           </View>

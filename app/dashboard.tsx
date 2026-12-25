@@ -20,19 +20,21 @@ const NAV = [
   {id:'alerts',icon:'🔔',label:'Alerts',route:'/notifications'},
 ];
 
-type Check = { name: string; icon: string; ok: boolean; desc: string };
+// `info` rows only report a number. They are shown, but are not a pass/fail
+// check and so do not count towards the score.
+type Check = { name: string; icon: string; ok: boolean; desc: string; info?: boolean };
 
 function buildChecks(ov: SecurityOverview): Check[] {
   return [
     { name: 'End-to-End Encryption', icon: '🔐', ok: E2EE_ENABLED && ov.e2eeKeyPublished,
       desc: E2EE_ENABLED ? (ov.e2eeKeyPublished ? 'Keys published — direct chats are encrypted' : 'Open a chat to publish your keys') : 'Encrypted in transit (TLS)' },
     { name: 'Last Seen Hidden', icon: '👁️', ok: ov.settings.lastSeenVisible === false,
-      desc: ov.settings.lastSeenVisible === false ? 'Your last-seen is private' : 'Your last-seen is visible to contacts' },
+      desc: ov.settings.lastSeenVisible === false ? 'Your last-seen is private' : 'Your last-seen is visible to others' },
     { name: 'Read Receipts Off', icon: '✓', ok: ov.settings.readReceipts === false,
       desc: ov.settings.readReceipts === false ? 'Read receipts are off' : 'Read receipts are on' },
     { name: 'Undiscoverable', icon: '🕵️', ok: ov.settings.discoverable === false,
-      desc: ov.settings.discoverable === false ? "You're not discoverable by search" : "You're discoverable by phone/handle" },
-    { name: 'Blocked Contacts', icon: '🚫', ok: true,
+      desc: ov.settings.discoverable === false ? "People who have your number can't find you" : 'People who have your phone number can find you' },
+    { name: 'Blocked Contacts', icon: '🚫', ok: true, info: true,
       desc: `${ov.blockedContacts} contact${ov.blockedContacts === 1 ? '' : 's'} blocked` },
     { name: 'Active Sessions', icon: '📱', ok: ov.activeSessions <= 3,
       desc: `${ov.activeSessions} signed-in session${ov.activeSessions === 1 ? '' : 's'} · ${ov.linkedDevices} device${ov.linkedDevices === 1 ? '' : 's'}` },
@@ -53,7 +55,7 @@ function DashboardContent() {
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState('shield');
+  const activeTab = 'shield';   // this screen is the Shield tab of the bar below
   const [overview, setOverview] = useState<SecurityOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -61,22 +63,25 @@ function DashboardContent() {
   const radarAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
 
+  const alive = useRef(true);
   const load = useCallback(async () => {
     setError(null);
     // Local-first: paint last-known security overview instantly, then refresh.
     const cached = await readCache<SecurityOverview>('dashboard');
+    if (!alive.current) return;
     if (cached) { setOverview(cached); setLoading(false); }
     else setLoading(true);
     try {
       const fresh = await getSecurityOverview();
-      setOverview(fresh);
+      if (alive.current) setOverview(fresh);
       writeCache('dashboard', fresh);
     }
-    catch (e: any) { if (!cached) setError(friendlyError(e, 'Failed to load')); }
-    finally { setLoading(false); }
+    catch (e: any) { if (alive.current && !cached) setError(friendlyError(e, "Couldn't load your security overview.")); }
+    finally { if (alive.current) setLoading(false); }
   }, []);
 
   useEffect(() => {
+    alive.current = true;
     load();
     Animated.timing(fadeAnim,{toValue:1,duration:500,useNativeDriver:true}).start();
     Animated.loop(Animated.timing(radarAnim,{toValue:1,duration:3500,easing:Easing.linear,useNativeDriver:true})).start();
@@ -84,15 +89,16 @@ function DashboardContent() {
       Animated.timing(pulseAnim,{toValue:1.04,duration:2500,easing:Easing.inOut(Easing.ease),useNativeDriver:true}),
       Animated.timing(pulseAnim,{toValue:1,duration:2500,easing:Easing.inOut(Easing.ease),useNativeDriver:true}),
     ])).start();
+    return () => { alive.current = false; };
   }, [load, fadeAnim, pulseAnim, radarAnim]);
 
   const handleNav = (item: typeof NAV[0]) => {
-    setActiveTab(item.id);
     if (item.id !== 'shield') router.push(item.route as any);
   };
 
   const checks = overview ? buildChecks(overview) : [];
-  const score = checks.length ? Math.round((checks.filter(c => c.ok).length / checks.length) * 100) : 0;
+  const scored = checks.filter(c => !c.info);
+  const score = scored.length ? Math.round((scored.filter(c => c.ok).length / scored.length) * 100) : 0;
   const scoreColor = score >= 80 ? colors.accent : score >= 50 ? colors.accent : colors.danger;
   const radarDeg = radarAnim.interpolate({inputRange:[0,1],outputRange:['0deg','360deg']});
 
@@ -101,13 +107,13 @@ function DashboardContent() {
       <View style={S.glowTop}/>
 
       <Animated.View style={[{flex:1},{ opacity:fadeAnim}]}>
-        <View style={S.header}>
+        <View style={[S.header,{paddingTop:insets.top+10}]}>
           <TouchableOpacity onPress={()=>router.back()} style={S.backBtn}><Ionicons name="arrow-back" size={24} color={colors.primary} /></TouchableOpacity>
           <View style={{flex:1}}>
             <Text style={S.title}>🛡️ Security Hub</Text>
             <Text style={{color:colors.textFaint,fontSize:9,letterSpacing:2}}>YOUR ACCOUNT SECURITY</Text>
           </View>
-          <TouchableOpacity onPress={load} style={[S.scanBtn,loading&&{opacity:0.65}]}>
+          <TouchableOpacity onPress={load} disabled={loading} style={[S.scanBtn,loading&&{opacity:0.65}]}>
             <Text style={{color:colors.primary,fontSize:10,fontWeight:'800',letterSpacing:1}}>{loading?'…':'REFRESH'}</Text>
           </TouchableOpacity>
         </View>
@@ -144,7 +150,7 @@ function DashboardContent() {
           ))}
         </View>
 
-        <ScrollView contentContainerStyle={{paddingHorizontal:18,paddingBottom:110,paddingTop:6}} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={{paddingHorizontal:18,paddingBottom:110+insets.bottom,paddingTop:6}} showsVerticalScrollIndicator={false}>
           {loading && <ActivityIndicator color={colors.primary} style={{marginTop:30}} />}
           {error && !loading && <Text style={{color:colors.danger,textAlign:'center',marginTop:24,fontSize:13}}>{error}</Text>}
           {!loading && !error && checks.map((c,i)=>{
@@ -158,7 +164,7 @@ function DashboardContent() {
                   <View style={{flexDirection:'row',alignItems:'center',gap:8,marginBottom:4}}>
                     <Text style={{color:colors.text,fontSize:12,fontWeight:'700'}}>{c.name}</Text>
                     <View style={{backgroundColor:col+'18',borderRadius:5,paddingHorizontal:5,paddingVertical:2,borderWidth:1,borderColor:col}}>
-                      <Text style={{color:col,fontSize:7,fontWeight:'800',letterSpacing:1}}>{c.ok?'OK':'REVIEW'}</Text>
+                      <Text style={{color:col,fontSize:7,fontWeight:'800',letterSpacing:1}}>{c.info?'INFO':c.ok?'OK':'REVIEW'}</Text>
                     </View>
                   </View>
                   <Text style={{color:colors.textFaint,fontSize:10}}>{c.desc}</Text>
@@ -187,8 +193,6 @@ function useS() {
 }
 
 export default function DashboardScreen() {
-  const { colors } = useTheme();
-  const S = useS();
   return (
     <ErrorBoundary fallbackTitle="Dashboard Error" fallbackMessage="Security dashboard had a problem.">
       <DashboardContent/>
@@ -199,7 +203,7 @@ export default function DashboardScreen() {
 const makeStyles = (c: Palette) => StyleSheet.create({
   container:{flex:1,backgroundColor:c.bg},
   glowTop:{position:'absolute',top:-40,alignSelf:'center',width:300,height:300,borderRadius:150,backgroundColor:'rgba(74,159,255,0.06)'},
-  header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingTop:50,paddingBottom:14,gap:10},
+  header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingBottom:14,gap:10},
   title:{color:c.text,fontSize:20,fontWeight:'900'},
   backBtn:{width:36,height:36,borderRadius:18,backgroundColor:c.card,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:c.border},
   scanBtn:{backgroundColor:'rgba(74,159,255,0.1)',borderRadius:14,paddingHorizontal:14,paddingVertical:8,borderWidth:1,borderColor:'rgba(74,159,255,0.3)'},

@@ -5,8 +5,8 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TextInput, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { FIN, STATUS_COLORS } from '../../constants/financeTheme';
-import { FinHeader, Pill, EmptyState } from '../../components/finance/ui';
+import { FinHeader, Pill, EmptyState, statusColors, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, inrShort } from '../../utils/financeFormat';
 import { listLedger, type LedgerEntry } from '../../db/ledger';
@@ -16,14 +16,17 @@ import { ledgerStatus } from '../../components/finance/calc';
 export default function FinanceSearch() {
   const router = useRouter();
   const me = useMe();
+  const { FIN, s } = useFinStyles(makeStyles);
   const [q, setQ] = useState('');
   const [ledgers, setLedgers] = useState<LedgerEntry[]>([]);
   const [groups, setGroups] = useState<ChittiGroup[]>([]);
+  const [err, setErr] = useState<unknown>(null);
 
   const reload = useCallback(() => {
     if (!me) return;
-    listLedger(me.id).then(setLedgers).catch(() => {});
-    listGroups(me.id).then(setGroups).catch(() => {});
+    Promise.all([listLedger(me.id), listGroups(me.id)])
+      .then(([l, g]) => { setLedgers(l); setGroups(g); setErr(null); })
+      .catch(setErr);
   }, [me]);
   useFocusEffect(reload);
 
@@ -54,7 +57,8 @@ export default function FinanceSearch() {
     ).slice(0, 20);
   }, [groups, query, amount, hasAmount]);
 
-  const empty = query.length > 0 && matchedLedgers.length === 0 && matchedGroups.length === 0;
+  const empty = !err && query.length > 0 && matchedLedgers.length === 0 && matchedGroups.length === 0;
+  const sc = statusColors(FIN);
 
   return (
     <View style={s.screen}>
@@ -64,17 +68,19 @@ export default function FinanceSearch() {
         <TextInput
           style={s.input} value={q} onChangeText={setQ} autoFocus
           placeholder="Name, mobile, note or amount" placeholderTextColor={FIN.faint} returnKeyType="search"
+          keyboardAppearance={FIN.isDark ? 'dark' : 'light'}
         />
         {q.length > 0 && <TouchableOpacity onPress={() => setQ('')} hitSlop={8}><Ionicons name="close-circle" size={18} color={FIN.faint} /></TouchableOpacity>}
       </View>
 
       <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-        {query.length === 0 && <EmptyState icon="search-outline" title="Search your finances" sub="Find ledgers and chitti groups by name, mobile number, note or exact amount." />}
+        {!!err && <LoadError error={err} fallback="Couldn't load your finance data to search." onRetry={reload} />}
+        {!err && query.length === 0 && <EmptyState icon="search-outline" title="Search your finances" sub="Find ledgers and chitti groups by name, mobile number, note or exact amount." />}
         {empty && <EmptyState icon="sad-outline" title="No matches" sub={`Nothing found for “${q}”.`} />}
 
         {matchedLedgers.length > 0 && <Text style={s.section}>Ledgers · {matchedLedgers.length}</Text>}
         {matchedLedgers.map(e => {
-          const sc = STATUS_COLORS[ledgerStatus(e)];
+          const c = sc[ledgerStatus(e)];
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}
               onPress={() => router.push({ pathname: '/finance/ledger/[id]', params: { id: e.id } })}>
@@ -85,7 +91,7 @@ export default function FinanceSearch() {
               </View>
               <View style={{ alignItems: 'flex-end', gap: 5 }}>
                 <Text style={s.amt}>{formatINR(e.principal)}</Text>
-                <Pill label={sc.label} fg={sc.fg} bg={sc.bg} />
+                <Pill label={c.label} fg={c.fg} bg={c.bg} />
               </View>
             </TouchableOpacity>
           );
@@ -109,7 +115,7 @@ export default function FinanceSearch() {
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   searchWrap: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: FIN.card, marginHorizontal: 16, marginTop: 10, borderRadius: 12, borderWidth: 1, borderColor: FIN.border, paddingHorizontal: 12 },
   input: { flex: 1, paddingVertical: 12, fontSize: 15, color: FIN.text },

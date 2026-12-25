@@ -20,6 +20,9 @@ export async function financeDb(): Promise<SQLite.SQLiteDatabase> {
     _db = d;
     return d;
   })();
+  // A failed open must not be remembered, or every later call (and every
+  // "Try again") would get the same rejection until the app restarts.
+  _ready.catch(() => { _ready = null; });
   return _ready;
 }
 

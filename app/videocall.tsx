@@ -151,6 +151,8 @@ function matrixToOverlay(m: number[] | null): { tint?: string; opacity?: number 
 // Call chrome is always dark (independent of app theme), so styles are static.
 const S = makeStyles();
 
+const SHARE_FAILED = "Couldn't share your screen. Please try again.";
+
 /**
  * Route entry. Same dispatcher as app/voicecall.tsx: one flag chooses the
  * engine-backed renderer or the original implementation, both drawing the same
@@ -218,11 +220,12 @@ function VideoCallEngine() {
 
   useEffect(() => {
     if (status !== 'ended') return;
+    // A failed call stays up long enough for its reason to be read.
     const t = setTimeout(() => {
       if (focusedRef.current) router.back(); else leaveOnFocusRef.current = true;
-    }, 200);
+    }, error ? 2500 : 200);
     return () => clearTimeout(t);
-  }, [status, router]);
+  }, [status, router, error]);
 
   const toggleScreenShare = useCallback(() => {
     if (sharing) engine.stopScreenShare().catch(() => {});
@@ -230,7 +233,7 @@ function VideoCallEngine() {
       const msg = e?.message ? String(e.message) : String(e);
       // A genuine user cancel is not an error worth interrupting a call for.
       if (!/cancel|denied by user|user.?cancel|NotAllowed/i.test(msg)) {
-        Alert.alert('Screen share failed', msg || 'Unknown error');
+        Alert.alert('Screen share', SHARE_FAILED);
       }
     });
   }, [sharing]);
@@ -268,7 +271,7 @@ function VideoCallEngine() {
       </View>
 
       {(sharing || peerSharing) && (
-        <View style={S.shareBanner} pointerEvents="none">
+        <View style={[S.shareBanner, { top: insets.top + 70 }]} pointerEvents="none">
           <Ionicons name="phone-portrait" size={14} color="#fff" />
           <Text style={S.shareBannerTxt}>
             {sharing ? "You're sharing your screen"
@@ -366,8 +369,19 @@ function VideoCallLegacy() {
   const backPendingRef  = useRef(false);   // ended while behind another call → pop on focus
   const focusedRef      = useRef(true);    // is this screen the one in front?
   const dropTimerRef    = useRef<any>(null);
+  const failedRef       = useRef(false);   // ended on an error the user should get to read
+  const leftRef         = useRef(false);   // this screen has been popped — never pop twice
 
   useEffect(() => { if (state === 'connected') connectedRef.current = true; }, [state]);
+
+  // Leave this screen, once. back() closes whatever is on top, so if another
+  // screen is in front (a second call ringing in) wait until this one is.
+  const leave = useCallback(() => {
+    if (leftRef.current) return;
+    if (!focusedRef.current) { backPendingRef.current = true; return; }
+    leftRef.current = true;
+    router.back();
+  }, [router]);
 
   // `keepAudio`: this call ended while ANOTHER call is the active one (call
   // waiting) — the audio session and foreground service belong to that call now.
@@ -387,10 +401,12 @@ function VideoCallLegacy() {
     }
   }, [peerUid, chatId]);
 
-  const endCall = useCallback((notify = true) => {
-    // Once only. Closing the peer connection fires a 'closed' state change, and
-    // the peer's hang-up can race our own — a second pass popped a second screen.
-    if (endedRef.current) return;
+  // Everything a finished call owes except leaving the screen: log it, stop the
+  // callee's ring, release media, tell the peer. Once per call.
+  const finishCall = useCallback((notify: boolean): boolean => {
+    // Closing the peer connection fires a 'closed' state change, and the peer's
+    // hang-up can race our own — a second pass popped a second screen.
+    if (endedRef.current) return false;
     endedRef.current = true;
     if (!loggedRef.current && peerUid) {
       loggedRef.current = true;
@@ -402,18 +418,23 @@ function VideoCallLegacy() {
         cancelCall(peerUid, String(chatId || peerUid)).catch(() => {});   // stop the callee's ring → missed call
       }
     }
-    setState('ended');
     // Call waiting: if another call is active on top of this one (we are the
     // held call), leave its audio alone and don't pop ITS screen — this screen
     // is removed when it comes back into focus.
     const other = getActiveCall();
     const behind = !!other && other !== meRef.current;
     teardown(notify, behind);
-    // Same when a second call is only RINGING on top: back() would close its
-    // screen instead of this one.
+    return behind;
+  }, [teardown, peerUid, peerName, isIncoming, chatId]);
+
+  const endCall = useCallback((notify = true) => {
+    if (endedRef.current) return;
+    const behind = finishCall(notify);
+    setState('ended');
     if (behind) backPendingRef.current = true;
-    else setTimeout(() => { if (focusedRef.current) router.back(); else backPendingRef.current = true; }, 200);
-  }, [teardown, router, peerUid, peerName, isIncoming]);
+    // A failed call stays up long enough for its reason to be read.
+    else setTimeout(leave, failedRef.current ? 2500 : 200);
+  }, [finishCall, leave]);
 
   // ── call-waiting / hold registration (pause mic + camera on hold) ──
   const mutedRef = useRef(false);
@@ -432,10 +453,13 @@ function VideoCallLegacy() {
       } catch {} },
       resume: () => { heldRef.current = false; try {
         InCallManager.start({ media: 'video', auto: true });
-        InCallManager.setForceSpeakerphoneOn(speakerRef.current ? true : null);
+        // Explicit false, as in toggleSpeaker: `null` is the loudspeaker for video.
+        InCallManager.setForceSpeakerphoneOn(speakerRef.current);
         localStreamRef.current?.getAudioTracks?.().forEach((t: any) => { t.enabled = !mutedRef.current; });
         localStreamRef.current?.getVideoTracks?.().forEach((t: any) => { t.enabled = !cameraOff; });
         pcRef.current?.getReceivers?.().forEach((r: any) => { if (r.track) r.track.enabled = true; });
+        // The call that was on top stopped the foreground service when it ended.
+        if (connectedRef.current) startCallForeground(String(chatId || peerUid || 'call'), peerName || 'VaultChat user', '', true);
       } catch {} },
       hangUp: () => endCall(true),
     };
@@ -447,10 +471,10 @@ function VideoCallLegacy() {
   useFocusEffect(useCallback(() => {
     // The held call ended while the other call was on top → leave now.
     focusedRef.current = true;
-    if (backPendingRef.current) { backPendingRef.current = false; router.back(); }
-    else if (heldRef.current && meRef.current) { meRef.current.resume(); setActiveCall(meRef.current); }
+    if (backPendingRef.current) { backPendingRef.current = false; leave(); }
+    else if (heldRef.current && meRef.current && !endedRef.current) { meRef.current.resume(); setActiveCall(meRef.current); }
     return () => { focusedRef.current = false; };
-  }, [router]));
+  }, [leave]));
 
   // Keep audio+camera alive in the background + clear the native ring on connect.
   const fgStartedRef = useRef(false);
@@ -469,8 +493,21 @@ function VideoCallLegacy() {
 
   useEffect(() => {
     let cancelled = false;
+    endedRef.current = false;
+    loggedRef.current = false;
+    // The call was ended (or the screen left) while it was still being set up:
+    // the hang-up has already been sent, so undo whatever was built since and
+    // stop here — carrying on used to ring the callee for a call nobody was on.
+    const gone = () => {
+      if (!cancelled && !endedRef.current) return false;
+      const other = getActiveCall();
+      teardown(false, !!other && other !== meRef.current);
+      return true;
+    };
     const run = async () => {
       try {
+        if (!peerUid) throw new Error("This call can't be placed. Open the contact and try again.");
+
         // InCallManager owns the call audio route; `auto` follows Bluetooth/
         // wired headsets. Speaker is the default for a video call.
         try {
@@ -486,7 +523,7 @@ function VideoCallLegacy() {
           audio: true,
           video: { facingMode: 'user' },
         } as any);
-        if (cancelled) { stream.getTracks().forEach((t: any) => t.stop()); return; }
+        if (cancelled || endedRef.current) { stream.getTracks().forEach((t: any) => t.stop()); return; }
         localStreamRef.current = stream;
         // Mute pressed while the call was still setting up must hold.
         try { stream.getAudioTracks().forEach((t: any) => { t.enabled = !mutedRef.current; }); } catch {}
@@ -494,6 +531,7 @@ function VideoCallLegacy() {
 
         // Cached TURN credentials (lib/iceConfig) — same STUN-only fallback.
         const iceServers = await getIceServers();
+        if (gone()) return;
 
         const pc = new RTCPeerConnection({ iceServers: iceServers as any });
         pcRef.current = pc;
@@ -506,6 +544,7 @@ function VideoCallLegacy() {
         };
 
         const s = await getSocket();
+        if (gone()) return;
         const onAnswer = async (data: any) => {
           if (data?.from !== peerUid && data?.fromUid !== peerUid) { console.warn('[call] answer from wrong peer', data?.from, 'want', peerUid); return; }
           const sdp = cipherRef.current.open(data.answer || data.sdp);   // F6: sealed for E2EE calls
@@ -620,6 +659,7 @@ function VideoCallLegacy() {
           markRemoteReady();
           const answer = await pc.createAnswer();
           await pc.setLocalDescription(answer);
+          if (gone()) return;
           // Resend the answer a few times: it's one-shot, so a single socket
           // 'transport error' blip during setup used to drop it permanently and
           // strand the call. The caller's setRemoteDescription is idempotent.
@@ -645,6 +685,7 @@ function VideoCallLegacy() {
           // F6: seal the signaling under a per-call key (ratchet-wrapped once).
           // Falls back to plaintext only when the peer has no key bundle yet.
           const sealed = await newCallCipher(peerUid, offer);
+          if (gone()) return;
           if (sealed) cipherRef.current = sealed.cipher;
           markCipherReady();
           const offerWire = sealed ? sealed.offerWire : offer;
@@ -674,14 +715,21 @@ function VideoCallLegacy() {
           }, 3000);
         }
       } catch (e: any) {
-        if (cancelled) return;
+        if (gone()) return;
+        failedRef.current = true;
         setError(friendlyError(e, 'Call failed'));
         endCall(true);
       }
     };
 
     run();
-    return () => { cancelled = true; teardown(false); };
+    return () => {
+      cancelled = true;
+      // Leaving without hanging up (hardware back, a swipe) is still a hang-up:
+      // the peer was left connected to nobody and a ringing callee kept ringing.
+      if (!endedRef.current) finishCall(true);
+      else teardown(false);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [peerUid, chatId, isIncoming, initialOffer]);
 
@@ -724,11 +772,11 @@ function VideoCallLegacy() {
   const startScreenShare = useCallback(async () => {
     const sender = videoSender();
     if (!sender) {
-      Alert.alert('Screen share', `Not connected yet — no video track to swap (call state: ${state}).`);
+      Alert.alert('Screen share', 'You can share your screen once the call has connected.');
       return;
     }
     if (typeof (mediaDevices as any).getDisplayMedia !== 'function') {
-      Alert.alert('Screen share', 'getDisplayMedia is unavailable in this build (react-native-webrtc).');
+      Alert.alert('Screen share', "Screen sharing isn't available on this device.");
       return;
     }
     try {
@@ -736,7 +784,7 @@ function VideoCallLegacy() {
       const screen: any = await (mediaDevices as any).getDisplayMedia();   // → system "Start recording?" prompt
       console.log('[screenshare] stream:', !!screen, 'tracks:', screen?.getVideoTracks?.().length);
       const screenTrack = screen?.getVideoTracks?.()[0];
-      if (!screenTrack) { screen?.getTracks?.().forEach((t: any) => t.stop()); Alert.alert('Screen share', 'No screen track was returned by capture.'); return; }
+      if (!screenTrack) { screen?.getTracks?.().forEach((t: any) => t.stop()); Alert.alert('Screen share', SHARE_FAILED); return; }
       cameraTrackRef.current = sender.track;                      // keep the camera alive for swap-back
       screenStreamRef.current = screen;
       await sender.replaceTrack(screenTrack);                     // peer now sees the screen
@@ -751,10 +799,10 @@ function VideoCallLegacy() {
       console.warn('[screenshare] FAILED:', msg, e);
       // Silently ignore a genuine user cancel; surface everything else so we can see it.
       if (!/cancel|denied by user|user.?cancel|NotAllowed/i.test(msg)) {
-        Alert.alert('Screen share failed', msg || 'Unknown error');
+        Alert.alert('Screen share', SHARE_FAILED);
       }
     }
-  }, [stopScreenShare, state]);
+  }, [stopScreenShare, peerUid, chatId]);
 
   const toggleScreenShare = useCallback(() => {
     if (sharing) stopScreenShare(); else startScreenShare();
@@ -775,7 +823,8 @@ function VideoCallLegacy() {
 
   // Stable identity so the memoized End button doesn't re-render every pass (and
   // so the press event is never mistaken for endCall's `notify` argument).
-  const hangUp = useCallback(() => endCall(true), [endCall]);
+  // After the call is over the button closes the screen (a failed call lingers).
+  const hangUp = useCallback(() => { if (endedRef.current) leave(); else endCall(true); }, [endCall, leave]);
   const toggleFilters = useCallback(() => setShowFilters(v => !v), []);
 
   const f = FILTERS.find(x => x.id === filter) ?? FILTERS[0];
@@ -818,7 +867,7 @@ function VideoCallLegacy() {
       {/* Screen-share banner (#124). Mine takes precedence over the peer's —
           both can share at once, and knowing what I'M broadcasting matters more. */}
       {(sharing || peerSharing) && (
-        <View style={S.shareBanner} pointerEvents="none">
+        <View style={[S.shareBanner, { top: insets.top + 70 }]} pointerEvents="none">
           <Ionicons name="phone-portrait" size={14} color="#fff" />
           <Text style={S.shareBannerTxt}>
             {sharing
@@ -901,7 +950,7 @@ function makeStyles() { return StyleSheet.create({
   placeholderInitial: { fontSize: 96, color: 'rgba(255,255,255,0.3)', fontWeight: '900' },
 
   topBar:     { position: 'absolute', left: 24, right: 24, alignItems: 'center', gap: 4 },
-  shareBanner:{ position: 'absolute', top: 110, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(157,111,208,0.92)', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16 },
+  shareBanner:{ position: 'absolute', alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: 'rgba(157,111,208,0.92)', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 16 },
   shareBannerTxt: { color: '#fff', fontSize: 12, fontWeight: '700' },
   name:       { color: CALL.text, fontSize: 22, fontWeight: '700', ...CALL_TEXT_SHADOW },
   status:     { color: CALL.textDim, fontSize: 14, ...CALL_TEXT_SHADOW },

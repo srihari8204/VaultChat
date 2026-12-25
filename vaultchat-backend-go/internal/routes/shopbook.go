@@ -179,10 +179,13 @@ func sbNotify(ctx context.Context, userID, title, body string, data map[string]a
 		data = map[string]any{}
 	}
 	event, _ := data["event"].(string)
+	// JSON goes to a JSONB column as TEXT everywhere in Shop Book: with the
+	// default exec mode (PgBouncer, see internal/db) a []byte is sent as bytea
+	// and Postgres refuses it — "invalid input syntax for type json".
 	if dataJSON, err := json.Marshal(data); err == nil {
 		_, _ = db.Pool.Exec(ctx,
 			`INSERT INTO shopbook_notification (user_id, title, body, event, data)
-			 VALUES ($1,$2,$3,$4,$5)`, userID, title, body, event, dataJSON)
+			 VALUES ($1,$2,$3,$4,$5)`, userID, title, body, event, string(dataJSON))
 	}
 	rows, err := db.Pool.Query(ctx,
 		`SELECT push_token FROM devices WHERE user_id=$1 AND push_token IS NOT NULL`, userID)
@@ -370,12 +373,24 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 	}
 
 	subtotal := 0.0
-	for _, it := range body.Items {
-		q := it.Qty
-		if q <= 0 {
-			q = 1
+	for i := range body.Items {
+		it := &body.Items[i]
+		if it.Qty <= 0 {
+			it.Qty = 1
 		}
-		subtotal += it.Price * q
+		if it.Price < 0 || it.TaxPercent < 0 {
+			httpx.Err(w, http.StatusBadRequest, "An item in this order has an invalid price")
+			return
+		}
+		// A listed product is charged at the shop's own current price: the
+		// app's copy can be old (an open cart, "Repeat order") or altered. A
+		// typed item that is not in the catalogue keeps what was sent — the
+		// owner reviews every line before accepting.
+		if err := sbCatalogPrice(ctx, body.ShopID, it.Name, it.Brand, it.Unit, &it.Price, &it.TaxPercent); err != nil {
+			httpx.Err(w, http.StatusInternalServerError, "db error")
+			return
+		}
+		subtotal += it.Price * it.Qty
 	}
 
 	// Delivery fee (only if this shop offers delivery).
@@ -417,8 +432,30 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 
 	total := math.Round((subtotal-discount+deliveryFee)*100) / 100
 
+	lines := make([]string, 0, len(body.Items))
+	for _, it := range body.Items {
+		lines = append(lines, sbLineKey(it.Name, it.Brand, it.Unit, it.Note, it.Qty, it.Price))
+	}
+
 	var orderID string
+	repeated := false
 	err := db.WithUser(ctx, user.ID, func(tx pgx.Tx) error {
+		// The app gives up on a slow request and the customer taps "Place
+		// order" again: the first attempt may already be saved. One order at a
+		// time per customer and shop, and an identical one from the last two
+		// minutes is the same order.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+			"shopbook_order:"+body.ShopID+":"+user.ID); err != nil {
+			return err
+		}
+		dup, err := sbSameRecentOrder(ctx, tx, body.ShopID, user.ID, body.Note, body.Address, appliedCoupon, total, delivery, lines)
+		if err != nil {
+			return err
+		}
+		if dup != "" {
+			orderID, repeated = dup, true
+			return nil
+		}
 		if err := tx.QueryRow(ctx,
 			`INSERT INTO shopbook_order
 			   (shop_id, customer_user_id, note, total, coupon_code, discount, delivery, delivery_fee, address)
@@ -427,14 +464,10 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		for _, it := range body.Items {
-			qty := it.Qty
-			if qty <= 0 {
-				qty = 1
-			}
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO shopbook_order_item (order_id, name, brand, unit, qty, price, tax_percent, note)
 				 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-				orderID, it.Name, it.Brand, it.Unit, qty, it.Price, it.TaxPercent, it.Note); err != nil {
+				orderID, it.Name, it.Brand, it.Unit, it.Qty, it.Price, it.TaxPercent, it.Note); err != nil {
 				return err
 			}
 		}
@@ -444,9 +477,9 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusInternalServerError, "could not place order")
 		return
 	}
-	// Notify the shop owner of the new order.
+	// Notify the shop owner of the new order (once, not again for a repeat).
 	var ownerID string
-	if db.Pool.QueryRow(ctx, `SELECT owner_user_id FROM shopbook_shop WHERE id=$1`, body.ShopID).Scan(&ownerID) == nil && ownerID != "" {
+	if !repeated && db.Pool.QueryRow(ctx, `SELECT owner_user_id FROM shopbook_shop WHERE id=$1`, body.ShopID).Scan(&ownerID) == nil && ownerID != "" {
 		sbNotify(ctx, ownerID, "New order 🛎️",
 			fmt.Sprintf("%d item(s) · %s", len(body.Items), sbMoney(ctx, body.ShopID, total)),
 			map[string]any{"event": "new_order", "orderId": orderID})
@@ -455,6 +488,66 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 		"id": orderID, "status": "pending", "total": total,
 		"discount": discount, "deliveryFee": deliveryFee,
 	})
+}
+
+// sbCatalogPrice replaces price and taxPercent with the shop's own when the item
+// is a product it currently sells (same name, brand and unit). Two products can
+// share all three: a sent price that matches either is kept.
+func sbCatalogPrice(ctx context.Context, shopID, name, brand, unit string, price, taxPercent *float64) error {
+	err := db.Pool.QueryRow(ctx, `
+		SELECT price, tax_percent FROM shopbook_product
+		 WHERE shop_id=$1 AND enabled=TRUE
+		   AND LOWER(TRIM(name))=LOWER(TRIM($2)) AND LOWER(TRIM(brand))=LOWER(TRIM($3))
+		   AND LOWER(TRIM(unit))=LOWER(TRIM($4))
+		 ORDER BY (price = ROUND($5::numeric, 2)) DESC, updated_at DESC, id LIMIT 1`,
+		shopID, name, brand, unit, *price).Scan(price, taxPercent)
+	if db.NoRows(err) {
+		return nil
+	}
+	return err
+}
+
+// sbLineKey is one order line as text, for comparing two orders.
+func sbLineKey(name, brand, unit, note string, qty, price float64) string {
+	return fmt.Sprintf("%q %q %q %q %.2f %.2f", name, brand, unit, note, qty, price)
+}
+
+// sbSameRecentOrder returns the id of a still-pending order this customer sent
+// to this shop in the last two minutes with exactly the same contents, or "".
+func sbSameRecentOrder(ctx context.Context, tx pgx.Tx, shopID, custID, note, address, coupon string, total float64, delivery bool, lines []string) (string, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT o.id, i.name, i.brand, i.unit, i.note, i.qty, i.price
+		  FROM shopbook_order o JOIN shopbook_order_item i ON i.order_id=o.id
+		 WHERE o.shop_id=$1 AND o.customer_user_id=$2 AND o.status='pending'
+		   AND o.created_at > NOW() - INTERVAL '2 minutes'
+		   AND o.note=$3 AND o.address=$4 AND o.coupon_code=$5
+		   AND o.total=ROUND($6::numeric, 2) AND o.delivery=$7`,
+		shopID, custID, note, address, coupon, total, delivery)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	found := map[string][]string{}
+	for rows.Next() {
+		var id, name, brand, unit, itemNote string
+		var qty, price float64
+		if err := rows.Scan(&id, &name, &brand, &unit, &itemNote, &qty, &price); err != nil {
+			return "", err
+		}
+		found[id] = append(found[id], sbLineKey(name, brand, unit, itemNote, qty, price))
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	want := append([]string(nil), lines...)
+	sort.Strings(want)
+	for id, got := range found {
+		sort.Strings(got)
+		if strings.Join(got, "\n") == strings.Join(want, "\n") {
+			return id, nil
+		}
+	}
+	return "", nil
 }
 
 // sbOrderEvent appends one timestamped entry to the order's status timeline.
@@ -497,14 +590,33 @@ func sbCustomerLimitOK(ctx context.Context, shopID, custID string) (bool, error)
 
 // sbRecomputeOrderTotal re-derives an order's total after availability or
 // alternative decisions change its effective line items ('unavailable' lines
-// no longer count). Keeps the coupon discount and delivery fee.
-func sbRecomputeOrderTotal(ctx context.Context, orderID string) {
-	_, _ = db.Pool.Exec(ctx, `
-		UPDATE shopbook_order o SET total = GREATEST(0, ROUND((COALESCE((
-			SELECT SUM(i.price * i.qty) FROM shopbook_order_item i
-			 WHERE i.order_id = o.id AND i.availability <> 'unavailable'
-		),0) - o.discount + o.delivery_fee)::numeric, 2)), updated_at = NOW()
-		 WHERE o.id = $1`, orderID)
+// no longer count). The coupon is applied again to what is left: keeping the
+// original amount gave a 50% coupon's full discount on an order cut to a
+// fraction, up to making it free. If the shop has since deleted the coupon, the
+// agreed amount stands, but never more than the items are worth.
+func sbRecomputeOrderTotal(ctx context.Context, orderID string) error {
+	_, err := db.Pool.Exec(ctx, `
+		WITH sub AS (
+			SELECT o.id, COALESCE((
+				SELECT SUM(i.price * i.qty) FROM shopbook_order_item i
+				 WHERE i.order_id = o.id AND i.availability <> 'unavailable'), 0) AS amount
+			  FROM shopbook_order o WHERE o.id = $1
+		), disc AS (
+			SELECT s.id, s.amount, LEAST(s.amount, ROUND(CASE
+				WHEN o.coupon_code = '' THEN o.discount
+				WHEN c.kind = 'percent' THEN s.amount * LEAST(c.value, 100) / 100
+				WHEN c.kind = 'flat' THEN c.value
+				ELSE o.discount END, 2)) AS discount
+			  FROM sub s JOIN shopbook_order o ON o.id = s.id
+			  LEFT JOIN shopbook_coupon c
+			    ON c.shop_id = o.shop_id AND UPPER(c.code) = UPPER(o.coupon_code)
+		)
+		UPDATE shopbook_order o
+		   SET discount = d.discount,
+		       total = GREATEST(0, ROUND(d.amount - d.discount + o.delivery_fee, 2)),
+		       updated_at = NOW()
+		  FROM disc d WHERE o.id = d.id`, orderID)
+	return err
 }
 
 func sbMyOrders(w http.ResponseWriter, r *http.Request) {
@@ -639,9 +751,13 @@ func sbCustomerDecision(w http.ResponseWriter, r *http.Request) {
 	_ = httpx.Body(r, &body)
 
 	// Only the owning customer may decide.
-	var custID, shopID string
-	if err := db.Pool.QueryRow(ctx, `SELECT customer_user_id, shop_id FROM shopbook_order WHERE id=$1`, orderID).Scan(&custID, &shopID); err != nil || custID != user.ID {
+	var custID, shopID, status string
+	if err := db.Pool.QueryRow(ctx, `SELECT customer_user_id, shop_id, status FROM shopbook_order WHERE id=$1`, orderID).Scan(&custID, &shopID, &status); err != nil || custID != user.ID {
 		httpx.Err(w, http.StatusForbidden, "Not your order")
+		return
+	}
+	if sbOrderClosed(status) {
+		httpx.Err(w, http.StatusConflict, "This order is already closed")
 		return
 	}
 	// Accepting adopts the suggested substitute: the line is replaced with
@@ -663,7 +779,10 @@ func sbCustomerDecision(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusNotFound, "No pending alternative for that item")
 		return
 	}
-	sbRecomputeOrderTotal(ctx, orderID)
+	if err := sbRecomputeOrderTotal(ctx, orderID); err != nil {
+		httpx.Err(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	newAvail := "unavailable"
 	verdict := "rejected"
 	if body.Accept {
@@ -790,14 +909,14 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusBadRequest, "unknown country")
 		return
 	}
-	taxCfg := []byte(`{}`)
+	taxCfg := `{}`
 	if len(b.TaxConfig) > 0 {
 		probe := map[string]any{}
 		if json.Unmarshal(b.TaxConfig, &probe) != nil {
 			httpx.Err(w, http.StatusBadRequest, "taxConfig must be an object")
 			return
 		}
-		taxCfg = b.TaxConfig
+		taxCfg = string(b.TaxConfig)
 	}
 	pickup := true
 	if b.Pickup != nil {
@@ -807,13 +926,9 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 	if b.PrepMins != nil {
 		prep = *b.PrepMins
 	}
-	delivery := false
-	if b.Delivery != nil {
-		delivery = *b.Delivery
-	}
-	deliveryFee := 0.0
-	if b.DeliveryFee != nil {
-		deliveryFee = *b.DeliveryFee
+	if b.DeliveryFee != nil && *b.DeliveryFee < 0 {
+		httpx.Err(w, http.StatusBadRequest, "The delivery fee is not valid")
+		return
 	}
 	// New shops start unapproved (spec: shop-accounts / approval before
 	// public listing); shops existing before migration 064 stay approved.
@@ -824,16 +939,19 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 		  (owner_user_id, name, category, address, lat, lng, phone,
 		   open_time, close_time, weekly_holiday, status, pickup, prep_mins, delivery, delivery_fee,
 		   lunch_start, lunch_end, country, currency, tax_config)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,COALESCE($14,FALSE),COALESCE($15,0::numeric),$16,$17,$18,$19,$20)
 		ON CONFLICT (owner_user_id) DO UPDATE SET
 		  name=$2, category=$3, address=$4, lat=$5, lng=$6, phone=$7,
 		  open_time=$8, close_time=$9, weekly_holiday=$10, status=$11,
-		  pickup=$12, prep_mins=$13, delivery=$14, delivery_fee=$15,
+		  pickup=$12, prep_mins=$13,
+		  -- left out (older apps) means unchanged, not switched off
+		  delivery=COALESCE($14, shopbook_shop.delivery),
+		  delivery_fee=COALESCE($15, shopbook_shop.delivery_fee),
 		  lunch_start=$16, lunch_end=$17, country=$18, currency=$19, tax_config=$20,
 		  updated_at=NOW()
 		RETURNING id, approved`,
 		user.ID, b.Name, b.Category, b.Address, b.Lat, b.Lng, b.Phone,
-		b.OpenTime, b.CloseTime, b.WeeklyHoliday, b.Status, pickup, prep, delivery, deliveryFee,
+		b.OpenTime, b.CloseTime, b.WeeklyHoliday, b.Status, pickup, prep, b.Delivery, b.DeliveryFee,
 		b.LunchStart, b.LunchEnd, b.Country, currency, taxCfg).Scan(&id, &approved)
 	if err != nil {
 		httpx.Err(w, http.StatusInternalServerError, "could not save shop")
@@ -996,6 +1114,18 @@ func sbOwnerSetAvailability(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusBadRequest, "availability must be available|unavailable|alternative")
 		return
 	}
+	if b.AltPrice < 0 {
+		httpx.Err(w, http.StatusBadRequest, "The alternative's price is not valid")
+		return
+	}
+	// Once the order is closed its amount is in the khata and on the invoice:
+	// changing a line would leave the three disagreeing.
+	var status string
+	if err := db.Pool.QueryRow(ctx, `SELECT status FROM shopbook_order WHERE id=$1 AND shop_id=$2`,
+		orderID, shopID).Scan(&status); err == nil && sbOrderClosed(status) {
+		httpx.Err(w, http.StatusConflict, "This order is already closed")
+		return
+	}
 	// Ensure the order belongs to this owner's shop.
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE shopbook_order_item SET availability=$1, alt_name=$2, alt_price=$3
@@ -1010,7 +1140,10 @@ func sbOwnerSetAvailability(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusNotFound, "Item not found for your shop")
 		return
 	}
-	sbRecomputeOrderTotal(ctx, orderID)
+	if err := sbRecomputeOrderTotal(ctx, orderID); err != nil {
+		httpx.Err(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	if b.Availability == "alternative" {
 		var custID string
 		if db.Pool.QueryRow(ctx, `SELECT customer_user_id FROM shopbook_order WHERE id=$1`, orderID).Scan(&custID) == nil && custID != "" {
@@ -1044,6 +1177,15 @@ var sbRejectReasons = map[string]string{
 	"outside_hours": "Outside Business Hours",
 	"technical":     "Technical Issue",
 	"other":         "Other",
+}
+
+// sbOrderClosed: nothing on the order may change any more.
+func sbOrderClosed(status string) bool {
+	switch status {
+	case "collected", "completed", "cancelled", "rejected":
+		return true
+	}
+	return false
 }
 
 func sbTransitionAllowed(from, to string) bool {
@@ -1275,6 +1417,9 @@ func sbCustomerCancel(w http.ResponseWriter, r *http.Request) {
 		if cur == "new" {
 			cur = "pending"
 		}
+		if sbOrderClosed(cur) {
+			return fmt.Errorf("closed")
+		}
 		if cur != "pending" {
 			return fmt.Errorf("too late")
 		}
@@ -1294,6 +1439,8 @@ func sbCustomerCancel(w http.ResponseWriter, r *http.Request) {
 		if err.Error() == "too late" {
 			httpx.Err(w, http.StatusConflict,
 				"The shop already accepted this order — contact the shop to cancel")
+		} else if err.Error() == "closed" {
+			httpx.Err(w, http.StatusConflict, "This order is already closed")
 		} else {
 			httpx.Err(w, http.StatusInternalServerError, "db error")
 		}
@@ -1320,12 +1467,13 @@ func sbDashboard(w http.ResponseWriter, r *http.Request) {
 	var todaySales, totalPending float64
 	// Today's orders + sales.
 	_ = db.Pool.QueryRow(ctx,
-		`SELECT COUNT(*), COALESCE(SUM(total),0) FROM shopbook_order
+		`SELECT COUNT(*), COALESCE(SUM(total) FILTER (WHERE status NOT IN ('cancelled','rejected')),0)
+		   FROM shopbook_order
 		  WHERE shop_id=$1 AND created_at::date = NOW()::date`, shopID).Scan(&todayOrders, &todaySales)
 	// Open orders needing action.
 	_ = db.Pool.QueryRow(ctx,
 		`SELECT COUNT(*) FROM shopbook_order
-		  WHERE shop_id=$1 AND status IN ('new','preparing','packing','ready')`, shopID).Scan(&pendingOrders)
+		  WHERE shop_id=$1 AND status IN ('new','pending','accepted','preparing','packing','ready')`, shopID).Scan(&pendingOrders)
 	// Out-of-stock enabled products.
 	_ = db.Pool.QueryRow(ctx,
 		`SELECT COUNT(*) FROM shopbook_product WHERE shop_id=$1 AND enabled=TRUE AND in_stock=FALSE`, shopID).Scan(&lowStock)
@@ -1609,10 +1757,13 @@ func sbLoyalty(w http.ResponseWriter, r *http.Request) {
 	user := httpx.UserFrom(r)
 	var points, orders int
 	var spent float64
-	_ = db.Pool.QueryRow(r.Context(), `
+	if err := db.Pool.QueryRow(r.Context(), `
 		SELECT COALESCE(SUM(points_earned),0), COUNT(*), COALESCE(SUM(total),0)
 		  FROM shopbook_order WHERE customer_user_id=$1 AND status='completed'`,
-		user.ID).Scan(&points, &orders, &spent)
+		user.ID).Scan(&points, &orders, &spent); err != nil {
+		httpx.Err(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	httpx.JSON(w, 200, map[string]any{
 		"points": points, "completedOrders": orders, "totalSpent": math.Round(spent*100) / 100,
 	})
@@ -1664,6 +1815,10 @@ func sbSaveCoupon(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := httpx.Body(r, &b); err != nil || b.Code == "" || (b.Kind != "percent" && b.Kind != "flat") || b.Value <= 0 {
 		httpx.Err(w, http.StatusBadRequest, "code, kind(percent|flat) and positive value required")
+		return
+	}
+	if b.Kind == "percent" && b.Value > 100 {
+		httpx.Err(w, http.StatusBadRequest, "A percentage coupon can't be more than 100%")
 		return
 	}
 	active := true

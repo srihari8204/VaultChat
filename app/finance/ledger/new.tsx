@@ -3,11 +3,11 @@
 import React, { useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { FIN } from '../../../constants/financeTheme';
-import { FinHeader, Label, Field, Segment, Radio, Btn, DateField } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertLedger } from '../../../db/ledger';
+import { startOfDay } from '../../../components/finance/calc';
 import type { LedgerPeriod } from '../../../utils/finance';
 import { useDatePicker } from '../../../components/ui/DatePicker';
 import { friendlyError } from '../../../lib/friendlyError';
@@ -15,6 +15,7 @@ import { friendlyError } from '../../../lib/friendlyError';
 import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function NewLedger() {
   const router = useRouter();
+  const { s } = useFinStyles(makeStyles);
   const me = useMe();
 
   const [direction, setDirection] = useState<'lend' | 'borrow'>('lend');
@@ -43,6 +44,7 @@ export default function NewLedger() {
     const P = num(principal), R = num(rate);
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
     if (!(R > 0)) return Alert.alert('Rate', 'Enter an interest rate greater than 0.');
+    if (end != null && startOfDay(end) < startOfDay(start)) return Alert.alert('End date', 'The end date cannot be before the start date.');
     saving.current = true; setBusy(true);
     try {
       await insertLedger({
@@ -110,7 +112,7 @@ export default function NewLedger() {
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16, paddingBottom: 40 },
   radioRow: { flexDirection: 'row', gap: 28, marginTop: 8, marginBottom: 4 },

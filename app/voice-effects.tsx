@@ -38,15 +38,25 @@ export default function VoiceEffectsScreen() {
   const [recording, setRecording] = useState(null);
   const [recordedUri, setRecordedUri] = useState(null);
   const [playing, setPlaying] = useState(false);
-  const [callEffect, setCallEffect] = useState('none');
   const pulseAnim = useRef(new Animated.Value(1)).current;
   const soundRef = useRef(null);
+  const recordingRef = useRef(null);
+  const startingRef = useRef(false);
 
   useEffect(() => {
     (async () => {
-      const saved = await AsyncStorage.getItem(SETTINGS_KEY);
-      if (saved) { setSelected(saved); setCallEffect(saved); }
+      const saved = await AsyncStorage.getItem(SETTINGS_KEY).catch(() => null);
+      if (saved && EFFECTS.some(e => e.id === saved)) setSelected(saved);
     })();
+  }, []);
+
+  // Leaving the screen mid-recording left the microphone recording, and a
+  // preview kept playing, with nothing on screen to stop either.
+  useEffect(() => () => {
+    recordingRef.current?.stopAndUnloadAsync().catch(() => {});
+    recordingRef.current = null;
+    soundRef.current?.unloadAsync().catch(() => {});
+    Audio.setAudioModeAsync({ allowsRecordingIOS: false }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -62,21 +72,37 @@ export default function VoiceEffectsScreen() {
 
   const startRecord = async () => {
     if (Platform.OS === 'web') { Alert.alert('Not supported', 'Recording is not available on web'); return; }
+    // A second tap while the first is still asking for permission would try to
+    // prepare a second recorder, which throws.
+    if (startingRef.current || recordingRef.current) return;
+    startingRef.current = true;
     try {
       const { granted } = await Audio.requestPermissionsAsync();
-      if (!granted) { Alert.alert('Permission needed'); return; }
+      if (!granted) { Alert.alert('Permission needed', 'Allow microphone access to record a preview.'); return; }
+      if (soundRef.current) { await soundRef.current.unloadAsync().catch(() => {}); soundRef.current = null; setPlaying(false); }
       await Audio.setAudioModeAsync({ allowsRecordingIOS: true, playsInSilentModeIOS: true });
       const { recording: rec } = await Audio.Recording.createAsync(Audio.RecordingOptionsPresets.HIGH_QUALITY);
+      recordingRef.current = rec;
       setRecording(rec);
-    } catch (e) { Alert.alert('Error', friendlyError(e)); }
+    } catch (e) { Alert.alert('Error', friendlyError(e, "Couldn't start recording.")); }
+    finally { startingRef.current = false; }
   };
 
   const stopRecord = async () => {
-    if (!recording) return;
-    await recording.stopAndUnloadAsync();
-    const uri = recording.getURI();
-    setRecordedUri(uri);
+    const rec = recordingRef.current;
+    if (!rec) return;
+    recordingRef.current = null;
     setRecording(null);
+    try {
+      await rec.stopAndUnloadAsync();
+      setRecordedUri(rec.getURI());
+    } catch (e) {
+      Alert.alert('Error', friendlyError(e, "Couldn't save that recording. Try again."));
+    } finally {
+      // Back to playback routing: on iOS the preview otherwise plays through
+      // the earpiece.
+      Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true }).catch(() => {});
+    }
   };
 
   const playPreview = async () => {
@@ -93,14 +119,12 @@ export default function VoiceEffectsScreen() {
       );
       soundRef.current = sound;
       setPlaying(true);
-    } catch (e) { Alert.alert('Error', friendlyError(e)); }
+    } catch (e) { setPlaying(false); Alert.alert('Error', friendlyError(e, "Couldn't play the preview.")); }
   };
 
-  const setForCalls = async (effectId) => {
-    setCallEffect(effectId);
-    await AsyncStorage.setItem(SETTINGS_KEY, effectId);
-    const effect = EFFECTS.find(e => e.id === effectId);
-    Alert.alert('Voice Effect Set', effect?.name + ' will be used during calls');
+  const pick = (effectId) => {
+    setSelected(effectId);
+    AsyncStorage.setItem(SETTINGS_KEY, effectId).catch(() => {});
   };
 
   const currentEffect = EFFECTS.find(e => e.id === selected);
@@ -120,7 +144,7 @@ export default function VoiceEffectsScreen() {
           <View style={s.recordRow}>
             {!recording ? (
               <TouchableOpacity style={s.recordBtn} onPress={startRecord}>
-                <Text style={s.recordTxt}>{"\uD83C\uDF99\uFE0F Hold to Record"}</Text>
+                <Text style={s.recordTxt}>{"\uD83C\uDF99\uFE0F Record a preview"}</Text>
               </TouchableOpacity>
             ) : (
               <Animated.View style={{ transform: [{ scale: pulseAnim }] }}>
@@ -136,17 +160,12 @@ export default function VoiceEffectsScreen() {
               <TouchableOpacity style={s.playBtn} onPress={playPreview} disabled={playing}>
                 <Text style={s.playTxt}>{playing ? '\uD83D\uDD0A Playing...' : '\u25B6\uFE0F Play with Effect'}</Text>
               </TouchableOpacity>
-              <TouchableOpacity style={s.useCallBtn} onPress={() => setForCalls(selected)}>
-                <Text style={s.useCallTxt}>{"\uD83D\uDCDE Use in Calls"}</Text>
-              </TouchableOpacity>
             </View>
           )}
-
-          {callEffect !== 'none' && (
-            <View style={s.activeEffect}>
-              <Text style={s.activeTxt}>Active for calls: {EFFECTS.find(e => e.id === callEffect)?.icon} {EFFECTS.find(e => e.id === callEffect)?.name}</Text>
-            </View>
-          )}
+          {/* "Use in Calls" was here. It saved a setting and said the effect
+              "will be used during calls", but nothing in the call path reads
+              it: calls always carry your own voice. */}
+          <Text style={s.previewNote}>Preview only. Effects change playback speed and are not applied to calls or sent messages.</Text>
         </View>
 
         {/* Effect grid */}
@@ -155,7 +174,7 @@ export default function VoiceEffectsScreen() {
           {EFFECTS.map(e => (
             <TouchableOpacity key={e.id}
               style={[s.effectCard, selected === e.id && { borderColor: e.color, backgroundColor: e.color + '15' }]}
-              onPress={() => setSelected(e.id)}>
+              onPress={() => pick(e.id)}>
               <Text style={{ fontSize: 28 }}>{e.icon}</Text>
               <Text style={[s.gridName, selected === e.id && { color: e.color }]}>{e.name}</Text>
               <Text style={s.gridDesc}>{e.desc}</Text>
@@ -186,10 +205,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   playRow: { flexDirection: 'row', gap: 10, marginTop: 12 },
   playBtn: { backgroundColor: BRAND_ACCENT, borderRadius: 12, paddingVertical: 10, paddingHorizontal: 16 },
   playTxt: { color: '#000', fontSize: 12, fontWeight: '700' },
-  useCallBtn: { backgroundColor: '#4A9FFF22', borderRadius: 12, paddingVertical: 10, paddingHorizontal: 16, borderWidth: 1, borderColor: '#4A9FFF44' },
-  useCallTxt: { color: '#4A9FFF', fontSize: 12, fontWeight: '700' },
-  activeEffect: { marginTop: 12, backgroundColor: BRAND_ACCENT + '15', borderRadius: 8, paddingHorizontal: 12, paddingVertical: 6 },
-  activeTxt: { color: BRAND_ACCENT, fontSize: 11, fontWeight: '600' },
+  previewNote: { color: c.textDim, fontSize: 11, textAlign: 'center', marginTop: 14, lineHeight: 16 },
   sectionTitle: { color: c.textDim, fontSize: 11, fontWeight: '800', letterSpacing: 1, marginBottom: 8 },
   grid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   effectCard: { width: (SW - 48) / 2, backgroundColor: c.card, borderRadius: 14, padding: 14, borderWidth: 1, borderColor: c.border, alignItems: 'center' },

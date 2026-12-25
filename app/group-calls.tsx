@@ -10,9 +10,10 @@
 // The old screen simulated participants joining; nothing here is simulated.
 
 import { brandAlpha } from '../constants/theme';
-import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import { FlatList, StyleSheet, Text, TouchableOpacity, View, ActivityIndicator, Image } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { CALL_ENGINE_V2 } from '../constants/flags';
@@ -34,8 +35,9 @@ export default function GroupCallsScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId, groupName, mode: modeParam } = useLocalSearchParams<{ chatId: string; groupName: string; mode?: string }>();
-  const [mode, setMode] = useState<CallMode>((modeParam as CallMode) || 'voice');
+  const [mode, setMode] = useState<CallMode>(modeParam === 'video' ? 'video' : 'voice');
   const [members, setMembers] = useState<ChatMember[]>([]);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -66,10 +68,19 @@ export default function GroupCallsScreen() {
   }, [load]);
 
   // Until the roster has loaded there is nobody to ring: a group call started
-  // now would open with an empty member list.
-  const rosterUnknown = loading || (loadError != null && members.length === 0);
+  // now would open with an empty member list. The same goes for a group with
+  // no one else in it.
+  const rosterUnknown = loading || members.length === 0;
+
+  // One call per tap: a second tap while the first is still opening the call
+  // screen pushed a second one, and rang everybody twice. Released when this
+  // screen is back in front.
+  const opening = useRef(false);
+  useFocusEffect(useCallback(() => { opening.current = false; }, []));
 
   const callMember = (m: ChatMember) => {
+    if (opening.current) return;
+    opening.current = true;
     router.push({
       pathname: mode === 'video' ? '/videocall' : '/voicecall',
       params: { chatId, peerUid: m.userId, peerName: m.name || m.email || 'Member' },
@@ -86,6 +97,8 @@ export default function GroupCallsScreen() {
   // Both emit the same `call_incoming` payload, so a caller on either build is
   // indistinguishable to the callee.
   const startGroupCall = useCallback(async () => {
+    if (opening.current) return;
+    opening.current = true;
     const uids = members.map(m => m.userId);
     if (!CALL_ENGINE_V2) {
       try {
@@ -141,7 +154,7 @@ export default function GroupCallsScreen() {
         <FlatList
           data={members}
           keyExtractor={m => m.userId}
-          contentContainerStyle={{ padding: 16, gap: 8 }}
+          contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 16, gap: 8 }}
           renderItem={({ item }) => {
             const name = item.name || item.email || 'Member';
             return (

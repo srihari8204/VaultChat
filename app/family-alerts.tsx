@@ -136,7 +136,7 @@ export default function FamilyAlertsScreen() {
             })}
             style={[st.row, { borderColor: colors.border, backgroundColor: item.read ? 'transparent' : brandAlpha(0.05) }]}
           >
-            <View style={[st.icon, { backgroundColor: tint(item) + '22' }]}>
+            <View style={[st.icon, { backgroundColor: item.sev === 'critical' ? colors.danger + '22' : item.sev === 'important' ? brandAlpha(0.14) : colors.surface }]}>
               <Ionicons name={ICON_FOR[item.kind] ?? 'notifications'} size={17} color={tint(item)} />
             </View>
             <View style={{ flex: 1 }}>

@@ -5,26 +5,38 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { brandAlpha } from '../constants/theme';
-import React, { useState, useEffect, useRef , useMemo} from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  Alert, ActivityIndicator, Vibration, Platform,
+  Alert, ActivityIndicator, Vibration, Platform, Linking,
   Animated, Easing,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { useRouter, Stack } from 'expo-router';
+import { useRouter, Stack, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
 import { Accelerometer } from 'expo-sensors';
 import { listTrustedContacts, sendSOS, listSOSHistory } from '../lib/chatService';
+import { getPosition, describeAge } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
+// The oldest last-known position worth sending. The alert links to the
+// coordinates with no time on them, so the people receiving it read them as
+// "here, now": anything older is left out rather than passed off as current.
+const SOS_MAX_FIX_AGE_MS = 5 * 60_000;
 
-const SOS_MESSAGE = (name: string, lat: number, lng: number) =>
-  `\u{1F6A8} EMERGENCY: ${name} needs help. Location: https://maps.google.com/?q=${lat},${lng}`;
-
-const TEST_MESSAGE = (name: string, lat: number, lng: number) =>
-  `[TEST] \u{1F6A8} SOS Test from ${name}. Location: https://maps.google.com/?q=${lat},${lng} — This is a test, no emergency.`;
+interface SOSContact { uid: string; name: string; vaultId: string }
+/** What the last SOS really did, for the confirmation card. */
+interface SOSOutcome {
+  notified: number;
+  where: 'current' | 'old' | 'none';
+  ageMs: number;
+  /** Location permission was off, so no position could be read at all. */
+  noPermission: boolean;
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -35,28 +47,52 @@ export default function EmergencySOSScreen() {
   const { colors } = useTheme();
   const styles = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
 
   // State
-  const [trustedContacts, setTrustedContacts] = useState<any[]>([]);
+  const [trustedContacts, setTrustedContacts] = useState<SOSContact[]>([]);
   const [selectedContacts, setSelectedContacts] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
+  const [contactsErr, setContactsErr] = useState<unknown>(null);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   const [sent, setSent] = useState(false);
+  const [outcome, setOutcome] = useState<SOSOutcome | null>(null);
   const [testMode, setTestMode] = useState(false);
   const [history, setHistory] = useState<any[]>([]);
+  const [historyErr, setHistoryErr] = useState(false);
   const [shakeEnabled, setShakeEnabled] = useState(true);
+  const [focused, setFocused] = useState(true);
 
   // Animations
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const countdownTimer = useRef<any>(null);
+  const countdownTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const shakeRef = useRef({ count: 0, lastShake: 0 });
+
+  // Read by the countdown and the shake listener, which outlive a render: the
+  // list sent must be the one on screen when the SOS goes, not the one from
+  // when the countdown started.
+  const alive = useRef(true);
+  const sendingRef = useRef(false);
+  const sentRef = useRef(false);
+  sentRef.current = sent;
+  const contactsRef = useRef<SOSContact[]>([]);
+  contactsRef.current = trustedContacts;
+  const selectedRef = useRef<string[]>([]);
+  selectedRef.current = selectedContacts;
+  // False while the contact list is still loading or could not be loaded.
+  const listKnownRef = useRef(false);
+  listKnownRef.current = !loading && !contactsErr;
 
   // P1.4 (leak fix): the countdown interval was only cleared on natural
   // completion or explicit cancel. Unmounting mid-countdown left it firing
   // setCountdown() on an unmounted screen. Clear it on unmount unconditionally.
-  useEffect(() => () => {
-    if (countdownTimer.current) { clearInterval(countdownTimer.current); countdownTimer.current = null; }
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      if (countdownTimer.current) { clearInterval(countdownTimer.current); countdownTimer.current = null; }
+    };
   }, []);
 
   // Pulse animation for SOS button
@@ -71,92 +107,53 @@ export default function EmergencySOSScreen() {
     return () => pulse.stop();
   }, [pulseAnim]);
 
-  // Load data
+  // Ask for location when the screen opens, not when the SOS fires: a system
+  // permission dialog in the middle of sending would hold the alert back until
+  // someone answered it.
   useEffect(() => {
-    const loadTrustedContacts = async () => {
-      setLoading(true);
-      try {
-        const tc = await listTrustedContacts();
-        const contacts = tc.map(c => ({ uid: c.userId, name: c.name || 'Unknown', vaultId: c.vaultId || c.userId.slice(0, 8) }));
-        setTrustedContacts(contacts);
-        setSelectedContacts(contacts.map(c => c.uid));
-      } catch {}
-      setLoading(false);
-    };
-    const loadHistory = async () => {
-      try { setHistory(await listSOSHistory()); } catch {}
-    };
-    loadTrustedContacts();
-    loadHistory();
+    Location.requestForegroundPermissionsAsync().catch(() => {});
   }, []);
 
-  // Shake detection
-  useEffect(() => {
-    if (!shakeEnabled) return;
-    const SHAKE_THRESHOLD = 1.8;
-    const triggerSOSInEffect = async (isTest: boolean) => {
-      setSending(true);
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        let lat: number | null = null, lng: number | null = null;
-        if (status === 'granted') {
-          const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-          lat = loc.coords.latitude;
-          lng = loc.coords.longitude;
-        }
-        await sendSOS(lat, lng, isTest, selectedContacts);
-        setSent(true);
-        Vibration.vibrate([0, 500, 200, 500]);
-        try { setHistory(await listSOSHistory()); } catch {}
-      } catch {
-        Alert.alert('Error', 'Failed to send SOS. Please try again.');
-      }
-      setSending(false);
-    };
-    const startCountdownFromShake = (isTest: boolean) => {
-      if (selectedContacts.length === 0) {
-        Alert.alert('No Contacts', 'Select at least one trusted contact to send SOS to.');
-        return;
-      }
-      setTestMode(isTest);
-      setCountdown(5);
-      setSent(false);
+  const loadTrustedContacts = useCallback(async () => {
+    if (contactsRef.current.length === 0) setLoading(true);
+    try {
+      const tc = await listTrustedContacts();
+      if (!alive.current) return;
+      const contacts: SOSContact[] = (Array.isArray(tc) ? tc : [])
+        .filter(c => c?.userId)
+        .map(c => ({ uid: String(c.userId), name: c.name || 'Unknown', vaultId: c.vaultId || String(c.userId).slice(0, 8) }));
+      // Keep what was unticked across a reload; a contact added meanwhile starts ticked.
+      const known = new Set(contactsRef.current.map(c => c.uid));
+      const picked = new Set(selectedRef.current);
+      setSelectedContacts(contacts.filter(c => !known.has(c.uid) || picked.has(c.uid)).map(c => c.uid));
+      setTrustedContacts(contacts);
+      setContactsErr(null);
+    } catch (e) {
+      // A failed refresh keeps the list already on screen.
+      if (alive.current && contactsRef.current.length === 0) setContactsErr(e ?? true);
+    } finally {
+      if (alive.current) setLoading(false);
+    }
+  }, []);
 
-      let count = 5;
-      countdownTimer.current = setInterval(() => {
-        count -= 1;
-        if (count <= 0) {
-          clearInterval(countdownTimer.current);
-          setCountdown(null);
-          triggerSOSInEffect(isTest);
-        } else {
-          setCountdown(count);
-          if (Platform.OS !== 'web') Vibration.vibrate(100);
-        }
-      }, 1000);
-    };
-    if (Platform.OS === 'web') return;
-    const subscription = Accelerometer.addListener(({ x, y, z }) => {
-      const magnitude = Math.sqrt(x * x + y * y + z * z);
-      const now = Date.now();
-      if (magnitude > SHAKE_THRESHOLD) {
-        if (now - shakeRef.current.lastShake < 1000) {
-          shakeRef.current.count += 1;
-        } else {
-          shakeRef.current.count = 1;
-        }
-        shakeRef.current.lastShake = now;
+  const loadHistory = useCallback(async () => {
+    try {
+      const h = await listSOSHistory();
+      if (!alive.current) return;
+      setHistory(Array.isArray(h) ? h : []);
+      setHistoryErr(false);
+    } catch {
+      if (alive.current) setHistoryErr(true);
+    }
+  }, []);
 
-        if (shakeRef.current.count >= 3 && countdown === null && !sending && !sent) {
-          shakeRef.current.count = 0;
-          if (Platform.OS !== 'web') Vibration.vibrate([0, 200, 100, 200]);
-          startCountdownFromShake(false);
-        }
-      }
-    });
-    Accelerometer.setUpdateInterval(100);
-    return () => subscription.remove();
-  }, [shakeEnabled, countdown, sending, sent, selectedContacts]);
+  // Load on open and again on return: contacts are added on another screen.
+  useFocusEffect(useCallback(() => {
+    setFocused(true);
+    loadTrustedContacts();
+    loadHistory();
+    return () => setFocused(false);
+  }, [loadTrustedContacts, loadHistory]));
 
   const toggleContact = (uid: string) => {
     setSelectedContacts(prev =>
@@ -164,9 +161,69 @@ export default function EmergencySOSScreen() {
     );
   };
 
+  const triggerSOS = async (isTest: boolean) => {
+    if (sendingRef.current) return;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      // Location is best-effort and must never hold the SOS back. A denied
+      // permission, GPS switched off or a slow fix used to throw (or hang) here
+      // and the alert was never sent. Give a fresh fix a few seconds, accept a
+      // recent last-known one, and send without coordinates otherwise.
+      let lat: number | null = null, lng: number | null = null;
+      let where: SOSOutcome['where'] = 'none', ageMs = 0, noPermission = false;
+      try {
+        const { status } = await Location.getForegroundPermissionsAsync();
+        if (status === 'granted') {
+          const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 6000, maxAgeMs: SOS_MAX_FIX_AGE_MS });
+          if (fix) {
+            lat = fix.location.coords.latitude;
+            lng = fix.location.coords.longitude;
+            where = fix.stale ? 'old' : 'current';
+            ageMs = fix.ageMs;
+          }
+        } else {
+          noPermission = true;
+        }
+      } catch { /* send without location */ }
+
+      // Dispatch via backend — pushes to the selected trusted contacts. With no
+      // list (it is still loading, or failed to load) the server alerts every
+      // trusted contact, which beats refusing to send.
+      const res = await sendSOS(lat, lng, isTest, listKnownRef.current ? selectedRef.current : undefined);
+      if (!alive.current) return;
+
+      setOutcome({ notified: Number(res?.contactsNotified) || 0, where, ageMs, noPermission });
+      setSent(true);
+      Vibration.vibrate([0, 500, 200, 500]);
+      loadHistory();
+    } catch (e) {
+      if (!alive.current) return;
+      Alert.alert(
+        isTest ? 'Test SOS not sent' : 'SOS not sent',
+        `${friendlyError(e, "The alert couldn't be sent.")}\n\nYour contacts have NOT been alerted.${isTest ? '' : ' If you are in danger, call your local emergency number.'}`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Try again', onPress: () => { triggerSOS(isTest); } },
+        ],
+      );
+    } finally {
+      sendingRef.current = false;
+      if (alive.current) setSending(false);
+    }
+  };
+
   const startCountdown = (isTest: boolean) => {
-    if (selectedContacts.length === 0) {
-      Alert.alert('No Contacts', 'Select at least one trusted contact to send SOS to.');
+    if (countdownTimer.current || sendingRef.current) return;
+    if (listKnownRef.current && selectedRef.current.length === 0) {
+      if (contactsRef.current.length === 0) {
+        Alert.alert('No trusted contacts', 'There is nobody to alert yet. Add a trusted contact first.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Add contacts', onPress: () => router.push('/trusted-contacts') },
+        ]);
+      } else {
+        Alert.alert('No Contacts', 'Select at least one trusted contact to send SOS to.');
+      }
       return;
     }
     setTestMode(isTest);
@@ -177,15 +234,17 @@ export default function EmergencySOSScreen() {
     countdownTimer.current = setInterval(() => {
       count -= 1;
       if (count <= 0) {
-        clearInterval(countdownTimer.current);
+        if (countdownTimer.current) { clearInterval(countdownTimer.current); countdownTimer.current = null; }
         setCountdown(null);
         triggerSOS(isTest);
       } else {
         setCountdown(count);
-        Vibration.vibrate(100);
+        if (Platform.OS !== 'web') Vibration.vibrate(100);
       }
     }, 1000);
   };
+  const startCountdownRef = useRef(startCountdown);
+  startCountdownRef.current = startCountdown;
 
   const cancelCountdown = () => {
     if (countdownTimer.current) {
@@ -195,51 +254,56 @@ export default function EmergencySOSScreen() {
     setCountdown(null);
   };
 
-  const triggerSOS = async (isTest: boolean) => {
-    setSending(true);
-    try {
-      // Location is best-effort and must never hold the SOS back. A denied
-      // permission, GPS switched off or a slow fix used to throw (or hang) here
-      // and the alert was never sent. Take a recent fix if there is one, give a
-      // fresh one a few seconds, and send without coordinates otherwise.
-      let lat: number | null = null, lng: number | null = null;
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status === 'granted') {
-          const fresh = Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }).catch(() => null);
-          const timeout = new Promise<null>(r => setTimeout(() => r(null), 6000));
-          const loc = (await Promise.race([fresh, timeout]))
-            ?? (await Location.getLastKnownPositionAsync().catch(() => null));
-          if (loc?.coords) { lat = loc.coords.latitude; lng = loc.coords.longitude; }
-        }
-      } catch { /* send without location */ }
+  // Shake detection — only while this screen is the one in front. It stays
+  // mounted under anything opened from it, and a shake there would run the
+  // countdown where nobody can see or cancel it.
+  useEffect(() => {
+    if (!shakeEnabled || !focused || Platform.OS === 'web') return;
+    const SHAKE_THRESHOLD = 1.8;
+    // One swing of the phone spans several samples; count it once.
+    const MIN_GAP_MS = 250;
+    shakeRef.current = { count: 0, lastShake: 0 };
+    Accelerometer.setUpdateInterval(100);
+    const subscription = Accelerometer.addListener(({ x, y, z }) => {
+      if (Math.sqrt(x * x + y * y + z * z) <= SHAKE_THRESHOLD) return;
+      const now = Date.now();
+      const gap = now - shakeRef.current.lastShake;
+      if (gap < MIN_GAP_MS) return;
+      shakeRef.current.count = gap < 1000 ? shakeRef.current.count + 1 : 1;
+      shakeRef.current.lastShake = now;
 
-      // Dispatch via backend — pushes to the selected trusted contacts.
-      await sendSOS(lat, lng, isTest, selectedContacts);
-
-      setSent(true);
-      Vibration.vibrate([0, 500, 200, 500]);
-      try { setHistory(await listSOSHistory()); } catch {}
-    } catch {
-      Alert.alert('Error', 'Failed to send SOS. Please try again.');
-    }
-    setSending(false);
-  };
+      if (shakeRef.current.count >= 3) {
+        shakeRef.current.count = 0;
+        if (countdownTimer.current || sendingRef.current || sentRef.current) return;
+        Vibration.vibrate([0, 200, 100, 200]);
+        startCountdownRef.current(false);
+      }
+    });
+    return () => subscription.remove();
+  }, [shakeEnabled, focused]);
 
   const formatTime = (ts: any) => {
     if (!ts) return 'Unknown';
     try {
       const d = new Date(ts.toDate ? ts.toDate() : ts);
+      if (isNaN(d.getTime())) return 'Unknown';
       return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     } catch { return 'Unknown'; }
   };
+
+  // Says what really went out, so nobody assumes help knows where they are.
+  const locationLine = !outcome ? ''
+    : outcome.where === 'current' ? 'Your current location was included.'
+    : outcome.where === 'old' ? `A current GPS fix wasn't available, so your last known location (from ${describeAge(outcome.ageMs)}) was included.`
+    : outcome.noPermission ? 'Sent without your location: location access is off for VaultChat.'
+    : 'Sent without your location: no GPS fix was available. Tell your contacts where you are.';
 
   return (
     <View style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
 
       {/* Header */}
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} style={styles.backBtn}>
           <Ionicons name="arrow-back" size={20} color={colors.accent} />
         </TouchableOpacity>
@@ -269,9 +333,31 @@ export default function EmergencySOSScreen() {
           ) : sent ? (
             // Sent state
             <View style={styles.sentContainer}>
-              <Text style={styles.sentCheck}>✓</Text>
-              <Text style={styles.sentText}>{testMode ? 'Test SOS Sent' : 'SOS Sent!'}</Text>
-              <Text style={styles.sentSub}>{selectedContacts.length} contact(s) notified</Text>
+              {outcome && outcome.notified > 0 ? (
+                <>
+                  <Text style={styles.sentCheck}>✓</Text>
+                  <Text style={styles.sentText}>{testMode ? 'Test SOS Sent' : 'SOS Sent!'}</Text>
+                  <Text style={styles.sentSub}>{outcome.notified} contact{outcome.notified === 1 ? '' : 's'} alerted</Text>
+                  <Text style={styles.sentNote}>{locationLine}</Text>
+                  {outcome.where === 'none' && outcome.noPermission && (
+                    <TouchableOpacity onPress={() => Linking.openSettings()} hitSlop={8}>
+                      <Text style={styles.sentLink}>Open settings</Text>
+                    </TouchableOpacity>
+                  )}
+                </>
+              ) : (
+                // The server accepted the request but had nobody to send it to.
+                <>
+                  <Ionicons name="warning" size={44} color={colors.danger} />
+                  <Text style={styles.sentText}>Nobody was alerted</Text>
+                  <Text style={styles.sentNote}>
+                    None of your trusted contacts could be sent this alert. Add a trusted contact{testMode ? '.' : ', or call your local emergency number.'}
+                  </Text>
+                  <TouchableOpacity onPress={() => router.push('/trusted-contacts')} hitSlop={8}>
+                    <Text style={styles.sentLink}>Trusted contacts</Text>
+                  </TouchableOpacity>
+                </>
+              )}
               <TouchableOpacity onPress={() => setSent(false)} style={styles.resetBtn}>
                 <Text style={styles.resetBtnText}>OK</Text>
               </TouchableOpacity>
@@ -320,6 +406,11 @@ export default function EmergencySOSScreen() {
           <Text style={styles.sectionTitle}>SOS Contacts</Text>
           {loading ? (
             <ActivityIndicator color={colors.accent} style={{ marginTop: 16 }} />
+          ) : contactsErr ? (
+            <View style={styles.emptyCard}>
+              <LoadError compact style={{ alignSelf: 'stretch' }} error={contactsErr} fallback="Couldn't load your trusted contacts." onRetry={loadTrustedContacts} />
+              <Text style={styles.errNote}>An SOS sent now goes to all of your trusted contacts.</Text>
+            </View>
           ) : trustedContacts.length === 0 ? (
             <View style={styles.emptyCard}>
               <Text style={styles.emptyText}>No trusted contacts set up</Text>
@@ -349,7 +440,9 @@ export default function EmergencySOSScreen() {
         {/* SOS History */}
         <View style={styles.section}>
           <Text style={styles.sectionTitle}>History</Text>
-          {history.length === 0 ? (
+          {history.length === 0 && historyErr ? (
+            <LoadError compact fallback="Couldn't load your SOS history." onRetry={loadHistory} />
+          ) : history.length === 0 ? (
             <Text style={styles.noHistory}>No SOS activations yet</Text>
           ) : (
             history.map(item => (
@@ -367,7 +460,7 @@ export default function EmergencySOSScreen() {
           )}
         </View>
 
-        <View style={{ height: 40 }} />
+        <View style={{ height: 40 + insets.bottom }} />
       </ScrollView>
     </View>
   );
@@ -376,7 +469,7 @@ export default function EmergencySOSScreen() {
 const SOS_SIZE = 160;
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: Platform.OS === 'ios' ? 56 : 40, paddingHorizontal: 16, paddingBottom: 14 },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingBottom: 14 },
   backBtn: { width: 40, height: 40, borderRadius: 12, backgroundColor: 'rgba(74,159,255,0.08)', justifyContent: 'center', alignItems: 'center' },
   backArrow: { color: c.accent, fontSize: 20 },
   headerTitle: { color: c.text, fontSize: 18, fontWeight: '700' },
@@ -406,6 +499,8 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   sentCheck: { fontSize: 48, color: c.primary },
   sentText: { color: c.text, fontSize: 22, fontWeight: '700', marginTop: 8 },
   sentSub: { color: c.textDim, fontSize: 14, marginTop: 4 },
+  sentNote: { color: c.textDim, fontSize: 13, lineHeight: 19, marginTop: 10, textAlign: 'center', paddingHorizontal: 12 },
+  sentLink: { color: c.accent, fontSize: 14, fontWeight: '700', marginTop: 10 },
   resetBtn: { marginTop: 20, backgroundColor: c.accent, paddingHorizontal: 40, paddingVertical: 10, borderRadius: 8 },
   resetBtnText: { color: '#FFF', fontSize: 15, fontWeight: '700' },
 
@@ -431,6 +526,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   contactId: { color: c.textDim, fontSize: 12, marginTop: 2 },
   emptyCard: { alignItems: 'center', backgroundColor: c.card, borderRadius: 14, padding: 24, borderWidth: 1, borderColor: 'rgba(74,159,255,0.08)' },
   emptyText: { color: c.textDim, fontSize: 14, marginBottom: 14 },
+  errNote: { color: c.textDim, fontSize: 12.5, lineHeight: 18, textAlign: 'center', marginTop: 4 },
   setupBtn: { backgroundColor: c.accent, paddingHorizontal: 20, paddingVertical: 10, borderRadius: 8 },
   setupBtnText: { color: '#FFF', fontSize: 14, fontWeight: '700' },
 

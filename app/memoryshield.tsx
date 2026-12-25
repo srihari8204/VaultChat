@@ -94,10 +94,11 @@ function MemoryShieldScreenContent() {
       <Animated.View style={{ opacity: warningOpacity, position: 'absolute', width: '100%', height: '100%', backgroundColor: '#EF4444' }} />
       <Text style={{ fontSize: 80, marginBottom: 20 }}>💀</Text>
       <Text style={{ color: '#EF4444', fontSize: 22, fontWeight: '900', letterSpacing: 3 }}>DESTROYING...</Text>
-      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 10 }}>Overwriting encryption keys</Text>
-      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 4 }}>Wiping biometric data</Text>
-      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 4 }}>Destroying VaultID</Text>
-      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 4 }}>Clearing all messages</Text>
+      {/* What the wipe does (lib/accountData). It cannot touch the phone's own
+          fingerprint or face data, and it deletes keys rather than overwriting them. */}
+      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 10 }}>Deleting encryption keys</Text>
+      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 4 }}>Erasing chats, media, vault and notes</Text>
+      <Text style={{ color: '#FCA5A5', fontSize: 14, marginTop: 4 }}>Signing out</Text>
     </LinearGradient>
   );
 
@@ -112,7 +113,7 @@ function MemoryShieldScreenContent() {
             </TouchableOpacity>
             <View style={{ flex: 1 }}>
               <Text style={S.title}>💀 MemoryShield</Text>
-              <Text style={{ color: '#3D5A7A', fontSize: 9, letterSpacing: 1.5 }}>INSTANT DATA DESTRUCTION</Text>
+              <Text style={{ color: '#7BA7C4', fontSize: 9, letterSpacing: 1.5 }}>ERASE THIS PHONE</Text>
             </View>
           </View>
 
@@ -134,7 +135,7 @@ function MemoryShieldScreenContent() {
               <Text style={{ fontSize: 28 }}>☢️</Text>
               <View style={{ flex: 1, marginLeft: 12 }}>
                 <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>TRIGGER MEMORYSHIELD</Text>
-                <Text style={{ color: 'rgba(255,255,255,0.7)', fontSize: 11, marginTop: 2 }}>Instantly destroy ALL data</Text>
+                <Text style={{ color: 'rgba(255,255,255,0.7)', fontSize: 11, marginTop: 2 }}>Erase VaultChat from this phone</Text>
               </View>
               <Ionicons name="chevron-forward" size={18} color="#fff" />
             </LinearGradient>
@@ -144,15 +145,14 @@ function MemoryShieldScreenContent() {
               to be here only saved a value: nothing in the app ever read it, so
               none of them could trigger. The manual trigger above is the real one. */}
           <View style={S.destroyCard}>
-            <Text style={S.settingsTitle}>What Gets Destroyed</Text>
+            <Text style={S.settingsTitle}>What is erased from this phone</Text>
             {[
-              { icon: '🔑', item: 'Private cryptographic keys', critical: true },
-              { icon: '🧬', item: 'VaultID identity', critical: true },
-              { icon: '👤', item: 'Enrolled face scans', critical: true },
+              { icon: '🔑', item: 'Encryption keys', critical: true },
               { icon: '💬', item: 'All messages and chats', critical: true },
-              { icon: '📁', item: 'Shared files and media', critical: false },
-              { icon: '👥', item: 'Contact list', critical: false },
-              { icon: '⚙️', item: 'App settings', critical: false },
+              { icon: '🔒', item: 'Vault files and encrypted notes', critical: true },
+              { icon: '📁', item: 'Saved media and backups kept on this phone', critical: false },
+              { icon: '📒', item: 'Finance records', critical: false },
+              { icon: '⚙️', item: 'VaultChat settings and locks', critical: false },
             ].map((d, i) => (
               <View key={i} style={S.destroyRow}>
                 <Text style={{ fontSize: 16, width: 28 }}>{d.icon}</Text>
@@ -178,9 +178,9 @@ function MemoryShieldScreenContent() {
             </View>
           )}
 
-          <LinearGradient colors={['#1D4ED8', '#7C3AED']} style={{ borderRadius: 12, paddingVertical: 10, alignItems: 'center', marginBottom: 20 }} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}>
-            <Text style={{ color: '#fff', fontSize: 10, fontWeight: '800', letterSpacing: 0.8 }}>MEMORYSHIELD · CRYPTOGRAPHIC DESTRUCTION · WORLD FIRST</Text>
-          </LinearGradient>
+          <Text style={{ color: '#7BA7C4', fontSize: 11, lineHeight: 16, textAlign: 'center', marginBottom: 20 }}>
+            Your account, and messages other people have already received, are not affected.
+          </Text>
         </ScrollView>
       </Animated.View>
 

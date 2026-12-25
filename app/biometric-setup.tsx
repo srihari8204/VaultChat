@@ -39,7 +39,7 @@ export default function BiometricSetupScreen() {
   const icon = {idle:"👤",scanning:"⌛",success:"✅",failed:"❌",unavailable:"🔒"}[status];
 
   return (
-    <LinearGradient colors={["#FFFFFF","#020E1A","#FFFFFF"]} style={{flex:1}}>
+    <LinearGradient colors={["#061426","#020E1A","#061426"]} style={{flex:1}}>
       <View style={S.container}>
         <View style={S.header}>
           <View style={S.badge}><Text style={{fontSize:36}}>🤳</Text></View>

@@ -56,6 +56,20 @@ export async function uploadEncryptedAttachment(
   return { attachmentId: res.id, mediaKey: mk };
 }
 
+// A refused download leaves the server's JSON error in the target file. Read it
+// for the revoke signal (410 + { revoked: true }): a recipient who was offline
+// when the sender revoked never got the socket event, and this is where their
+// device learns of it and destroys the key and local copies. The returned error
+// carries `status`, and `revoked` when that is what the refusal meant.
+async function downloadRefused(attachmentId: string, status: number, file: string): Promise<Error> {
+  let body: any = null;
+  if (status === 410) { try { body = JSON.parse(await FileSystem.readAsStringAsync(file)); } catch {} }
+  await FileSystem.deleteAsync(file, { idempotent: true }).catch(() => {});
+  let revoked = false;
+  try { revoked = await (await import('./protectedMedia')).handleFetchStatus(attachmentId, status, body); } catch {}
+  return Object.assign(new Error(`attachment ${attachmentId} download failed (${status})`), { status, revoked });
+}
+
 // Download an attachment's ciphertext to disk (streaming) and decrypt it to
 // `dest` in bounded memory. Falls back to the whole-file JS path (fetch →
 // arrayBuffer → decrypt) only when the native engines are absent.
@@ -65,7 +79,7 @@ async function downloadAndDecrypt(
   const ctTmp = (FileSystem as any).cacheDirectory + `ct_${attachmentId}_${Date.now()}`;
   try {
     const r = await FileSystem.downloadAsync(attachmentUrl(attachmentId), ctTmp, { headers });
-    if ((r.status ?? 0) >= 400) throw new Error(`attachment ${attachmentId} download failed (${r.status})`);
+    if ((r.status ?? 0) >= 400) throw await downloadRefused(attachmentId, r.status, ctTmp);
     const streamed = await decryptMediaFile(ctTmp, dest, mk);
     if (!streamed) {
       const ctB64 = await FileSystem.readAsStringAsync(ctTmp, { encoding: 'base64' });
@@ -131,10 +145,18 @@ export async function getAttachmentLocalUri(attachmentId: string): Promise<strin
     // Plaintext: STREAM the bytes straight to disk. Never load the whole file
     // into memory — doing that (fetch→arrayBuffer→base64) OOM'd when several
     // video bubbles resolved at once. downloadAsync (legacy) writes to disk.
-    const r = await FileSystem.downloadAsync(attachmentUrl(attachmentId), cached, { headers });
-    if ((r.status ?? 0) >= 400) {
+    // Into a side file first: a download cut short (app killed, connection
+    // dropped) otherwise left a partial file here that passed the "already
+    // saved" check above and was served as the whole video from then on.
+    const part = cached + '.part';
+    try {
+      const r = await FileSystem.downloadAsync(attachmentUrl(attachmentId), part, { headers });
+      if ((r.status ?? 0) >= 400) throw await downloadRefused(attachmentId, r.status, part);
       await FileSystem.deleteAsync(cached, { idempotent: true }).catch(() => {});
-      throw new Error(`attachment ${attachmentId} download failed (${r.status})`);
+      await FileSystem.moveAsync({ from: part, to: cached });
+    } catch (e) {
+      await FileSystem.deleteAsync(part, { idempotent: true }).catch(() => {});
+      throw e;
     }
     return cached;
   }

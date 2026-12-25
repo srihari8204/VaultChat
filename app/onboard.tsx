@@ -20,6 +20,9 @@ import { friendlyError } from '../lib/friendlyError';
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// The server honours a confirmed email for 15 minutes; reuse it for the first 10
+// so there is still time to finish (the last step asks again if it runs out).
+const CONFIRMATION_REUSE_MS = 10 * 60_000;
 
 export default function OnboardLanding() {
   const { colors } = useTheme();
@@ -40,22 +43,31 @@ export default function OnboardLanding() {
     setBusy(true);
     try {
       const cleanEmail = email.trim().toLowerCase();
-      onboarding.set({ email: cleanEmail, phone: e164 });
+      // Came back here mid sign-up (to fix the mobile number, say) with this
+      // email confirmed minutes ago: that confirmation still stands. Asking for
+      // a new code every time ran into the server's three-codes-an-hour limit.
+      const prev = onboarding.get();
+      const confirmed = !!prev.emailTicket && prev.email === cleanEmail
+        && Date.now() - prev.emailTicketAt < CONFIRMATION_REUSE_MS;
+      onboarding.set({ email: cleanEmail, phone: e164, ...(confirmed ? {} : { emailTicket: '', emailTicketAt: 0 }) });
+      const signUp = async () => {
+        if (confirmed) { router.push('/onboard-profile' as any); return; }
+        await sendEmailOtp(cleanEmail);
+        router.push('/email-verify' as any);
+      };
       const r = await lookupUser(cleanEmail, e164);
       // An account whose sign-up was never finished has no MPIN to enter:
       // it goes back through sign-up, which picks that account up again.
       if (r.exists && r.userId && r.onboardingComplete !== false) {
         router.push({ pathname: '/mpin-entry', params: { userId: r.userId } } as any);
       } else if (r.exists) {
-        await sendEmailOtp(cleanEmail);
-        router.push('/email-verify' as any);
+        await signUp();
       } else if (r.conflict === 'phone') {
         Alert.alert('Mobile already registered', 'This mobile number is already registered with another email account. Use that email, or a different mobile number.');
       } else if (r.conflict === 'email') {
         Alert.alert('Email already registered', 'This email is already registered with another mobile number. Use that mobile number, or a different email.');
       } else {
-        await sendEmailOtp(cleanEmail);
-        router.push('/email-verify' as any);
+        await signUp();
       }
     } catch (e: any) {
       Alert.alert('Could not continue', friendlyError(e, 'Please try again.'));

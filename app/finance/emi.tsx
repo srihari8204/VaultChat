@@ -1,10 +1,9 @@
 // app/finance/emi.tsx — EMI calculator with loan types, amortization schedule
 // and PDF export. Uses the existing emi()/amortization() math in utils/finance.
 
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
-import { FIN } from '../../constants/financeTheme';
-import { FinHeader, Label, Field, Segment, Btn, HeroCard, Card, RowLine } from '../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Btn, HeroCard, Card, RowLine, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { num } from '../../utils/financeFormat';
 import { formatINR } from '../../utils/interest';
 import { emi, amortization } from '../../utils/finance';
@@ -15,13 +14,17 @@ import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 const LOAN_TYPES = ['Home', 'Car', 'Bike', 'Personal', 'Education', 'Business'];
 
 export default function EmiCalc() {
+  const { FIN, s } = useFinStyles(makeStyles);
   const [loanType, setLoanType] = useState('Home');
   const [amount, setAmount] = useState('');
   const [rate, setRate] = useState('');
   const [tenure, setTenure] = useState('');
   const [unit, setUnit] = useState<'yr' | 'mo'>('yr');
-  const [res, setRes] = useState<{ emi: number; totalInterest: number; totalPayment: number; months: number } | null>(null);
+  // The result keeps the inputs it was worked out from, so the EMI, the schedule
+  // and the PDF still belong together after a field is edited without recalculating.
+  const [res, setRes] = useState<{ emi: number; totalInterest: number; totalPayment: number; months: number; amount: number; rate: number; loanType: string } | null>(null);
   const [showSchedule, setShowSchedule] = useState(false);
+  const sharing = useRef(false);
 
   const months = () => { const n = num(tenure) || 0; return unit === 'yr' ? Math.round(n * 12) : Math.round(n); };
 
@@ -29,30 +32,33 @@ export default function EmiCalc() {
     const P = num(amount), R = num(rate), n = months();
     if (!(P > 0) || !(R > 0) || !(n > 0)) return Alert.alert('EMI', 'Enter a valid amount, rate and tenure.');
     const r = emi(P, R, n);
-    setRes({ ...r, months: n });
+    setRes({ ...r, months: n, amount: P, rate: R, loanType });
     setShowSchedule(false);
   };
 
   const schedule = useMemo(
-    () => (res ? amortization(num(amount), num(rate), res.months) : []),
-    [res, amount, rate],
+    () => (res ? amortization(res.amount, res.rate, res.months) : []),
+    [res],
   );
 
   const onShare = async () => {
-    if (!res) return;
-    const P = num(amount);
+    if (!res || sharing.current) return;   // a second tap would open a second share sheet
+    sharing.current = true;
     const body = kvTable([
-      { k: 'Loan type', v: `${loanType} Loan` },
-      { k: 'Loan amount', v: formatINR(P) },
-      { k: 'Interest rate', v: `${rate}% p.a.` },
+      { k: 'Loan type', v: `${res.loanType} Loan` },
+      { k: 'Loan amount', v: formatINR(res.amount) },
+      { k: 'Interest rate', v: `${res.rate}% p.a.` },
       { k: 'Tenure', v: `${res.months} months` },
       { k: 'Monthly EMI', v: formatINR(res.emi), tot: true },
       { k: 'Total interest', v: formatINR(res.totalInterest) },
       { k: 'Total payment', v: formatINR(res.totalPayment) },
-    ]) + '<h3 style="margin-top:20px;font-size:14px;color:#6D3FA8">Amortization (first 12 months)</h3>' +
+    ]) + '<h3 style="margin-top:20px;font-size:14px;color:#6D3FA8">Amortization schedule</h3>' +
+    // every month: the screen says the full schedule is in the PDF
     htmlTable(['Month', 'EMI', 'Principal', 'Interest', 'Balance'],
-      schedule.slice(0, 12).map(r => [r.month, formatINR(r.emi), formatINR(r.principal), formatINR(r.interest), formatINR(r.balance)]));
-    try { await sharePdf(pdfDocument('EMI Report', body), 'emi'); } catch (e) { Alert.alert('Share failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
+      schedule.map(r => [r.month, formatINR(r.emi), formatINR(r.principal), formatINR(r.interest), formatINR(r.balance)]));
+    try { await sharePdf(pdfDocument('EMI Report', body), 'emi'); }
+    catch (e) { Alert.alert('Share failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
+    finally { sharing.current = false; }
   };
 
   return (
@@ -92,7 +98,7 @@ export default function EmiCalc() {
                 <Text style={s.heroVal}>{formatINR(res.emi)}</Text>
               </HeroCard>
               <Card style={{ marginTop: 12 }}>
-                <RowLine k="Loan amount" v={formatINR(num(amount))} />
+                <RowLine k="Loan amount" v={formatINR(res.amount)} />
                 <RowLine k="Total interest" v={formatINR(res.totalInterest)} />
                 <RowLine k="Total payment" v={formatINR(res.totalPayment)} bold />
                 <RowLine k="Tenure" v={`${res.months} months`} />
@@ -132,6 +138,7 @@ export default function EmiCalc() {
 }
 
 function Chip({ label, active, onPress }: { label: string; active: boolean; onPress: () => void }) {
+  const { FIN, s } = useFinStyles(makeStyles);
   return (
     <Text
       onPress={onPress}
@@ -140,7 +147,7 @@ function Chip({ label, active, onPress }: { label: string; active: boolean; onPr
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16, paddingBottom: 40 },
   chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },

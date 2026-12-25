@@ -4,10 +4,9 @@
 
 import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
-import { FIN, STATUS_COLORS } from '../../constants/financeTheme';
-import { FinHeader, HeroCard, StatTile, Pill, EmptyState } from '../../components/finance/ui';
+import { FinHeader, HeroCard, StatTile, Pill, EmptyState, statusColors, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, fmtDate, inrShort, PERIOD_LABEL } from '../../utils/financeFormat';
 import { listLedger, type LedgerEntry } from '../../db/ledger';
@@ -17,11 +16,15 @@ export default function CustomerProfile() {
   const { name } = useLocalSearchParams<{ name: string }>();
   const router = useRouter();
   const me = useMe();
+  const { FIN, s } = useFinStyles(makeStyles);
   const [rows, setRows] = useState<LedgerEntry[]>([]);
+  const [err, setErr] = useState<unknown>(null);
 
   const reload = useCallback(() => {
     if (!me || !name) return;
-    listLedger(me.id).then(all => setRows(all.filter(l => l.name.trim().toLowerCase() === String(name).trim().toLowerCase()))).catch(() => {});
+    listLedger(me.id)
+      .then(all => { setRows(all.filter(l => l.name.trim().toLowerCase() === String(name).trim().toLowerCase())); setErr(null); })
+      .catch(setErr);
   }, [me, name]);
   useFocusEffect(reload);
 
@@ -35,6 +38,7 @@ export default function CustomerProfile() {
   }, [rows]);
 
   const mobile = rows.find(r => r.mobile)?.mobile ?? null;
+  const sc = statusColors(FIN);
 
   return (
     <View style={s.screen}>
@@ -49,7 +53,7 @@ export default function CustomerProfile() {
         </View>
 
         <HeroCard>
-          <Text style={s.heroLabel}>NET POSITION</Text>
+          <Text style={s.heroLabel}>NET PRINCIPAL · LENT − BORROWED</Text>
           <Text style={s.heroVal}>{inrShort(totals.lent - totals.borrowed)}</Text>
           <View style={s.heroFoot}>
             <Text style={s.heroFootTxt}>Lent {inrShort(totals.lent)}</Text>
@@ -59,15 +63,17 @@ export default function CustomerProfile() {
 
         <View style={s.tileRow}>
           <StatTile value={String(rows.length)} label="Ledgers" tone="brand" />
-          <StatTile value={inrShort(totals.remaining)} label="Outstanding" tone="warn" />
+          <StatTile value={inrShort(totals.remaining)} label="Owed to you" tone="warn" />
           <StatTile value={String(rows.filter(r => r.status === 'completed').length)} label="Settled" tone="good" />
         </View>
 
         <Text style={s.section}>Ledgers</Text>
-        {rows.length === 0 ? (
+        {err ? (
+          <LoadError error={err} fallback="Couldn't load this customer's ledgers." onRetry={reload} />
+        ) : rows.length === 0 ? (
           <EmptyState icon="person-outline" title="No ledgers" sub="This customer has no ledger entries." />
         ) : rows.map(e => {
-          const sc = STATUS_COLORS[ledgerStatus(e)];
+          const c = sc[ledgerStatus(e)];
           const lent = e.direction === 'lend';
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}
@@ -77,7 +83,7 @@ export default function CustomerProfile() {
                 <Text style={s.cardTitle}>{lent ? 'Lent' : 'Borrowed'} · {formatINR(e.principal)}</Text>
                 <Text style={s.cardSub}>{e.rate}{e.rate_mode === 'rupees' ? '₹' : '%'} · {PERIOD_LABEL[e.period]} · {fmtDate(e.created_at)}</Text>
               </View>
-              <Pill label={sc.label} fg={sc.fg} bg={sc.bg} />
+              <Pill label={c.label} fg={c.fg} bg={c.bg} />
             </TouchableOpacity>
           );
         })}
@@ -87,7 +93,7 @@ export default function CustomerProfile() {
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16 },
   head: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 14 },

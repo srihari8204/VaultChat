@@ -1,17 +1,18 @@
 // app/join/[code].tsx — redeem a group invite link and join.
 //
-// Reached two ways:
+// Reached three ways:
 //   1. Deep link  vaultchat://join/CODE  (and the https://vaultchat.app/join/CODE
 //      universal link once domain verification is live) — Expo Router maps the
 //      path straight here.
 //   2. In-app paste-to-join from /new-chat, which pushes /join/<code>.
+//   3. The in-app QR scanner (/qr-contact) reading an invite QR.
 //
 // Backed by POST /chats/join/:code (real redeem: atomic uses++, approval queue).
 // On success we land in the chat; if the group needs admin approval we tell the
 // user their request was sent.
 
 import { friendlyError } from '../../lib/friendlyError';
-import React, { useState, useMemo, useCallback } from 'react';
+import React, { useState, useMemo, useCallback, useRef } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -34,9 +35,12 @@ export default function JoinScreen() {
   // (anyone can send one, and joining shows your name to the group).
   const [phase, setPhase] = useState<Phase>({ kind: 'confirm' });
 
+  const redeeming = useRef(false);   // one redeem per tap: a second one spends another use of the link
   const redeem = useCallback(async () => {
+    if (redeeming.current) return;
     const clean = String(code ?? '').trim();
     if (!clean) { setPhase({ kind: 'error', message: 'This invite link is missing its code.' }); return; }
+    redeeming.current = true;
     setPhase({ kind: 'joining' });
     try {
       const res = await joinViaInvite(clean);
@@ -46,6 +50,8 @@ export default function JoinScreen() {
       router.replace({ pathname: '/chat', params: { id: res.chatId } } as any);
     } catch (e: any) {
       setPhase({ kind: 'error', message: friendlyError(e, 'This link is invalid, expired, or revoked.') });
+    } finally {
+      redeeming.current = false;
     }
   }, [code, router]);
 

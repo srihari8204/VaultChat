@@ -43,6 +43,9 @@ const SECURE_ACCOUNT_KEYS = [
   'vault_pin', 'vault_fake_pin', 'vault_manifest', 'vault_salt', 'vault_last_backup',
   'vault_chat_code', 'vault_chat_code_expiry', 'vault_features_settings',
   'security_answers', 'user_profile', 'active_sessions', 'setup_complete',
+  // The duress vault's wrapped keys, the wrong-PIN count that escalates towards
+  // a wipe, and the "this device passed verification" flags.
+  'vault_real_hdr', 'vault_decoy_hdr', 'vc_pin_fail_count', 'vc_known_devices', 'vc_session_active',
 ];
 
 const quiet = async (fn: () => any) => { try { await fn(); } catch {} };
@@ -71,6 +74,10 @@ async function purgeCacheFiles(): Promise<void> {
         const info = await FileSystem.getInfoAsync(uri);
         if (!info.exists) return;
         if (info.isDirectory && !CACHE_OUTPUT_DIRS.test(name)) return;
+        // The app's own bundled sounds and fonts, unpacked here on first use.
+        // They are loaded once per run, so deleting them silenced message tones
+        // and the location-lock siren until the app was restarted.
+        if (name.startsWith('ExponentAsset-')) return;
         await FileSystem.deleteAsync(uri, { idempotent: true });
       });
     }
@@ -143,6 +150,18 @@ export async function purgeAccountData(): Promise<void> {
       for (const t of tables) await db.execAsync(`DELETE FROM "${t.name.replace(/"/g, '""')}";`);
     });
   }
+
+  // clearLocalDb empties the chat tables only. The same database also holds the
+  // previous account's security log, location-lock history, VaultBeam transfer
+  // list, generated-image history and search index.
+  await quiet(() => require('../services/security/auditChain').clearAuditChain());
+  await quiet(() => require('./lock/lockStore').clearAllHistory());
+  await quiet(async () => {
+    const db = await require('./localDb').getLocalDb();
+    for (const t of ['vb_chunk_state', 'vb_transfers', 'vaultlens_history', 'msg_fts', 'fts_meta']) {
+      await quiet(() => db.execAsync(`DELETE FROM ${t};`));
+    }
+  });
 
   // Files: chat media, backups, note attachments, VaultBeam, and the vault.
   await quiet(() => require('./storageRoots').purgeUserContent());

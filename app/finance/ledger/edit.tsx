@@ -3,10 +3,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { FIN } from '../../../constants/financeTheme';
-import { FinHeader, Label, Field, Segment, Btn, DateField } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Btn, DateField, EmptyState, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { LoadError } from '../../../components/ui/LoadError';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { getLedger, updateLedgerDetails, type LedgerEntry } from '../../../db/ledger';
+import { startOfDay } from '../../../components/finance/calc';
 import type { LedgerPeriod } from '../../../utils/finance';
 import { useDatePicker } from '../../../components/ui/DatePicker';
 import { friendlyError } from '../../../lib/friendlyError';
@@ -15,7 +16,9 @@ import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function EditLedger() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
+  const { s } = useFinStyles(makeStyles);
   const [e, setE] = useState<LedgerEntry | null>(null);
+  const [load, setLoad] = useState<'loading' | 'ready' | 'missing' | 'failed'>('loading');
 
   const [name, setName] = useState('');
   const [mobile, setMobile] = useState('');
@@ -31,8 +34,11 @@ export default function EditLedger() {
   const saving = useRef(false);
   const picker = useDatePicker();
 
-  const load = useCallback(() => { if (id) getLedger(id).then(setE); }, [id]);
-  useEffect(load, [load]);
+  const fetchLedger = useCallback(() => {
+    if (!id) { setLoad('missing'); return; }
+    getLedger(id).then(row => { setE(row); setLoad(row ? 'ready' : 'missing'); }).catch(() => setLoad('failed'));
+  }, [id]);
+  useEffect(fetchLedger, [fetchLedger]);
 
   useEffect(() => {
     if (!e) return;
@@ -52,6 +58,7 @@ export default function EditLedger() {
     const P = num(principal), R = num(rate);
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
     if (!(R > 0)) return Alert.alert('Rate', 'Enter a rate greater than 0.');
+    if (end != null && startOfDay(end) < startOfDay(start)) return Alert.alert('End date', 'The end date cannot be before the start date.');
     saving.current = true; setBusy(true);
     try {
       await updateLedgerDetails(e.id, {
@@ -65,7 +72,13 @@ export default function EditLedger() {
     }
   };
 
-  if (!e) return <View style={s.screen}><FinHeader title="Edit Ledger" /></View>;
+  if (!e) return (
+    <View style={s.screen}>
+      <FinHeader title="Edit Ledger" />
+      {load === 'missing' && <EmptyState icon="document-outline" title="Ledger not found" sub="It may have been deleted." />}
+      {load === 'failed' && <LoadError fallback="Couldn't load this ledger." onRetry={fetchLedger} />}
+    </View>
+  );
 
   return (
     <View style={s.screen}>
@@ -103,7 +116,7 @@ export default function EditLedger() {
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16, paddingBottom: 40 },
 });

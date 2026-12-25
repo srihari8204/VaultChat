@@ -99,8 +99,10 @@ export default function CreateGroupScreen() {
     [groupName, selected.size, creating],
   );
 
+  const submitting = useRef(false);   // state lags a render behind: two quick taps made two groups
   const create = async () => {
-    if (!canCreate) return;
+    if (!canCreate || submitting.current) return;
+    submitting.current = true;
     setCreating(true);
     setError(null);
     try {
@@ -109,6 +111,7 @@ export default function CreateGroupScreen() {
     } catch (e: any) {
       setError(friendlyError(e, 'Could not create the group. Please try again.'));
       setCreating(false);
+      submitting.current = false;
     }
   };
 
@@ -183,7 +186,7 @@ export default function CreateGroupScreen() {
           data={filtered}
           keyExtractor={p => p.userId}
           renderItem={renderItem}
-          contentContainerStyle={{ paddingBottom: 96 }}
+          contentContainerStyle={{ paddingBottom: 96 + insets.bottom }}
           keyboardShouldPersistTaps="handled"
           ListEmptyComponent={<Text style={s.emptyTxt}>No contacts found</Text>}
         />

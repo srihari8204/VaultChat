@@ -13,6 +13,8 @@ import {
 } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
@@ -32,6 +34,7 @@ export default function TrustedContactsScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [trusted, setTrusted] = useState<TrustedContact[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<unknown>(null);
@@ -55,7 +58,7 @@ export default function TrustedContactsScreen() {
   useEffect(() => {
     (async () => {
       const cached = await readCache<TrustedContact[]>(CACHE_KEY);
-      if (cached) { setTrusted(cached); setLoading(false); }
+      if (Array.isArray(cached)) { setTrusted(cached); setLoading(false); }
       await load();
     })();
   }, [load]);
@@ -71,12 +74,15 @@ export default function TrustedContactsScreen() {
 
   const addByVaultId = async () => {
     const id = searchId.trim().toLowerCase().replace('@', '');
-    if (!id) return;
+    if (!id || searching) return;
     if (trusted.length >= MAX_TRUSTED) { Alert.alert('Maximum reached', `You can have up to ${MAX_TRUSTED} trusted contacts.`); return; }
     setSearching(true);
     try {
       const added = await addTrustedContact(id);
-      setTrusted(prev => [...prev, added]);
+      // Saved copy too: an offline reopen used to show the list from before this change.
+      const next = [...trusted.filter(t => t.userId !== added.userId), added];
+      setTrusted(next);
+      writeCache(CACHE_KEY, next);
       setSearchId(''); setAdding(false);
       Alert.alert('Added', `${added.name || id} is now a trusted contact.`);
     } catch (e: any) {
@@ -91,15 +97,16 @@ export default function TrustedContactsScreen() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Remove', style: 'destructive', onPress: async () => {
         const prev = trusted;
-        setTrusted(list => list.filter(t => t.userId !== c.userId));
-        try { await removeTrustedContact(c.userId); }
+        const next = prev.filter(t => t.userId !== c.userId);
+        setTrusted(next);
+        try { await removeTrustedContact(c.userId); writeCache(CACHE_KEY, next); }
         catch (e: any) { setTrusted(prev); Alert.alert('Error', friendlyError(e, "Couldn't remove that contact. Please try again.")); }
       } },
     ]);
   };
 
   return (
-    <View style={s.container}>
+    <KeyboardAvoid style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
 
       <View style={s.header}>
@@ -110,7 +117,7 @@ export default function TrustedContactsScreen() {
         <View style={{ width: 40 }} />
       </View>
 
-      <View style={s.body}>
+      <View style={[s.body, { paddingBottom: 16 + insets.bottom }]}>
         <View style={s.infoCard}>
           <Ionicons name="shield-checkmark" size={26} color={colors.primary} />
           <Text style={s.infoTitle}>Emergency Contacts</Text>
@@ -172,6 +179,8 @@ export default function TrustedContactsScreen() {
                 style={s.addInput}
                 value={searchId}
                 onChangeText={setSearchId}
+                onSubmitEditing={addByVaultId}
+                autoCorrect={false}
                 placeholder="vaultid"
                 placeholderTextColor={colors.textFaint}
                 autoCapitalize="none"
@@ -193,7 +202,7 @@ export default function TrustedContactsScreen() {
           <Text style={s.alertItem}>They are only alerted when you send an SOS yourself. Nothing else in VaultChat notifies them.</Text>
         </View>
       </View>
-    </View>
+    </KeyboardAvoid>
   );
 }
 

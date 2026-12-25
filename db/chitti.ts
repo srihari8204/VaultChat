@@ -71,6 +71,7 @@ export async function deleteGroup(id: string): Promise<void> {
   await d.runAsync(`DELETE FROM chitti_groups WHERE id = ?`, [id]);
   await d.runAsync(`DELETE FROM chitti_members WHERE group_id = ?`, [id]);
   await d.runAsync(`DELETE FROM chitti_collections WHERE group_id = ?`, [id]);
+  await d.runAsync(`DELETE FROM chitti_auctions WHERE group_id = ?`, [id]);
 }
 
 export async function setGroupStatus(id: string, status: ChittiStatus): Promise<void> {
@@ -97,6 +98,8 @@ export async function listMembers(groupId: string): Promise<ChittiMember[]> {
 export async function deleteMember(id: string): Promise<void> {
   const d = await financeDb();
   await d.runAsync(`DELETE FROM chitti_members WHERE id = ?`, [id]);
+  // their installments go too, or they would still count towards the group's progress
+  await d.runAsync(`DELETE FROM chitti_collections WHERE member_id = ?`, [id]);
 }
 
 // ── Collections ─────────────────────────────────────────────────────

@@ -457,7 +457,7 @@ export default function CallRecordingScreen() {
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <LinearGradient colors={[colors.bg, '#F9FAFB', colors.bg]} style={StyleSheet.absoluteFill} />
+      <LinearGradient colors={[colors.bg, colors.surfaceSolid, colors.bg]} style={StyleSheet.absoluteFill} />
 
       <Animated.View style={{ flex: 1, opacity: fadeIn }}>
         {renderHeader()}
@@ -548,7 +548,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   progressBarBg: {
     width: SW - 80,
     height: 4,
-    backgroundColor: 'rgba(255,255,255,0.1)',
+    backgroundColor: c.border,
     borderRadius: 2,
     marginTop: 20,
     overflow: 'hidden',

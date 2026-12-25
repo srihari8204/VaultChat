@@ -1,9 +1,10 @@
 // app/file-preview.tsx — File Preview with Syntax Highlighting
 // Opens code files, text, JSON, markdown with colored syntax
 // Supports: JS, TS, Python, Java, C, Go, Rust, SQL, HTML, CSS, JSON, YAML, MD, TXT
-// Dark theme with line numbers
+// The code area is always dark (the token colours are a dark-editor palette);
+// the header and info bar follow the app theme.
 
-import React, { useState, useEffect , useMemo} from 'react';
+import React, { useState, useEffect, useRef , useMemo} from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
   ActivityIndicator, Share, Alert,
@@ -13,6 +14,17 @@ import { useTheme } from '../lib/theme';
 import { useLocalSearchParams, Stack } from 'expo-router';
 import * as FileSystem from 'expo-file-system/legacy';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
+import { friendlyError } from '../lib/friendlyError';
+
+const CODE_BG = '#0D1117';
+// Every line is its own row of views; a very long file froze the screen while
+// it was laid out. Copy and Share still carry the whole file.
+const MAX_LINES = 3000;
+// Prose is shown as written: run through the tokenizer, an apostrophe turned
+// the rest of the line into a "string" and capitalised words into "types".
+const PLAIN = ['text', 'markdown'];
+const SLASH_COMMENTS = ['javascript', 'typescript', 'java', 'c', 'cpp', 'csharp', 'go', 'rust', 'php', 'swift', 'kotlin', 'dart', 'css'];
+const HASH_COMMENTS = ['python', 'bash', 'ruby', 'yaml', 'ini', 'toml', 'powershell', 'r', 'perl'];
 
 
 // Syntax color themes per token type
@@ -70,7 +82,9 @@ const tokenize = (line, lang) => {
 
   while (i < line.length) {
     // Comments
-    if (line.slice(i, i + 2) === '//' || line[i] === '#' && ['python', 'bash', 'ruby', 'yaml', 'ini'].includes(lang)) {
+    // `//` only where it is a comment: in JSON, YAML or HTML it is usually the
+    // middle of a URL, and everything after it was greyed out.
+    if ((line.slice(i, i + 2) === '//' && SLASH_COMMENTS.includes(lang)) || (line[i] === '#' && HASH_COMMENTS.includes(lang))) {
       tokens.push({ text: line.slice(i), type: 'comment' });
       break;
     }
@@ -141,45 +155,74 @@ export default function FilePreviewScreen() {
   const { uri, filename, mediaUrl } = useLocalSearchParams();
   const [content, setContent] = useState('');
   const [loading, setLoading] = useState(true);
+  // Kept apart from `content`: the error used to be stored as the file's text
+  // ("// Error loading file: <raw error>"), where Copy and Share sent it on.
+  const [error, setError] = useState('');
   const [lang, setLang] = useState('text');
   const [wordWrap, setWordWrap] = useState(true);
 
   useEffect(() => {
+    let cancel = false;
     const loadFile = async () => {
       try {
-        const ext = ((filename || uri || '') + '').split('.').pop()?.toLowerCase() || 'txt';
+        const name = ((filename || uri || '') + '').split(/[?#]/)[0];
+        const ext = name.includes('.') ? name.split('.').pop()?.toLowerCase() || 'txt' : 'txt';
         setLang(LANG_MAP[ext] || 'text');
 
         const fileUri = (uri || mediaUrl || '') + '';
+        if (!fileUri) throw new Error('no file');
+        let text;
         if (fileUri.startsWith('http')) {
-          // Download from URL first
-          const localPath = FileSystem.cacheDirectory + 'preview_' + Date.now() + '.' + ext;
-          await FileSystem.downloadAsync(fileUri, localPath);
-          const text = await FileSystem.readAsStringAsync(localPath);
-          setContent(text);
-        } else if (fileUri) {
-          const text = await FileSystem.readAsStringAsync(fileUri);
-          setContent(text);
+          // The download is only a way to read the text; it is not kept. An
+          // error page (expired link, no access) is not shown as the file.
+          const localPath = FileSystem.cacheDirectory + 'vv_preview_' + Date.now();
+          try {
+            const res = await FileSystem.downloadAsync(fileUri, localPath);
+            if (res.status >= 400) throw new Error('download failed (' + res.status + ')');
+            text = await FileSystem.readAsStringAsync(localPath);
+          } finally {
+            FileSystem.deleteAsync(localPath, { idempotent: true }).catch(() => {});
+          }
+        } else {
+          text = await FileSystem.readAsStringAsync(fileUri);
         }
+        if (!cancel) { setContent(text); setError(''); }
       } catch (e) {
-        setContent('// Error loading file: ' + (e.message || 'Unknown error'));
+        if (!cancel) setError(friendlyError(e, "Couldn't open this file."));
       }
-      setLoading(false);
+      if (!cancel) setLoading(false);
     };
     loadFile();
+    return () => { cancel = true; };
   }, [filename, uri, mediaUrl]);
 
+  // The header buttons keep the closure they were rendered with.
+  const contentRef = useRef('');
+  contentRef.current = error ? '' : content;
+
   const copyAll = async () => {
-    await copyAndAutoClear(content);
-    Alert.alert('Copied!', 'File content copied to clipboard');
+    if (!contentRef.current) return;
+    try {
+      await copyAndAutoClear(contentRef.current);
+      Alert.alert('Copied', 'File content copied to the clipboard.');
+    } catch (e) {
+      Alert.alert('Copy failed', friendlyError(e, "Couldn't copy this file."));
+    }
   };
 
   const shareFile = async () => {
-    await Share.share({ message: content, title: (filename || 'file') + '' });
+    if (!contentRef.current) return;
+    try {
+      await Share.share({ message: contentRef.current, title: (filename || 'file') + '' });
+    } catch (e) {
+      Alert.alert('Share failed', friendlyError(e, "Couldn't share this file."));
+    }
   };
 
-  const lines = content.split('\n');
+  const allLines = useMemo(() => content.split('\n'), [content]);
+  const lines = allLines.length > MAX_LINES ? allLines.slice(0, MAX_LINES) : allLines;
   const lineNumWidth = String(lines.length).length * 9 + 16;
+  const plain = PLAIN.includes(lang);
 
   return (
     <>
@@ -190,14 +233,14 @@ export default function FilePreviewScreen() {
         headerTintColor: colors.text,
         headerShadowVisible: false,
         headerRight: () => (
-          <View style={{ flexDirection: 'row', gap: 12, marginRight: 8 }}>
-            <TouchableOpacity onPress={() => setWordWrap(!wordWrap)}>
+          <View style={{ flexDirection: 'row', gap: 16, marginRight: 8 }}>
+            <TouchableOpacity onPress={() => setWordWrap(w => !w)} hitSlop={8}>
               <Text style={{ color: wordWrap ? colors.accent : colors.textDim, fontSize: 12, fontWeight: '700' }}>Wrap</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={copyAll}>
+            <TouchableOpacity onPress={copyAll} hitSlop={8}>
               <Text style={{ color: colors.accent, fontSize: 12, fontWeight: '700' }}>Copy</Text>
             </TouchableOpacity>
-            <TouchableOpacity onPress={shareFile}>
+            <TouchableOpacity onPress={shareFile} hitSlop={8}>
               <Text style={{ color: colors.accent, fontSize: 12, fontWeight: '700' }}>Share</Text>
             </TouchableOpacity>
           </View>
@@ -208,28 +251,37 @@ export default function FilePreviewScreen() {
         {/* File info bar */}
         <View style={s.infoBar}>
           <Text style={s.langBadge}>{lang.toUpperCase()}</Text>
-          <Text style={s.lineCount}>{lines.length} lines</Text>
-          <Text style={s.sizeInfo}>{(content.length / 1024).toFixed(1)} KB</Text>
+          {!loading && !error && <Text style={s.lineCount}>{allLines.length} lines</Text>}
+          {!loading && !error && <Text style={s.sizeInfo}>{(content.length / 1024).toFixed(1)} KB</Text>}
         </View>
 
         {loading ? (
           <ActivityIndicator color={colors.accent} style={{ marginTop: 40 }} />
+        ) : error ? (
+          <Text style={s.errorTxt}>{error}</Text>
         ) : (
           <ScrollView style={s.codeScroll} horizontal={!wordWrap}>
             <ScrollView nestedScrollEnabled>
               {lines.map((line, idx) => {
-                const tokens = tokenize(line, lang);
+                const tokens = plain ? null : tokenize(line, lang);
                 return (
                   <View key={idx} style={s.lineRow}>
                     <Text style={[s.lineNum, { width: lineNumWidth }]}>{idx + 1}</Text>
                     <Text style={[s.codeLine, wordWrap && { flexWrap: 'wrap', flex: 1 }]}>
-                      {tokens.map((t, ti) => (
-                        <Text key={ti} style={{ color: TOKEN_COLORS[t.type] || TOKEN_COLORS.default }}>{t.text}</Text>
-                      ))}
+                      {tokens
+                        ? tokens.map((t, ti) => (
+                            <Text key={ti} style={{ color: TOKEN_COLORS[t.type] || TOKEN_COLORS.default }}>{t.text}</Text>
+                          ))
+                        : line}
                     </Text>
                   </View>
                 );
               })}
+              {allLines.length > MAX_LINES && (
+                <Text style={s.moreTxt}>
+                  Showing the first {MAX_LINES} of {allLines.length} lines. Copy and Share include the whole file.
+                </Text>
+              )}
               <View style={{ height: 100 }} />
             </ScrollView>
           </ScrollView>
@@ -241,12 +293,17 @@ export default function FilePreviewScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
-  infoBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, backgroundColor: c.card, borderBottomWidth: 1, borderBottomColor: '#21262D', gap: 12 },
-  langBadge: { backgroundColor: '#4A9FFF22', color: c.accent, fontSize: 10, fontWeight: '800', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4 },
-  lineCount: { color: '#8B949E', fontSize: 11 },
-  sizeInfo: { color: '#8B949E', fontSize: 11 },
-  codeScroll: { flex: 1 },
+  infoBar: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingVertical: 8, backgroundColor: c.card, borderBottomWidth: 1, borderBottomColor: c.border, gap: 12 },
+  langBadge: { backgroundColor: c.surface, color: c.accent, fontSize: 10, fontWeight: '800', paddingHorizontal: 8, paddingVertical: 3, borderRadius: 4, overflow: 'hidden' },
+  lineCount: { color: c.textDim, fontSize: 11 },
+  sizeInfo: { color: c.textDim, fontSize: 11 },
+  // Dark in both themes: the code was pale grey on the theme background, which
+  // could not be read in light mode, beside a white line-number gutter that
+  // was a bright stripe in dark mode.
+  codeScroll: { flex: 1, backgroundColor: CODE_BG },
   lineRow: { flexDirection: 'row', minHeight: 22 },
-  lineNum: { color: '#484F58', fontSize: 12, fontFamily: 'monospace', textAlign: 'right', paddingRight: 12, paddingTop: 2, backgroundColor: '#FFFFFF', borderRightWidth: 1, borderRightColor: '#21262D' },
+  lineNum: { color: '#6E7681', fontSize: 12, fontFamily: 'monospace', textAlign: 'right', paddingRight: 12, paddingTop: 2, backgroundColor: '#161B22', borderRightWidth: 1, borderRightColor: '#21262D' },
   codeLine: { fontSize: 12, fontFamily: 'monospace', paddingLeft: 12, paddingTop: 2, color: '#C9D1D9' },
+  moreTxt: { color: '#8B949E', fontSize: 12, textAlign: 'center', padding: 20 },
+  errorTxt: { color: c.textDim, fontSize: 14, textAlign: 'center', padding: 32 },
 });

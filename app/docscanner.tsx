@@ -86,7 +86,9 @@ function DocScannerContent() {
         setStep('type');
       }
     } catch (e: any) {
-      Alert.alert('Scanner unavailable', friendlyError(e, 'The document scanner needs Google Play Services.'));
+      Alert.alert('Scanner unavailable', friendlyError(e, Platform.OS === 'android'
+        ? 'The document scanner needs Google Play Services. You can still pick photos from the gallery.'
+        : "The document scanner isn't available on this device. You can still pick photos from the gallery."));
     }
   };
 
@@ -153,7 +155,18 @@ function DocScannerContent() {
     }
   };
 
+  // Recent PDFs live in the cache, which the system (or "Clear cache") may
+  // empty. A missing file used to make the row do nothing at all when tapped.
+  const stillThere = async (doc: ScannedDoc): Promise<boolean> => {
+    const info = await FileSystem.getInfoAsync(doc.pdfUri).catch(() => null);
+    if (info?.exists) return true;
+    Alert.alert('File no longer available', `${doc.title} has been cleared from this device. Scan it again to share it.`);
+    await persistRecent(recentDocs.filter(d => d.id !== doc.id));
+    return false;
+  };
+
   const sharePdf = async (doc: ScannedDoc) => {
+    if (!(await stillThere(doc))) return;
     if (!(await Sharing.isAvailableAsync())) { Alert.alert('Unavailable', 'Sharing is not available on this device.'); return; }
     try { await Sharing.shareAsync(doc.pdfUri, { mimeType: 'application/pdf', dialogTitle: doc.title }); }
     catch { /* user dismissed */ }
@@ -161,6 +174,7 @@ function DocScannerContent() {
 
   const sendToChat = async (doc: ScannedDoc) => {
     if (!chatId) { sharePdf(doc); return; }
+    if (busy || !(await stillThere(doc))) return;
     setBusy(true);
     try {
       await sendMediaMessage(chatId, 'file', { uri: doc.pdfUri, filename: `${doc.title}.pdf`, mime: 'application/pdf' });
@@ -207,7 +221,7 @@ function DocScannerContent() {
           </View>
         </View>
 
-        <ScrollView contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 40 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
 
           {/* STEP 1: Pick photo */}
           {step === 'pick' && (
@@ -328,11 +342,15 @@ function DocScannerContent() {
                 <TouchableOpacity onPress={() => sharePdf(currentDoc)} style={{ flex: 1, backgroundColor: colors.accent + '18', borderRadius: 16, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.accent + '44' }}>
                   <Text style={{ color: colors.accent, fontWeight: '800', fontSize: 13 }}>📤 Share PDF</Text>
                 </TouchableOpacity>
-                <TouchableOpacity onPress={() => sendToChat(currentDoc)} disabled={busy} style={{ flex: 1 }}>
-                  <LinearGradient colors={[colors.primary, colors.purple]} style={{ borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}>
-                    <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>{chatId ? '📨 Send in Chat' : '💾 Save'}</Text>
-                  </LinearGradient>
-                </TouchableOpacity>
+                {/* Only from a chat. Without one this button read "Save" and opened
+                    the same share sheet as the button beside it. */}
+                {!!chatId && (
+                  <TouchableOpacity onPress={() => sendToChat(currentDoc)} disabled={busy} style={{ flex: 1, opacity: busy ? 0.6 : 1 }}>
+                    <LinearGradient colors={[colors.primary, colors.purple]} style={{ borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}>
+                      <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>{busy ? 'Sending…' : '📨 Send in Chat'}</Text>
+                    </LinearGradient>
+                  </TouchableOpacity>
+                )}
               </View>
               <TouchableOpacity onPress={resetScanner} style={{ alignItems: 'center', paddingVertical: 8 }}>
                 <Text style={{ color: colors.textFaint, fontSize: 13 }}>Scan another document</Text>

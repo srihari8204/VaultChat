@@ -37,7 +37,12 @@ export default function AddByVaultIdScreen() {
   // hint we only use for the resolving label until the server name comes back.
   const parts = Array.isArray(segments) ? segments : segments ? [segments] : [];
   const vaultId = (parts[0] ?? '').replace(/^@/, '').trim();
-  const nameHint = parts[1] ? decodeURIComponent(parts[1]) : '';
+  // The link text is not ours: a stray "%" makes decodeURIComponent throw, which
+  // here would be a crash while rendering.
+  const nameHint = (() => {
+    if (!parts[1]) return '';
+    try { return decodeURIComponent(parts[1]); } catch { return ''; }
+  })();
 
   useEffect(() => {
     if (ran.current) return;

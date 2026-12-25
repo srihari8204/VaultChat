@@ -2,7 +2,7 @@
 // Renders image, video thumbnail, audio player, GIF, file attachment
 
 import { friendlyError } from '../lib/friendlyError';
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { View, Text, Image, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } from 'react-native';
 import { Audio, AVPlaybackStatus } from 'expo-av';
 
@@ -35,7 +35,10 @@ function AudioMsg({ url, duration }: { url: string; duration?: number }) {
   const [sound,   setSound]   = useState<Audio.Sound | null>(null);
   const [playing, setPlaying] = useState(false);
   const [pos,     setPos]     = useState(0);
-  const [dur,     setDur]     = useState(duration ?? 0);
+  const [dur,     setDur]     = useState((duration ?? 0) * 1000);   // ms; `duration` is in seconds
+  const soundRef = useRef<Audio.Sound | null>(null);
+  // Unload on unmount: the player otherwise kept playing with nothing to stop it.
+  useEffect(() => () => { soundRef.current?.unloadAsync().catch(() => {}); soundRef.current = null; }, []);
 
   const toggle = async () => {
     if (playing && sound) {
@@ -56,12 +59,13 @@ function AudioMsg({ url, duration }: { url: string; duration?: number }) {
         (status: AVPlaybackStatus) => {
           if (status.isLoaded) {
             setPos(status.positionMillis ?? 0);
-            setDur(status.durationMillis ?? dur);
+            if (status.durationMillis) setDur(status.durationMillis);
             setPlaying(status.isPlaying);
             if (status.didJustFinish) setPlaying(false);
           }
         }
       );
+      soundRef.current = s;
       setSound(s);
       setPlaying(true);
     } catch (e: any) { Alert.alert('Playback error', friendlyError(e, 'Could not play this.')); }
@@ -82,7 +86,7 @@ function AudioMsg({ url, duration }: { url: string; duration?: number }) {
         <View style={s.progressBg}>
           <View style={[s.progressFill, { width: `${pct * 100}%` as any }]} />
         </View>
-        <Text style={s.audioTime}>{fmt(playing ? pos : dur * 1000)}</Text>
+        <Text style={s.audioTime}>{fmt(playing ? pos : dur)}</Text>
       </View>
     </View>
   );

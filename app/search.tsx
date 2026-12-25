@@ -14,9 +14,10 @@ import { getAccessToken } from '../lib/api';
 import { friendlyError } from '../lib/friendlyError';
 import { LoadError } from '../components/ui/LoadError';
 import { Avatar } from '../components/ui';
-import { attachmentUrl, listChats, type ChatSummary } from '../lib/chatService';
-import { searchAllMessages } from '../lib/localDb';
+import { attachmentUrl, listChats, looksEncrypted, type ChatSummary, type Message } from '../lib/chatService';
+import { getCachedMessagesByIds, searchAllMessages } from '../lib/localDb';
 import { setPendingJump } from '../lib/chatJump';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 
 function useS() {
   const { colors } = useTheme();
@@ -27,6 +28,37 @@ const titleOf = (c: ChatSummary) =>
   c.type === 'direct' ? (c.peerName || c.name || 'Direct chat') : (c.name || 'Group chat');
 
 type MsgHit = { chatId: string; id: number; content: string; senderId: string | null; createdAt: string };
+
+// The on-device search matches the stored row as a string. That row can belong
+// to a locked or hidden chat, be view-once or already expired, or be a media
+// message whose stored content is JSON carrying the file's key next to its
+// caption. Only text the chat itself would show may appear as a result.
+async function visibleHits(rows: MsgHit[], q: string): Promise<MsgHit[]> {
+  const needle = q.toLowerCase();
+  const byChat = new Map<string, number[]>();
+  for (const r of rows) byChat.set(r.chatId, [...(byChat.get(r.chatId) ?? []), r.id]);
+  const shown = new Map<number, string>();
+  const now = Date.now();
+  for (const [chatId, ids] of byChat) {
+    if (await chatNeedsUnlock(chatId).catch(() => true)) continue;
+    const full: Message[] = await getCachedMessagesByIds(chatId, ids).catch(() => []);
+    for (const m of full) {
+      const c = m.content;
+      if (!c || m.deletedAt || m.meta?.viewOnce) continue;
+      if (m.expiresAt && new Date(m.expiresAt).getTime() <= now) continue;
+      if (looksEncrypted(c) || c.startsWith('🔒 unable to decrypt')) continue;
+      let text = c;
+      if (m.type !== 'text') {
+        try {
+          const j = JSON.parse(c);
+          if (j && typeof j === 'object') text = typeof j.t === 'string' ? j.t : '';
+        } catch { /* a plain caption */ }
+      }
+      if (text && text.toLowerCase().includes(needle)) shown.set(m.id, text);
+    }
+  }
+  return rows.filter(r => shown.has(r.id)).map(r => ({ ...r, content: shown.get(r.id)! }));
+}
 
 export default function SearchScreen() {
   const { colors } = useTheme();
@@ -69,6 +101,7 @@ export default function SearchScreen() {
   const runSearch = useCallback((q: string) => {
     setSearching(true);
     searchAllMessages(q, 50)
+      .then(rows => visibleHits(rows, q))
       .then(rows => { if (latestQuery.current === q) { setMsgs(rows); setSearchError(null); } })
       .catch(e => { if (latestQuery.current === q) { setMsgs([]); setSearchError(e); } })
       .finally(() => { if (latestQuery.current === q) setSearching(false); });
@@ -155,6 +188,7 @@ export default function SearchScreen() {
           sections={sections}
           keyExtractor={(item, i) => (item.id ?? '') + ':' + i}
           contentContainerStyle={{ paddingBottom: 40 }}
+          keyboardShouldPersistTaps="handled"
           ListHeaderComponent={failure ? <LoadError compact error={failure} onRetry={retry} retrying={searching} /> : null}
           renderSectionHeader={({ section }) => <Text style={S.sectionLabel}>{section.title.toUpperCase()}</Text>}
           renderItem={({ item, section }) => {

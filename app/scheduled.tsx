@@ -19,7 +19,7 @@ import {
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { readCache, writeCache } from '../lib/localCache';
+import { clearCache, readCache, writeCache } from '../lib/localCache';
 import {
   cancelScheduledMessage,
   listScheduledMessages,
@@ -33,7 +33,24 @@ import { listScheduled, cancelScheduled } from '../lib/scheduledQueue';
 import { cancelTrigger } from '../lib/scheduledRunner';
 import { getScheduledCopy, deleteScheduledCopy } from '../lib/scheduledLocalCopy';
 
-const CACHE_KEY = 'scheduled';
+// The screen cache is not encrypted, so it holds the server's rows only — the
+// E2EE envelope, never readable text. The key the screen used before stored the
+// sender's plaintext copies; it is erased on open.
+const CACHE_KEY = 'scheduled:v2';
+const OLD_CACHE_KEY = 'scheduled';
+
+// The server holds ciphertext the sender cannot decrypt; the readable text is
+// this device's own copy, saved when the message was scheduled. A row with no
+// local copy keeps its envelope and is rendered through previewText().
+async function withLocalCopies(list: ScheduledMessageRow[]): Promise<ScheduledMessageRow[]> {
+  return Promise.all(list.map(async r => {
+    if (r.type === 'text') {
+      const plain = await getScheduledCopy(String(r.id));
+      if (plain != null) return { ...r, content: plain };
+    }
+    return r;
+  }));
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -60,21 +77,12 @@ export default function ScheduledScreen() {
           sendAt: new Date(it.sendAt).toISOString(), sentAt: null,
         } as any));
       } else {
-        list = await listScheduledMessages();
-        // Server holds E2E-ciphertext; show the sender's own local plaintext copy.
-        // A row with no local copy keeps its envelope and is rendered through
-        // previewText(), pending or delivered alike.
-        list = await Promise.all(list.map(async r => {
-          if (r.type === 'text') {
-            const plain = await getScheduledCopy(String(r.id));
-            if (plain != null) return { ...r, content: plain };
-          }
-          return r;
-        }));
+        const server = await listScheduledMessages();
+        writeCache(CACHE_KEY, server);
+        list = await withLocalCopies(server);
       }
       setRows(list);
       setError(null);
-      writeCache(CACHE_KEY, list);
     } catch (e: any) {
       // Cached rows stay on screen; the error is shown only when the list is
       // empty (see render), where it replaces "No scheduled messages".
@@ -84,8 +92,11 @@ export default function ScheduledScreen() {
 
   useEffect(() => {
     (async () => {
-      const cached = await readCache<ScheduledMessageRow[]>(CACHE_KEY);
-      if (cached) { setRows(cached); setLoading(false); }
+      clearCache(OLD_CACHE_KEY);
+      if (!SCHEDULED_LOCAL) {
+        const cached = await readCache<ScheduledMessageRow[]>(CACHE_KEY);
+        if (Array.isArray(cached)) { setRows(await withLocalCopies(cached)); setLoading(false); }
+      }
       await load();
       setLoading(false);
     })();
@@ -99,7 +110,14 @@ export default function ScheduledScreen() {
 
   const removeRow = useCallback(async (row: ScheduledMessageRow) => {
     if (SCHEDULED_LOCAL) { await cancelScheduled(row.id); await cancelTrigger(row.id); }
-    else { await cancelScheduledMessage(row.id); await deleteScheduledCopy(String(row.id)); }
+    else {
+      await cancelScheduledMessage(row.id);
+      await deleteScheduledCopy(String(row.id));
+      // Keep the saved list in step, or the cancelled row is back as "pending"
+      // the next time the screen opens offline.
+      const cached = await readCache<ScheduledMessageRow[]>(CACHE_KEY);
+      if (Array.isArray(cached)) await writeCache(CACHE_KEY, cached.filter(r => String(r.id) !== String(row.id)));
+    }
     setRows(prev => prev.filter(r => r.id !== row.id));
   }, []);
 
@@ -141,6 +159,11 @@ export default function ScheduledScreen() {
         <Text style={S.title}>Scheduled</Text>
       </View>
 
+      {rows.length > 0 && error != null && (
+        // The rows below are the saved copy, not a fresh list.
+        <LoadError compact error={error} fallback="Couldn't refresh your scheduled messages." onRetry={onRefresh} retrying={refreshing} />
+      )}
+
       {rows.length === 0 && error != null ? (
         <LoadError
           error={error}
@@ -153,13 +176,13 @@ export default function ScheduledScreen() {
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No scheduled messages</Text>
           <Text style={S.emptySub}>
-            Open any chat, long-press the Send button, and pick a future time to schedule a message.
+            Open a chat, open its menu and choose “Schedule a message”, then pick a future time.
           </Text>
         </View>
       ) : (
         <FlatList
           data={rows}
-          keyExtractor={(r) => r.id}
+          keyExtractor={(r) => String(r.id)}
           refreshControl={<RefreshControl tintColor={colors.primary} refreshing={refreshing} onRefresh={onRefresh} />}
           contentContainerStyle={{ paddingBottom: 32 }}
           ListHeaderComponent={

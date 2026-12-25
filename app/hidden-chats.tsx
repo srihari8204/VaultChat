@@ -1,8 +1,8 @@
 // app/hidden-chats.tsx — PIN-gated list of hidden chats (Postgres).
 //
 // Two-stage screen:
-//   1. PIN gate — POST /user/pin/verify. 5 wrong attempts → kicked back.
-//      If the user has no PIN set yet, we tell them to set one in Profile.
+//   1. PIN gate — POST /user/pin/verify (accepts the profile PIN or the MPIN).
+//      5 wrong attempts → kicked back and held off for a few minutes.
 //   2. List — fetches GET /chats?includeHidden=1 (server returns hidden
 //      rows ONLY when the flag is set). Tap a row to open the chat.
 //      Long-press → unhide back into the regular list.
@@ -30,6 +30,7 @@ import { useTheme } from '../lib/theme';
 import { getAccessToken } from '../lib/api';
 import { friendlyError } from '../lib/friendlyError';
 import { LoadError } from '../components/ui/LoadError';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import {
   attachmentUrl,
   listChats,
@@ -39,6 +40,15 @@ import {
 } from '../lib/chatService';
 
 const MAX_ATTEMPTS = 5;
+const LOCK_MS = 5 * 60 * 1000;
+// Kept outside the component: the count used to live in screen state, so
+// leaving and reopening the screen handed out five fresh tries every time and
+// "Try again later" meant nothing. (Held in memory only — the server is the
+// place for a limit that survives a restart.)
+let failedAttempts = 0;
+let lockedUntil = 0;
+const lockedMsg = () =>
+  `Too many attempts. Try again in ${Math.max(1, Math.ceil((lockedUntil - Date.now()) / 60000))} min.`;
 
 function useS() {
   const { colors } = useTheme();
@@ -64,8 +74,7 @@ function PinGate({
   const { colors } = useTheme();
   const [pin,       setPin]       = useState('');
   const [busy,      setBusy]      = useState(false);
-  const [attempts,  setAttempts]  = useState(0);
-  const [error,     setError]     = useState<string | null>(null);
+  const [error,     setError]     = useState<string | null>(() => (Date.now() < lockedUntil ? lockedMsg() : null));
   const inputRef = useRef<TextInput | null>(null);
 
   useEffect(() => {
@@ -75,6 +84,7 @@ function PinGate({
 
   const submit = useCallback(async () => {
     if (busy) return;
+    if (Date.now() < lockedUntil) { setPin(''); setError(lockedMsg()); return; }
     if (!/^\d{4,8}$/.test(pin)) {
       setError('PIN must be 4–8 digits');
       return;
@@ -84,16 +94,19 @@ function PinGate({
     try {
       const ok = await verifyPin(pin);
       if (ok) {
+        failedAttempts = 0;
         onPass();
         return;
       }
-      const next = attempts + 1;
-      setAttempts(next);
+      const next = ++failedAttempts;
       setPin('');
       if (next >= MAX_ATTEMPTS) {
+        failedAttempts = 0;
+        lockedUntil = Date.now() + LOCK_MS;
+        setError(lockedMsg());
         Alert.alert(
           'Too many attempts',
-          'Returning to chats. Try again later.',
+          'Returning to chats. Try again in a few minutes.',
           [{ text: 'OK', onPress: () => router.back() }],
         );
       } else {
@@ -104,10 +117,10 @@ function PinGate({
     } finally {
       setBusy(false);
     }
-  }, [busy, pin, attempts, onPass, router]);
+  }, [busy, pin, onPass, router]);
 
   return (
-    <View style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
+    <KeyboardAvoid style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
       <Text style={S.gateIcon}>🔒</Text>
       <Text style={S.gateTitle}>Enter your PIN</Text>
       <Text style={S.gateSub}>Hidden chats are protected by your app PIN (the same MPIN you use to sign in).</Text>
@@ -141,7 +154,7 @@ function PinGate({
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={S.gateUnlockTxt}>Unlock</Text>}
         </TouchableOpacity>
       </View>
-    </View>
+    </KeyboardAvoid>
   );
 }
 

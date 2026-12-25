@@ -18,11 +18,29 @@ export function normalizeOrderStatus(s: string): OrderStatus {
 // remains for call sites that predate the tax engine.
 export function formatMoney(n: number, symbol = '₹'): string {
   const v = Math.round((Number(n) || 0) * 100) / 100;
-  return symbol + v.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  // Lakh grouping (1,00,000) is right for rupees only.
+  const digits = Math.abs(v).toLocaleString(symbol === '₹' ? 'en-IN' : 'en-US', { maximumFractionDigits: 2 });
+  return (v < 0 ? '-' : '') + symbol + digits;
 }
 
 export function formatINR(n: number): string {
   return formatMoney(n, '₹');
+}
+
+// The largest amount the backend's NUMERIC(10,2) money columns can hold.
+export const MAX_AMOUNT = 99999999.99;
+
+// Reads an amount as people type it: "1,200", "1,200.50", "₹ 1 200",
+// "Rs. 450/-". Blank → 0. Anything else → NaN, so the caller can say so
+// instead of silently saving 0. Commas count only as thousands separators
+// (1,200 · 1,00,000); "12,50" is rejected rather than guessed at, and so is an
+// amount too large to store.
+export function parseAmount(s: string): number {
+  const v = String(s ?? '').replace(/\s/g, '').replace(/^(₹|rs\.?|inr|[$€£¥])/i, '').replace(/\/-$/, '');
+  if (!v) return 0;
+  if (!/^(\d+|\d{1,3}(,\d{2,3})*,\d{3})(\.\d*)?$|^\.\d+$/.test(v)) return NaN;
+  const n = Number(v.replace(/,/g, ''));
+  return n <= MAX_AMOUNT ? n : NaN;
 }
 
 // ── distance ──────────────────────────────────────────────────────
@@ -193,15 +211,16 @@ export function couponDiscount(subtotal: number, coupon?: CouponLike | null): nu
   return Math.round(Math.min(d, subtotal) * 100) / 100;
 }
 
-export function couponLabel(c: CouponLike & { code?: string }): string {
-  const off = c.kind === 'percent' ? `${c.value}% off` : `${formatINR(c.value)} off`;
-  const min = c.minOrder > 0 ? ` over ${formatINR(c.minOrder)}` : '';
+// `symbol` is the currency of the shop that issued the coupon.
+export function couponLabel(c: CouponLike & { code?: string }, symbol = '₹'): string {
+  const off = c.kind === 'percent' ? `${c.value}% off` : `${formatMoney(c.value, symbol)} off`;
+  const min = c.minOrder > 0 ? ` over ${formatMoney(c.minOrder, symbol)}` : '';
   return `${off}${min}`;
 }
 
 // ★★★★☆ for a 0–5 rating.
 export function starText(rating: number): string {
-  const full = Math.round(rating);
+  const full = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
   return '★★★★★'.slice(0, full) + '☆☆☆☆☆'.slice(0, 5 - full);
 }
 
@@ -216,18 +235,37 @@ export interface ParsedProduct { name: string; brand: string; unit: string; pric
 
 // Parse a pasted product list. One product per line. Accepts either:
 //   "Aashirvaad Atta 5kg 285"                (name … trailing price)
+//   "Pressure Cooker 5L ₹1,450"              (the price may carry a currency
+//                                             mark, thousands commas or "/-")
 //   "Aashirvaad Atta, Aashirvaad, 5kg, 285"  (name, brand, unit, price — commas)
 //   "Tata Salt, 20"                          (name, price)
+const TRAILING_PRICE =
+  /^(.*?)(?:\s+|\s*(?=[₹$€£¥]))((?:₹|rs\.?|inr|[$€£¥])?\s*(?:\d{1,3}(?:,\d{2,3})*,\d{3}|\d+)(?:\.\d+)?(?:\s*\/-)?)$/i;
+// The comma format ending in a price with thousands commas: "…, 32inch, 12,500".
+const CSV_GROUPED_PRICE =
+  /^(.*?),\s+((?:₹|rs\.?|inr|[$€£¥])?\s*\d{1,3}(?:,\d{2,3})*,\d{3}(?:\.\d+)?(?:\s*\/-)?)$/i;
+
 export function parseBulkProducts(text: string): ParsedProduct[] {
   const out: ParsedProduct[] = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line) continue;
     let name = '', brand = '', unit = '', price = 0;
-    if (line.includes(',')) {
-      const p = line.split(',').map((x) => x.trim());
+    // A comma inside the trailing price ("1,450") is a thousands separator, not
+    // a field separator — it used to split the line into name "… 1", price 450.
+    const m = TRAILING_PRICE.exec(line);
+    if (m && !m[1].includes(',')) {
+      name = m[1].trim(); price = parseAmount(m[2]);
+    } else if (line.includes(',')) {
+      let p = line.split(',').map((x) => x.trim());
+      // Fields separated by ", " and a last number whose own commas have no
+      // space: those are thousands separators. (With no spaces anywhere —
+      // "Eggs,Farm,12,500" — it cannot be told apart from unit 12, price 500,
+      // and is left as fields.)
+      const g = CSV_GROUPED_PRICE.exec(line);
+      if (g && !/,\S/.test(g[1])) p = [...g[1].split(',').map((x) => x.trim()), g[2]];
       name = p[0] ?? '';
-      const last = Number((p[p.length - 1] ?? '').replace(/[₹,\s]/g, ''));
+      const last = parseAmount(p[p.length - 1] ?? '');
       if (p.length >= 2 && Number.isFinite(last)) {
         price = last;
         if (p.length >= 3) brand = p[1];
@@ -237,9 +275,7 @@ export function parseBulkProducts(text: string): ParsedProduct[] {
         unit = p[2] ?? '';
       }
     } else {
-      const m = line.match(/^(.*?)[\s₹]+(\d+(?:\.\d+)?)\s*$/);
-      if (m) { name = m[1].trim(); price = Number(m[2]); }
-      else { name = line; }
+      name = line;
     }
     if (name) out.push({ name, brand, unit, price: Number.isFinite(price) ? price : 0 });
   }

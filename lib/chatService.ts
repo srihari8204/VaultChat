@@ -193,20 +193,34 @@ export async function ensureDirectChat(chatId: string): Promise<boolean> {
   return (await resolvePeerId(chatId)) != null;
 }
 
+// The wording of these three is matched by messageQueue.isKeysError: a queued
+// send that throws one keeps its clock and is retried, never dropped and never
+// sent in the clear. They are also shown as-is by the direct send paths (GIF,
+// poll, forward), which do not retry on their own — hence "try again".
+const ERR_GROUP_KEYS = "Couldn't encrypt this message — the group's encryption keys aren't available yet. Please try again in a moment.";
+const ERR_PEER_KEYS  = "Couldn't encrypt this message — the recipient's encryption keys aren't available yet. Please try again in a moment.";
+const ERR_PEER_UNKNOWN = "Encryption not ready — the recipient could not be resolved yet. Please try again in a moment.";
+
 export async function encryptForChat(chatId: string, plaintext: string): Promise<string> {
   if (!E2EE_ENABLED) return plaintext;
+  // A chat reached without listing chats first (opened from a notification, or
+  // the send queue flushing at launch) has no type on record yet. Learn it now:
+  // otherwise a group send goes down the one-to-one path and fails.
+  if (!_chatPeer.has(chatId)) await ensureChatKnown(chatId);
   // Group chats (W5): encrypt with the sender-key group session when enabled.
   if (_chatPeer.get(chatId)?.type === 'group') {
     if (!GROUP_E2EE) return plaintext; // groups stay plaintext until enabled
     try {
       const g = await import('../services/crypto/groupSession.rn');
-      return await g.groupEncryptMessage(chatId, plaintext);
+      const out = await g.groupEncryptMessage(chatId, plaintext);
+      // groupEncryptMessage hands the plaintext back unchanged when it cannot
+      // tell who is signed in. That must not reach the server in strict mode.
+      if (E2EE_STRICT && !g.isGroupEnvelope(out)) throw new Error('group: message was not encrypted');
+      return out;
     } catch (err) {
       if (__DEV__) console.warn('[e2ee] group encrypt failed:', (err as any)?.message);
-      // STRICT: same rule as 1:1 — never silently send plaintext. The wording
-      // matches messageQueue.isKeysError, so the bubble keeps its clock and
-      // the send is retried instead of going out in the clear.
-      if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the group's encryption keys aren't available yet. It will retry.");
+      // STRICT: same rule as 1:1 — never silently send plaintext.
+      if (E2EE_STRICT) throw new Error(ERR_GROUP_KEYS);
       return plaintext;
     }
   }
@@ -216,12 +230,13 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
   if (!peerId) {
     // Still can't resolve → can't encrypt. STRICT: refuse to leak plaintext.
     console.warn('[e2ee] PEER-NOT-RESOLVED chat=', chatId, 'entry=', JSON.stringify(_chatPeer.get(chatId)));
-    if (E2EE_STRICT) throw new Error('Encryption not ready — recipient not resolved yet. Retrying…');
+    if (E2EE_STRICT) throw new Error(ERR_PEER_UNKNOWN);
     return plaintext;
   }
   try {
     const e2ee = await import('../services/crypto/e2eeSession.rn');
     const out = await e2ee.e2eeEncrypt(chatId, peerId, plaintext);
+    if (E2EE_STRICT && !e2ee.isEnvelope(out)) throw new Error('e2ee: message was not encrypted');
     _encryptFailStreak.delete(peerId);
     return out;
   } catch (err) {
@@ -245,11 +260,21 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
     // STRICT: never silently send plaintext. Throwing surfaces a failed/retry
     // bubble; the retry re-fetches the peer's key bundle and almost always
     // succeeds. (Legacy graceful mode falls back to plaintext.)
-    if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the recipient's encryption keys aren't available yet. It will retry.");
+    if (E2EE_STRICT) throw new Error(ERR_PEER_KEYS);
     return plaintext;
   }
 }
 const _encryptFailStreak = new Map<string, number>();
+
+// Who is signed in, for "is this my own message?" checks. Held for a few
+// seconds so a page of history does not read secure storage once per message.
+let _self: { id: string | null; at: number } | null = null;
+async function selfUserId(): Promise<string | null> {
+  if (_self && Date.now() - _self.at < 5000) return _self.id;
+  const id: string | null = (await getCachedUser().catch(() => null))?.id ?? null;
+  _self = { id, at: Date.now() };
+  return id;
+}
 
 /**
  * Reset the E2EE session for a direct chat ("reset secure session"). Drops the
@@ -281,9 +306,26 @@ export async function decryptFromChat(
     const edited = await decryptEditedOnce(chatId, senderId, ciphertext, messageId, editedAt);
     if (edited !== null) return edited;
   }
+  // Our own ciphertext can never be opened by a session — a ratchet only
+  // decrypts what the other side sent. It renders from the plaintext cached at
+  // send time. Trying anyway tombstoned the id and counted as a dead session:
+  // two sends whose socket echo beat the HTTP ack reset the secure session.
+  if (senderId && looksEncrypted(ciphertext) && senderId === await selfUserId()) {
+    let own: string | null = null;
+    if (messageId && messageId > 0) {
+      try {
+        const e2ee = await import('../services/crypto/e2eeSession.rn');
+        own = await e2ee.e2eeGetCached(chatId, messageId);
+        if (own === e2ee.E2EE_UNDECRYPTABLE) own = null;
+      } catch {}
+    }
+    return own ?? '🔒 unable to decrypt';
+  }
   // Group chats (W5): a group envelope (GSK1:) is decrypted via the sender-key
   // session; anything else is pre-E2EE / plaintext history and passes through.
-  if (_chatPeer.get(chatId)?.type === 'group') {
+  // The prefix alone identifies a group message, so one from a chat whose type
+  // is not on record yet is not mistaken for one-to-one ciphertext.
+  if (_chatPeer.get(chatId)?.type === 'group' || ciphertext.startsWith('GSK1:')) {
     if (!GROUP_E2EE) return ciphertext;
     try {
       const g = await import('../services/crypto/groupSession.rn');
@@ -352,10 +394,10 @@ async function decryptEditedOnceInner(
     // message carrying an X3DH header would try to bootstrap a session from it).
     // Our own edits render from the plaintext cache that editMessage updates.
     if (!senderId) return null;
-    const selfId = (await getCachedUser().catch(() => null))?.id ?? null;
+    const selfId = await selfUserId();
     if (!selfId || senderId === selfId) return null;
     const e2ee = await import('../services/crypto/e2eeSession.rn');
-    const isGroup = _chatPeer.get(chatId)?.type === 'group';
+    const isGroup = _chatPeer.get(chatId)?.type === 'group' || ciphertext.startsWith('GSK1:');
     const g = isGroup && GROUP_E2EE ? await import('../services/crypto/groupSession.rn') : null;
     if (isGroup ? !(g && g.isGroupEnvelope(ciphertext)) : !e2ee.isEnvelope(ciphertext)) return null;
     if ((await e2ee.e2eeGetEditRev(chatId, messageId)) === editedAt) return null;   // already applied
@@ -1423,9 +1465,16 @@ export async function forwardMessage(
   source: { id: number; chatId: string; senderId: string; type: Message['type']; content: string | null; meta?: any },
   targetChatId: string,
 ): Promise<Message> {
+  // A message that never decrypted on this device has only its envelope here:
+  // forwarding that would deliver unreadable text under the sender's name.
+  if (looksEncrypted(source.content)) throw new Error("This message couldn't be decrypted on this device, so it can't be forwarded.");
+  // Local-only fields must not ride in server meta, which is not encrypted: a
+  // file path on this device, the link preview (it travels inside the encrypted
+  // content only), and the local revoke flag.
+  const { localUri: _l, linkPreview: _p, revoked: _r, ...meta } = (source.meta ?? {}) as any;
   return sendMessage(targetChatId, source.content ?? '', source.type, {
     meta: {
-      ...(source.meta ?? {}),
+      ...meta,
       forwardedFrom: { messageId: source.id, chatId: source.chatId, senderId: source.senderId },
     },
   });

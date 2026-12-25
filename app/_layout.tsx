@@ -28,7 +28,8 @@ import { NunitoSans_400Regular, NunitoSans_600SemiBold, NunitoSans_700Bold } fro
 import { FontReadyContext } from '../components/ui/Text';
 import { ThemeProvider, useTheme } from '../lib/theme';
 import { AppLockGate } from '../components/auth/AppLockGate';
-import { onSessionLockChange } from '../lib/sessionLock';
+import { isDecoy, isUnlocked, onSessionLockChange } from '../lib/sessionLock';
+import { isMfaEnabled } from '../lib/mfa';
 
 import { runSecurityCheck } from '../services/securityService';
 import { attachTapHandler } from '../lib/push';
@@ -170,16 +171,27 @@ function RootLayout() {
         .catch(() => {});
     }
 
-    // Publish this device's E2EE key bundle on startup (lazy, fire-and-forget).
-    getAccessToken()
-      .then(tok => {
-        if (tok && E2EE_ENABLED) {
-          import('../services/crypto/e2eeSession.rn').then(m => m.provisionE2EEIdentity()).catch(() => {});
-        }
-        // Register the native FCM token so calls ring when the app is killed.
-        if (tok) registerForCalls();
-      })
-      .catch(() => {});
+    // Work that needs a signed-in session: publish this device's E2EE key
+    // bundle and register the native FCM token so calls ring when the app is
+    // killed (both fire-and-forget). This ran once, at launch — so after signing
+    // in, or signing out and back in (which unregisters the token), calls did not
+    // ring on a closed app until the next cold start. It now also runs when a
+    // session appears; see the session-change listener below.
+    let hadSession = false;
+    const startSessionWork = () => {
+      getAccessToken()
+        .then(tok => {
+          if (!tok) { hadSession = false; return; }
+          if (hadSession) return;
+          hadSession = true;
+          if (E2EE_ENABLED) {
+            import('../services/crypto/e2eeSession.rn').then(m => m.provisionE2EEIdentity()).catch(() => {});
+          }
+          registerForCalls();
+        })
+        .catch(() => {});
+    };
+    startSessionWork();
 
     // Unblock the UI immediately — nothing awaited gates the first render now.
     perf.mark('boot_unblocked');
@@ -187,6 +199,32 @@ function RootLayout() {
 
     // (attachTapHandler is wired below, after the call handlers are defined)
     let cleanupListeners = () => {};
+
+    // A message notification names a chat to open. It must not open behind the
+    // app lock (the chat would load there, and could mark its messages read,
+    // with the lock screen on top), in decoy mode, or on a signed-out device.
+    // A tap that arrives while locked is kept and opened after the unlock.
+    let pendingChat: string | null = null;
+    const flushPendingChat = async () => {
+      if (!pendingChat) return;
+      // Not in front yet. The lock gate decides whether to re-lock when the app
+      // becomes active, so wait for that; the 'active' handler calls this again.
+      if (AppState.currentState === 'background' || AppState.currentState === 'inactive') return;
+      let token: string | null = null;
+      let mfaOn = true;
+      try { [token, mfaOn] = await Promise.all([getAccessToken(), isMfaEnabled()]); } catch {}
+      const chatId = pendingChat;      // read the lock state only after the awaits
+      if (!chatId) return;
+      if (!token || isDecoy()) { pendingChat = null; return; }
+      if (mfaOn && !isUnlocked()) return;
+      pendingChat = null;
+      router.push({ pathname: '/chat', params: { id: chatId } } as any);
+    };
+    const openChat = (chatId?: string | null) => {
+      if (!chatId) return;
+      pendingChat = String(chatId);
+      flushPendingChat();
+    };
 
     // Open the in-app ringing screen for a call. `offer` may be empty (push /
     // backgrounded) — incoming-call captures the caller's re-sent offer live.
@@ -305,7 +343,11 @@ function RootLayout() {
       })).catch(() => {});
     };
     refreshSelf();
-    const offSessionChange = onSessionLockChange(refreshSelf);
+    const offSessionChange = onSessionLockChange(() => {
+      refreshSelf();
+      startSessionWork();     // a sign-in just happened, perhaps
+      flushPendingChat();     // an unlock just happened, perhaps
+    });
     const cleanupMsgNotif = addPersistentListener('new_message', (m: any) => {
       notifyMessage(m).catch(() => {});
       // VaultBeam auto-download (flag-gated; no-op when off / not a vaultbeam msg).
@@ -347,7 +389,7 @@ function RootLayout() {
         const ci = await getInitialCallIntent();
         if (ci?.action === 'open_chat' && ci.chatId) {
           // Native message-notification tap (F2 content-free doorbell).
-          router.push({ pathname: '/chat', params: { id: ci.chatId } } as any);
+          openChat(ci.chatId);
         } else if (ci?.callId && ci.action !== 'open_calls') {
           routeToIncoming({
             chatId: ci.callId, peerUid: ci.callerId || '', peerName: ci.callerName || 'VaultChat user',
@@ -386,21 +428,20 @@ function RootLayout() {
     // arrived, and on every return to the foreground as a fallback.
     const openChatFromTap = () => {
       getInitialCallIntent().then((ci) => {
-        if (ci?.action === 'open_chat' && ci.chatId) {
-          router.push({ pathname: '/chat', params: { id: ci.chatId } } as any);
-        }
+        if (ci?.action === 'open_chat' && ci.chatId) openChat(ci.chatId);
       }).catch(() => {});
     };
     const tapSub = Platform.OS === 'android' ? DeviceEventEmitter.addListener('vc_notification_tap', openChatFromTap) : null;
     const pendingCallSub = AppState.addEventListener('change', (st) => {
       if (st !== 'active') return;
       actOnPendingCall();
+      flushPendingChat();
       if (Platform.OS === 'android') openChatFromTap();
     });
 
     if (Platform.OS !== 'web') {
       cleanupListeners = attachTapHandler(
-        (chatId) => { router.push({ pathname: '/chat', params: { id: chatId } } as any); },
+        (chatId) => openChat(chatId),
         onCallNotification,
       );
     }

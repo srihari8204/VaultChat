@@ -41,7 +41,9 @@ export default function KeyboardAvoid({ style, children, keyboardVerticalOffset,
     );
   }
   return (
-    <View ref={ref} style={[style, pad > 0 ? { paddingBottom: pad } : null]} {...rest}>
+    // collapsable={false}: a layout-only view can be flattened away, and then
+    // there is nothing to measure.
+    <View ref={ref} collapsable={false} style={[style, pad > 0 ? { paddingBottom: pad } : null]} {...rest}>
       {children}
     </View>
   );

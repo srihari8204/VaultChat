@@ -10,10 +10,11 @@ import { friendlyError } from '../lib/friendlyError';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, ScrollView, Alert, ActivityIndicator,
-  Share, Switch, Modal, TextInput, Animated, Vibration, Pressable,
+  Share, Switch, Modal, TextInput, Animated, Vibration, Pressable, Linking,
 } from 'react-native';
 import * as Location from 'expo-location';
 import { Stack, useRouter, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { brandAlpha } from '../constants/theme';
@@ -24,10 +25,10 @@ import {
   removeCircleMember, setGuardian,
 } from '../lib/family/circle';
 import {
-  startPresence, stopPresence, setSharing, subscribeCircle,
+  startPresence, stopPresence, setSharing, subscribeCircle, isSharing, isBackgroundSharing,
   canShareInBackground, type PresenceEvent,
 } from '../lib/family/presence';
-import { requestBackgroundPermission } from '../lib/family/background';
+import { requestBackgroundPermission, stopBackgroundPresence } from '../lib/family/background';
 import { loadAlerts, recordAlert, useUnreadCount } from '../lib/family/alerts';
 import {
   requestCheckin, confirmImOk, startEscalationTicker, stopEscalationTicker,
@@ -38,9 +39,44 @@ import { sendMessage, getMessages, decryptFromChat, ensureChatKnown } from '../l
 import { getCurrentUserAsync } from './(constants)/authService';
 import { navigateTo } from '../lib/nav/openNavigation';
 import { haversine } from '../lib/nav/geo';
+import { getPosition, describeAge } from '../lib/currentPosition';
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const SOS_HOLD_MS = 1500;
+
+// The presence engine (lib/family/presence) is one set of module variables with
+// async start/stop/toggle. Run one of those at a time, in the order asked for:
+// a start still in flight when the screen closed, or a second tap on the switch
+// while the first was working, left a GPS watcher running that nothing stopped,
+// or saved "sharing on" after the user had turned it off. Module scope, so it
+// also holds across leaving the screen and coming straight back.
+let presenceChain: Promise<unknown> = Promise.resolve();
+const PRESENCE_OP_LIMIT_MS = 30_000;
+function presenceOp<T>(fn: () => Promise<T>): Promise<T> {
+  const run = () => new Promise<T>((resolve, reject) => {
+    // A step stuck waiting on GPS must not hold every later step (or the switch) for good.
+    const t = setTimeout(() => reject(new Error('Location is taking too long to respond. Please try again.')), PRESENCE_OP_LIMIT_MS);
+    fn().then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); },
+    );
+  });
+  const next = presenceChain.then(run, run);
+  presenceChain = next.catch(() => {});
+  return next;
+}
+/** The circle the engine was last started for in this session. */
+let engineCircle: string | null = null;
+
+/**
+ * Really stop publishing my location. setSharing(false) alone is not enough: it
+ * does nothing when the engine's own flag is already off, which it always is
+ * after an app restart — while the OS background task carries on regardless.
+ */
+async function stopSharingEverywhere(): Promise<void> {
+  try { await setSharing(false); } catch {}
+  await stopBackgroundPresence();
+}
 const AVATAR_COLORS = ['#4A9FFF', '#EC4899', '#22C55E', '#F59E0B', '#A855F7', '#EF4444', '#14B8A6', '#F97316'];
 const colorFor = (id: string) => AVATAR_COLORS[[...id].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_COLORS.length];
 
@@ -71,6 +107,7 @@ interface Highlight { icon: string; text: string; at: number }
 export default function FamilySpaceScreen() {
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [me, setMe] = useState<{ id: string; name: string } | null>(null);
   const [circles, setCircles] = useState<CircleRef[]>([]);
   const [active, setActive] = useState<CircleRef | null>(null);
@@ -91,6 +128,20 @@ export default function FamilySpaceScreen() {
   const unread = useUnreadCount(active?.id ?? null);
 
   const shareRef = useRef(false);   // the saved "Share my location" switch, readable from effects
+  const [shareBusy, setShareBusy] = useState(false);
+  const toggling = useRef(false);
+  const presenceUp = useRef(false);  // the engine is running for the active circle
+  // toggleShare waiting for one particular (re)start of the engine to finish.
+  const presenceWait = useRef<{ forTry: number; resolve: (ok: boolean) => void } | null>(null);
+  const [presenceTry, setPresenceTry] = useState(0);   // bump to start the engine again after a failure
+  const presenceTryRef = useRef(0);
+  const activeRef = useRef<CircleRef | null>(null);
+  activeRef.current = active;
+  const presencesRef = useRef<Record<string, MemberPresence>>({});
+  presencesRef.current = presences;
+  const alive = useRef(true);
+  const redirected = useRef(false);
+  const toSetup = () => { if (redirected.current) return; redirected.current = true; router.replace('/family-setup' as any); };
   useEffect(() => { loadAlerts(); }, []);
 
   // identity + circle list
@@ -99,7 +150,7 @@ export default function FamilySpaceScreen() {
     setMe(u ? { id: String(u.id), name: u.name || u.email || 'Me' } : null);
     const cs = await listCircles();
     setCircles(cs);
-    if (!cs.length) { router.replace('/family-setup' as any); return; }
+    if (!cs.length) { toSetup(); return; }
     // Read the saved switch BEFORE the circle becomes active: presence starts
     // as soon as it does, and it used to start with sharing off every time.
     const saved = (await getSettings()).sharing;
@@ -110,42 +161,91 @@ export default function FamilySpaceScreen() {
   })(); }, []);
 
   const refreshMembers = () => {
-    if (!active) return;
-    const id = active.id;
-    circleMembers(id).then(setMembers).catch(async (e: any) => {
+    // Through the ref: the focus effect below keeps the first render's closure.
+    const id = activeRef.current?.id;
+    if (!id) return;
+    circleMembers(id).then((ms) => { if (activeRef.current?.id === id) setMembers(ms); }).catch(async (e: any) => {
       // Kicked, or the circle was deleted: the group now 403/404s forever.
       // Forget it locally instead of hammering the server from every focus
       // and highlights poll (seen live: one phone retrying a dead circle
       // every few seconds).
       if (e?.status === 403 || e?.status === 404) {
         await removeCircle(id);
-        await afterCircleGone();
+        await afterCircleGone(id);
       }
     });
   };
-  useEffect(() => { refreshMembers(); }, [active?.id]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { setMembers([]); refreshMembers(); }, [active?.id]);
 
   // presence (broadcast self + receive others) for the active circle
   useEffect(() => {
     if (!active || !me) return;
+    const circleId = active.id;
     let unsub: (() => void) | null = null, cancelled = false;
+    // Only the wait that was started for THIS run: the cleanup of the run before
+    // it also passes through here.
+    const settle = (ok: boolean): boolean => {
+      const w = presenceWait.current;
+      if (!w || w.forTry !== presenceTry) return false;
+      presenceWait.current = null;
+      w.resolve(ok);
+      return true;
+    };
     setPresences({});
-    (async () => {
-      try {
-        await startPresence({ circleIds: [active.id], myId: me.id, myName: me.name, share: shareRef.current, onSelf: (p) => setPresences((prev) => ({ ...prev, [p.userId]: p })) });
-        const u = await subscribeCircle(active.id, me.id, (e: PresenceEvent) => {
-          if (cancelled) return;
-          setPresences((prev) => { const n = { ...prev }; if (e.presence) n[e.userId] = e.presence; else delete n[e.userId]; return n; });
-        });
-        if (cancelled) u(); else unsub = u;
-        // The escalation ladder runs on the requesting guardian's device only,
-        // so it ticks wherever Family Space is open — a cold start settles any
-        // ladder that came due while away (advance() collapses those).
-        if (!cancelled) startEscalationTicker([active.id], me.id);
-      } catch (err: any) { if (!cancelled) Alert.alert('Family Space', friendlyError(err, 'Could not start location.')); }
-    })();
-    return () => { cancelled = true; unsub?.(); stopPresence(); stopEscalationTicker(); };
-  }, [active?.id, me?.id]);
+    presenceOp(async () => {
+      if (cancelled) return;
+      // Moving to another circle: tell the one we were sharing with that it has
+      // stopped, instead of leaving our last position on their map.
+      if (engineCircle && engineCircle !== circleId && isSharing()) await stopSharingEverywhere();
+      engineCircle = circleId;
+      await startPresence({ circleIds: [circleId], myId: me.id, myName: me.name, share: shareRef.current, onSelf: (p) => setPresences((prev) => ({ ...prev, [p.userId]: p })) });
+      if (!cancelled) presenceUp.current = true;
+    }).then(async () => {
+      if (cancelled) return;
+      settle(true);
+      const u = await subscribeCircle(circleId, me.id, (e: PresenceEvent) => {
+        if (cancelled) return;
+        setPresences((prev) => { const n = { ...prev }; if (e.presence) n[e.userId] = e.presence; else delete n[e.userId]; return n; });
+      });
+      if (cancelled) u(); else unsub = u;
+      // The escalation ladder runs on the requesting guardian's device only,
+      // so it ticks wherever Family Space is open — a cold start settles any
+      // ladder that came due while away (advance() collapses those).
+      if (!cancelled) startEscalationTicker([circleId], me.id);
+    }).catch(async (err: any) => {
+      if (cancelled) return;
+      if (settle(false)) return;   // toggleShare is waiting on this start: it undoes and reports it
+      // Show what the engine is really doing, not what was last saved.
+      let on = presenceUp.current && isSharing();
+      if (!presenceUp.current && isSharing()) {
+        // The watcher failed after sharing had been switched on. Only the
+        // background task can still be publishing; if it is not, nothing is.
+        on = await isBackgroundSharing().catch(() => false);
+        if (!on) await presenceOp(stopSharingEverywhere).catch(() => {});
+      }
+      if (cancelled) return;
+      shareRef.current = on;
+      setShare(on);
+      if (presenceUp.current) { Alert.alert('Family Space', friendlyError(err, "Couldn't load your family's locations.")); return; }
+      const denied = await Location.getForegroundPermissionsAsync().then((p) => p.status !== 'granted', () => false);
+      Alert.alert(
+        'Family Space',
+        denied ? 'Location access is off for VaultChat, so your location is not being shared and the map cannot show you.' : friendlyError(err, 'Could not start location.'),
+        denied ? [{ text: 'Not now', style: 'cancel' }, { text: 'Open settings', onPress: () => { Linking.openSettings(); } }] : undefined,
+      );
+    });
+    return () => {
+      cancelled = true;
+      settle(false);
+      unsub?.();
+      stopEscalationTicker();
+      presenceUp.current = false;
+      // Queued behind a start that is still in flight, so that start cannot
+      // finish afterwards and leave its watcher running with nobody to stop it.
+      presenceOp(() => stopPresence()).catch(() => {});
+    };
+  }, [active?.id, me?.id, presenceTry]);
 
   // Presence is NOT stopped when this screen merely loses focus. It used to be,
   // and nothing restarted it: opening a member, Safe Zones or Alerts and coming
@@ -161,7 +261,7 @@ export default function FamilySpaceScreen() {
       const cs = await listCircles();
       if (!live) return;
       setCircles(cs);
-      if (!cs.length) { router.replace('/family-setup' as any); return; }
+      if (!cs.length) { toSetup(); return; }
       // Keep the user on the space they were looking at unless it is gone.
       setActive(prev => (prev && cs.some(c => c.id === prev.id)) ? prev : cs[0]);
     })();
@@ -194,25 +294,69 @@ export default function FamilySpaceScreen() {
     return () => { dead = true; };
   }, [active?.id, bump]);
 
-  const toggleShare = async (v: boolean) => {
-    shareRef.current = v;
-    setShare(v);
+  /**
+   * Turn sharing on or off. Resolves true when sharing really is in the state
+   * asked for; otherwise the switch is back where the engine is and the user
+   * has been told. One at a time: a second tap while the first is still working
+   * is ignored (the switch is disabled meanwhile).
+   */
+  const toggleShare = async (v: boolean, opts: { quiet?: boolean } = {}): Promise<boolean> => {
+    if (toggling.current) return false;
+    toggling.current = true;
+    setShareBusy(true);
+    const show = (on: boolean) => { shareRef.current = on; if (alive.current) setShare(on); };
+    show(v);
     try {
-      await setSharing(v);
+      if (!v) {
+        // Turning off never depends on anything else being ready.
+        await presenceOp(stopSharingEverywhere);
+        await setSettings({ sharing: false });
+        return true;
+      }
+      if (!activeRef.current || !me) throw new Error('');
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.status !== 'granted') {
+        show(false);
+        if (!opts.quiet) {
+          Alert.alert("Couldn't start sharing", 'Location access is off for VaultChat. Your location is not being shared.', [
+            { text: 'Not now', style: 'cancel' },
+            { text: 'Open settings', onPress: () => { Linking.openSettings(); } },
+          ]);
+        }
+        return false;
+      }
+      if (presenceUp.current) {
+        await presenceOp(() => setSharing(true));
+      } else {
+        // The engine never started (location was refused when the screen
+        // opened, say): start it now, with sharing on, and wait for the result.
+        const forTry = presenceTryRef.current + 1;
+        presenceTryRef.current = forTry;
+        const ok = await new Promise<boolean>((resolve) => {
+          presenceWait.current = { forTry, resolve };
+          setPresenceTry(forTry);
+        });
+        if (!ok) throw new Error('');
+      }
+      await setSettings({ sharing: true });
+      if (!opts.quiet) await offerBackground();
+      return true;
     } catch (e) {
-      // The switch must show what is really happening: put it back, and put the
-      // presence module back too (it flips its own flag before doing the work).
-      shareRef.current = !v;
-      setShare(!v);
-      try { await setSharing(!v); } catch {}
-      Alert.alert(
-        v ? "Couldn't start sharing" : "Couldn't stop sharing",
-        friendlyError(e, v ? 'Your location is not being shared. Please try again.' : 'Your location may still be shared. Please try again.'),
-      );
-      return;
+      // The switch must show what is really happening. A failed start is undone
+      // completely, so "off" is true; a failed stop is reported as still on.
+      if (v) await presenceOp(stopSharingEverywhere).catch(() => {});
+      show(!v);
+      if (!opts.quiet) {
+        Alert.alert(
+          v ? "Couldn't start sharing" : "Couldn't stop sharing",
+          friendlyError(e, v ? 'Your location is not being shared. Please try again.' : 'Your location may still be shared. Please try again.'),
+        );
+      }
+      return false;
+    } finally {
+      toggling.current = false;
+      if (alive.current) setShareBusy(false);
     }
-    await setSettings({ sharing: v });
-    if (v) await offerBackground();
   };
 
   /**
@@ -232,7 +376,11 @@ export default function FamilySpaceScreen() {
           { text: 'Not now', style: 'cancel' },
           { text: 'Allow', onPress: async () => {
             const ok = await requestBackgroundPermission();
-            if (ok && active && me) { try { await setSharing(false); await setSharing(true); } catch {} }
+            // Restart sharing so it is handed to the background task — unless
+            // it was switched off while the system dialog was up.
+            if (ok && shareRef.current && presenceUp.current) {
+              presenceOp(async () => { if (!shareRef.current) return; await setSharing(false); await setSharing(true); }).catch(() => {});
+            }
           } },
         ],
       );
@@ -248,7 +396,9 @@ export default function FamilySpaceScreen() {
     }));
   }, [presences, members, me?.id]);
 
-  const myRole = members.find((m) => m.id === me?.id)?.role ?? 'guardian';
+  // Unknown (the member list has not loaded) is not "guardian": that showed
+  // rename / delete to people the server would refuse.
+  const myRole = members.find((m) => m.id === me?.id)?.role ?? 'member';
   const liveCount = useMemo(() => {
     const now = Date.now();
     return Object.values(presences).filter((p) => now - p.ts <= STALE_MS).length;
@@ -274,27 +424,77 @@ export default function FamilySpaceScreen() {
   // ── SOS: hold-to-activate ────────────────────────────────────────────
   const sosProg = useRef(new Animated.Value(0)).current;
   const sosTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sosBusy = useRef(false);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      // A hold in progress must not fire an SOS from a screen that has closed.
+      if (sosTimer.current) { clearTimeout(sosTimer.current); sosTimer.current = null; }
+    };
+  }, []);
   const fireSos = async () => {
+    sosTimer.current = null;
     sosProg.setValue(0);
-    if (!active || !me) return;
+    const circle = activeRef.current;
+    if (!circle || !me || sosBusy.current) return;
+    sosBusy.current = true;
     Vibration.vibrate([0, 400, 150, 400]);
     try {
-      await toggleShare(true);
+      // The alert goes out first and never waits on GPS or on live sharing:
+      // a slow or missing fix used to hold it back indefinitely. Use the fix
+      // the map already has; otherwise give a new one a few seconds.
       let where = '';
-      try { const c = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }); where = ` (${c.coords.latitude.toFixed(5)}, ${c.coords.longitude.toFixed(5)})`; } catch {}
-      await sendMessage(active.id, `🆘 ${me.name} triggered an SOS — please respond${where}`, 'system');
-      await recordAlert({
-        circleId: active.id, kind: 'sos', actorId: me.id, actorName: me.name,
-        text: `${me.name} triggered an SOS`,
-      });
+      const at = (lat: number, lng: number) => `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+      const mine = presencesRef.current[me.id];
+      if (mine && Date.now() - mine.ts <= STALE_MS) {
+        where = ` (${at(mine.pos.lat, mine.pos.lng)})`;
+      } else {
+        try {
+          if ((await Location.getForegroundPermissionsAsync()).status === 'granted') {
+            const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 4000 });
+            if (fix) {
+              const c = fix.location.coords;
+              // An old position is labelled as one, so nobody is sent to where I was.
+              where = fix.stale
+                ? ` (last known location, ${describeAge(fix.ageMs)}: ${at(c.latitude, c.longitude)})`
+                : ` (${at(c.latitude, c.longitude)})`;
+            }
+          }
+        } catch {}
+      }
+      await sendMessage(circle.id, `🆘 ${me.name} triggered an SOS — please respond${where}`, 'system');
+      try {
+        await recordAlert({
+          circleId: circle.id, kind: 'sos', actorId: me.id, actorName: me.name,
+          text: `${me.name} triggered an SOS`,
+        });
+      } catch {}
       setBump((b) => b + 1);
-      Alert.alert('SOS sent', 'Your circle has been alerted and your live location is on.', [
-        { text: 'Also alert trusted contacts', onPress: () => router.push('/emergency-sos' as any) },
-        { text: 'OK' },
+      // Live location next. Say what really happened: the circle is alerted
+      // either way, but may not be able to follow me on the map.
+      const live = (shareRef.current && presenceUp.current && isSharing()) || await toggleShare(true, { quiet: true });
+      if (!alive.current) return;
+      Alert.alert(
+        'SOS sent',
+        live
+          ? 'Your circle has been alerted and your live location is on.'
+          : "Your circle has been alerted, but your live location could not be turned on. Tell them where you are.",
+        [
+          { text: 'Also alert trusted contacts', onPress: () => router.push('/emergency-sos' as any) },
+          { text: 'OK' },
+        ],
+      );
+    } catch (e: any) {
+      if (!alive.current) return;
+      Alert.alert('SOS not sent', `${friendlyError(e, 'Could not send SOS.')}\n\nYour circle has NOT been alerted.`, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Try again', onPress: () => { fireSos(); } },
       ]);
-    } catch (e: any) { Alert.alert('SOS', friendlyError(e, 'Could not send SOS.')); }
+    } finally { sosBusy.current = false; }
   };
   const sosStart = () => {
+    if (sosTimer.current || sosBusy.current) return;
     Vibration.vibrate(30);
     Animated.timing(sosProg, { toValue: 1, duration: SOS_HOLD_MS, useNativeDriver: true }).start();
     sosTimer.current = setTimeout(fireSos, SOS_HOLD_MS);
@@ -375,12 +575,30 @@ export default function FamilySpaceScreen() {
   };
 
   // ── Circle management ────────────────────────────────────────────────
-  const afterCircleGone = async () => {
-    setManage(false);
+  const afterCircleGone = async (goneId: string) => {
+    const wasActive = activeRef.current?.id === goneId;
+    if (wasActive) {
+      setManage(false);
+      // Out of the circle means out of its map: stop publishing to it now,
+      // including the background task, which otherwise keeps running (with its
+      // "sharing your location" notification) for a circle I am no longer in.
+      await presenceOp(stopSharingEverywhere).catch(() => {});
+    }
     const cs = await listCircles();
+    if (!cs.length) {
+      // No circle left to share with. Do not carry "sharing on" over to
+      // whichever circle is created or joined next.
+      shareRef.current = false;
+      await setSettings({ sharing: false }).catch(() => {});
+      if (!alive.current) return;
+      setShare(false);
+      setCircles(cs);
+      toSetup();
+      return;
+    }
+    if (!alive.current) return;
     setCircles(cs);
-    if (!cs.length) { router.replace('/family-setup' as any); return; }
-    setActive(cs[0]);
+    if (wasActive) setActive(cs[0]);
   };
   const doRename = async () => {
     if (!active || !renameTxt.trim() || busy) return;
@@ -399,7 +617,7 @@ export default function FamilySpaceScreen() {
     Alert.alert('Leave circle?', `You will stop sharing and seeing locations in "${active.name}".`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Leave', style: 'destructive', onPress: async () => {
-        try { await leaveCircle(active.id, me.id); await afterCircleGone(); }
+        try { await leaveCircle(active.id, me.id); await afterCircleGone(active.id); }
         catch (e: any) { Alert.alert('Could not leave', friendlyError(e, 'Check your connection and try again. You are still in this circle.')); }
       } },
     ]);
@@ -410,7 +628,7 @@ export default function FamilySpaceScreen() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete circle', style: 'destructive', onPress: async () => {
         setBusy(true);
-        try { await deleteCircle(active.id, me.id); await afterCircleGone(); }
+        try { await deleteCircle(active.id, me.id); await afterCircleGone(active.id); }
         catch (e: any) { Alert.alert('Delete', friendlyError(e, 'Could not delete the circle.')); }
         finally { setBusy(false); }
       } },
@@ -420,7 +638,7 @@ export default function FamilySpaceScreen() {
   if (loading) return <View style={[st.center, { backgroundColor: colors.bg }]}><ActivityIndicator color={colors.primary} /></View>;
 
   const mine = me ? presences[me.id] : undefined;
-  const roster = members.length ? members : (me ? [{ id: me.id, name: 'You', role: 'guardian' as const, avatar: null }] : []);
+  const roster = members.length ? members : (me ? [{ id: me.id, name: 'You', role: 'member' as const, avatar: null }] : []);
   const allGood = liveCount > 0;
   const firstName = (me?.name || 'there').split(/\s+/)[0];
 
@@ -473,7 +691,7 @@ export default function FamilySpaceScreen() {
         <Ionicons name={share ? 'navigate' : 'navigate-outline'} size={18} color={share ? colors.primary : colors.textDim} />
         <Text style={{ color: colors.text, fontWeight: '600' }}>Share my location</Text>
       </View>
-      <Switch value={share} onValueChange={toggleShare} trackColor={{ true: colors.primary }} />
+      <Switch value={share} disabled={shareBusy} onValueChange={(v) => { toggleShare(v); }} trackColor={{ true: colors.primary }} />
     </View>
   );
 
@@ -496,7 +714,7 @@ export default function FamilySpaceScreen() {
               <Ionicons name="contract" size={18} color={colors.text} />
             </TouchableOpacity>
           </View>
-          <View style={[st.sheet, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <View style={[st.sheet, { backgroundColor: colors.card, borderColor: colors.border, paddingBottom: 14 + insets.bottom }]}>
             {shareToggleRow}
             <ScrollView style={{ maxHeight: 190 }} contentContainerStyle={{ paddingBottom: 6 }}>
               {roster.map(memberRow)}
@@ -528,7 +746,7 @@ export default function FamilySpaceScreen() {
 
           {/* status card */}
           <View style={[st.status, { backgroundColor: colors.card, borderColor: colors.border }]}>
-            <View style={[st.statusIcon, { backgroundColor: (allGood ? colors.success : colors.textFaint) + '22' }]}>
+            <View style={[st.statusIcon, { backgroundColor: allGood ? colors.success + '22' : colors.surface }]}>
               <Ionicons name={allGood ? 'shield-checkmark' : 'shield-outline'} size={20} color={allGood ? colors.success : colors.textDim} />
             </View>
             <View style={{ flex: 1 }}>
@@ -618,7 +836,7 @@ export default function FamilySpaceScreen() {
               </View>
             </>
           )}
-          <View style={{ height: 24 }} />
+          <View style={{ height: 24 + insets.bottom }} />
         </ScrollView>
       )}
 
@@ -626,7 +844,7 @@ export default function FamilySpaceScreen() {
       <Modal visible={checkin} transparent animationType="slide" onRequestClose={() => setCheckin(false)}>
         <KeyboardAvoid style={st.modalWrap}>
           <Pressable style={{ flex: 1 }} onPress={() => setCheckin(false)} />
-          <View style={[st.modal, { backgroundColor: colors.surfaceSolid, borderColor: colors.border }]}>
+          <View style={[st.modal, { backgroundColor: colors.surfaceSolid, borderColor: colors.border, paddingBottom: 28 + insets.bottom }]}>
             <Text style={[st.modalTitle, { color: colors.text }]}>Let your family know</Text>
             <View style={st.checkGrid}>
               {CHECKINS.map((c) => (
@@ -654,7 +872,7 @@ export default function FamilySpaceScreen() {
       <Modal visible={manage} transparent animationType="slide" onRequestClose={() => setManage(false)}>
         <KeyboardAvoid style={st.modalWrap}>
           <Pressable style={{ flex: 1 }} onPress={() => setManage(false)} />
-          <View style={[st.modal, { backgroundColor: colors.surfaceSolid, borderColor: colors.border }]}>
+          <View style={[st.modal, { backgroundColor: colors.surfaceSolid, borderColor: colors.border, paddingBottom: 28 + insets.bottom }]}>
             <Text style={[st.modalTitle, { color: colors.text }]}>{active?.name}</Text>
 
             {myRole === 'guardian' && (
@@ -680,9 +898,6 @@ export default function FamilySpaceScreen() {
             </TouchableOpacity>
             <TouchableOpacity onPress={() => { setManage(false); active && router.push({ pathname: '/chat', params: { id: active.id } } as any); }} style={[st.mRow, { borderColor: colors.border }]}>
               <Ionicons name="chatbubbles" size={19} color={colors.primary} /><Text style={[st.mTxt, { color: colors.text }]}>Open circle chat</Text>
-            </TouchableOpacity>
-            <TouchableOpacity onPress={() => { setManage(false); router.push('/family-setup' as any); }} style={[st.mRow, { borderColor: colors.border }]}>
-              <Ionicons name="key" size={19} color={colors.primary} /><Text style={[st.mTxt, { color: colors.text }]}>Create or join another circle</Text>
             </TouchableOpacity>
             <TouchableOpacity onPress={() => { setManage(false); router.push('/emergency-sos' as any); }} style={[st.mRow, { borderColor: colors.border }]}>
               <Ionicons name="medkit" size={19} color={colors.danger} /><Text style={[st.mTxt, { color: colors.text }]}>Emergency SOS (trusted contacts)</Text>

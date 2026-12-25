@@ -29,6 +29,7 @@ import { getCachedMessages } from '../lib/localDb';
 import { thumbDataUri } from '../lib/thumbnails';
 import { unwrapPreview } from '../lib/linkPreview';
 import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { readCache, writeCache } from '../lib/localCache';
 
 const { width: SW } = Dimensions.get('window');
@@ -96,6 +97,9 @@ export default function MediaGalleryScreen() {
   const [files, setFiles] = useState<Message[]>([]);
   const [links, setLinks] = useState<LinkItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);   // the history could not be fetched
+  const [retrying, setRetrying] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [viewer, setViewer] = useState<Message | null>(null); // photo being viewed full-screen
   const [meId, setMeId] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);   // video / file being opened
@@ -104,12 +108,15 @@ export default function MediaGalleryScreen() {
     let active = true;
     // Cache key includes the chat id so different chats' galleries don't collide.
     const cacheKey = 'media-gallery:' + cid;
-    let painted = false;
+
+    // Never listed: view-once media, and disappearing media whose time is up.
+    const listable = (m: Message) =>
+      !m.meta?.viewOnce && !(m.expiresAt && Date.parse(m.expiresAt) <= Date.now());
 
     // Links live inside the message text, which the server only holds as
     // ciphertext. They are read from the chat's local message store instead —
-    // the text this device has already decrypted (kept encrypted at rest; the
-    // same store in-chat search reads) — so nothing is decrypted from here.
+    // the text this device has already decrypted (the same store the chat and
+    // in-chat search read) — so nothing is decrypted or cached from here.
     const loadLinks = async () => {
       const local = await getCachedMessages(cid, 1000).catch(() => [] as Message[]);
       const lk: LinkItem[] = [];
@@ -117,7 +124,10 @@ export default function MediaGalleryScreen() {
         if (m.type !== 'text' || !m.content || looksEncrypted(m.content)) continue;
         if (m.expiresAt && Date.parse(m.expiresAt) <= Date.now()) continue;   // disappearing message, already gone
         const found = unwrapPreview(m.content).text.match(/https?:\/\/[^\s]+/gi);
-        if (found) for (const u of found) lk.push({ id: m.id, url: u, createdAt: m.createdAt });
+        if (found) for (const raw of found) {
+          const u = raw.replace(/[.,;:!?'"]+$/, '');   // sentence punctuation is not part of the link
+          if (u.length > 8) lk.push({ id: m.id, url: u, createdAt: m.createdAt });
+        }
       }
       if (active) setLinks(lk);
     };
@@ -129,19 +139,18 @@ export default function MediaGalleryScreen() {
       if (cid) {
         const cached = await readCache<GalleryCache>(cacheKey);
         if (active && cached) {
-          // A cache written before view-once media was excluded can still hold it.
-          const keep = (m: Message) => !m.meta?.viewOnce;
-          setPhotos(cached.photos.filter(keep)); setVideos(cached.videos.filter(keep));
-          setFiles(cached.files);
+          // A cache written before view-once media was excluded can still hold
+          // it, and a cached disappearing message may have run out since.
+          const bucket = (v: unknown) => (Array.isArray(v) ? (v as Message[]).filter(listable) : []);
+          setPhotos(bucket(cached.photos)); setVideos(bucket(cached.videos)); setFiles(bucket(cached.files));
           setLoading(false);
-          painted = true;
         }
       }
 
       try {
         const [tok, me] = await Promise.all([getAccessToken(), getCachedUser().catch(() => null)]);
         if (active) { setAuthHeader(tok ? `Bearer ${tok}` : null); setMeId(me?.id ?? null); }
-        if (!cid) { setLoading(false); return; }
+        if (!cid) return;
 
         // Remember the chat's direct peer so encrypted media content can be
         // decrypted (to recover per-file keys) — same as the chat screen does.
@@ -162,21 +171,26 @@ export default function MediaGalleryScreen() {
           if (m.deletedAt) continue;
           // View-once media may only be shown by the chat bubble's protected
           // viewer (fetching it here would also burn the recipient's one view).
-          if (m.meta?.viewOnce) continue;
+          if (!listable(m)) continue;
           if (m.type === 'image' && m.meta?.attachmentId) ph.push(m);
           else if (m.type === 'video' && m.meta?.attachmentId) vd.push(m);
           else if (m.type === 'file' && m.meta?.attachmentId) fl.push(m);
         }
         setPhotos(ph); setVideos(vd); setFiles(fl);
+        setLoadError(null);
         writeCache<GalleryCache>(cacheKey, { photos: ph, videos: vd, files: fl });
-      } catch {
-        // Keep painted cache on error; only "empty" when there was nothing cached.
+      } catch (e) {
+        // Whatever was painted from the cache stays; the render says the list
+        // may be out of date, or that it could not be loaded at all.
+        if (active) setLoadError(e ?? new Error('load failed'));
       } finally {
-        if (active && !painted) setLoading(false);
+        if (active) { setLoading(false); setRetrying(false); }
       }
     })();
     return () => { active = false; };
-  }, [cid]);
+  }, [cid, reloadKey]);
+
+  const retry = useCallback(() => { setRetrying(true); setReloadKey(k => k + 1); }, []);
 
   const fmtDate = useCallback((iso: string) => { try { return new Date(iso).toLocaleDateString(); } catch { return ''; } }, []);
 
@@ -324,6 +338,8 @@ export default function MediaGalleryScreen() {
     { id: 'links', label: 'Links', count: links.length },
   ];
 
+  const shownCount = tab === 'photos' ? photos.length : tab === 'videos' ? videos.length : tab === 'files' ? files.length : links.length;
+
   // Locked / hidden chats are unlocked on the chat screen, not here.
   const accessBlocked = useChatAccessGuard(cid);
   if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
@@ -349,8 +365,17 @@ export default function MediaGalleryScreen() {
         ))}
       </View>
 
+      {/* Links come from this device's own store, so a failed fetch only
+          concerns the three media tabs. */}
+      {!loading && loadError != null && tab !== 'links' && shownCount > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh. Showing what was saved on this device." onRetry={retry} retrying={retrying} />
+      )}
+
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 40 }} />
+      ) : loadError != null && tab !== 'links' && shownCount === 0 ? (
+        // A failed load is not "No photos shared yet".
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load this chat's media." onRetry={retry} retrying={retrying} />
       ) : tab === 'photos' ? (
         <FlatList data={photos} numColumns={3} keyExtractor={m => String(m.id)} renderItem={renderPhoto}
           contentContainerStyle={{ padding: 8 }} ListEmptyComponent={<Empty label="No photos shared yet" />} />

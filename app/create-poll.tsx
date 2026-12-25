@@ -7,7 +7,7 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useState , useMemo} from 'react';
+import { useCallback, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -19,10 +19,12 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { createPoll } from '../lib/chatService';
 import { friendlyError } from '../lib/friendlyError';
+import { useKeyboardInset } from '../lib/useKeyboardInset';
 
 const MIN_OPTIONS = 2;
 // The server rejects a poll with more than 10 options.
@@ -34,15 +36,20 @@ function useS() {
 }
 
 export default function CreatePollScreen() {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   const S = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { pad: bottomPad } = useKeyboardInset();
   const { chatId, peerName } = useLocalSearchParams<{ chatId?: string; peerName?: string }>();
 
   const [question,      setQuestion]      = useState('');
   const [options,       setOptions]       = useState<string[]>(['', '']);
   const [allowMultiple, setAllowMultiple] = useState(false);
   const [posting,       setPosting]       = useState(false);
+  // `posting` only disables the button on the next render; a fast second tap
+  // got through and posted the poll twice.
+  const postingRef = useRef(false);
 
   const updateOption = useCallback((i: number, value: string) => {
     setOptions(prev => prev.map((o, idx) => idx === i ? value : o));
@@ -57,6 +64,7 @@ export default function CreatePollScreen() {
   }, []);
 
   const submit = useCallback(async () => {
+    if (postingRef.current) return;
     if (!chatId) { Alert.alert('Missing chat', 'Open this from a chat.'); return; }
     const q = question.trim();
     if (!q) { Alert.alert('Question required', 'Type the poll question first.'); return; }
@@ -68,6 +76,14 @@ export default function CreatePollScreen() {
       return;
     }
 
+    // Votes are counted per option position, so two options with the same
+    // text would split one answer's votes with nothing to tell them apart.
+    if (new Set(cleaned.map(o => o.toLowerCase())).size !== cleaned.length) {
+      Alert.alert('Duplicate options', 'Two options are the same. Change or remove one.');
+      return;
+    }
+
+    postingRef.current = true;
     setPosting(true);
     try {
       await createPoll(chatId, q, cleaned, allowMultiple);
@@ -75,13 +91,16 @@ export default function CreatePollScreen() {
     } catch (e: any) {
       Alert.alert('Could not send poll', friendlyError(e, 'Couldn’t send this poll.'));
     } finally {
+      postingRef.current = false;
       setPosting(false);
     }
   }, [chatId, question, options, allowMultiple, router]);
 
+  const offTrack = scheme === 'dark' ? 'rgba(255,255,255,0.28)' : 'rgba(10,10,15,0.22)';
+
   return (
     <View style={S.screen}>
-      <View style={S.header}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -99,7 +118,13 @@ export default function CreatePollScreen() {
         </TouchableOpacity>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }}>
+      {/* bottomPad: the window is not resized for the keyboard (edge-to-edge),
+          so the lower options and the toggle sat underneath it. */}
+      <ScrollView
+        style={{ marginBottom: bottomPad }}
+        contentContainerStyle={{ padding: 16, paddingBottom: 60 }}
+        keyboardShouldPersistTaps="handled"
+      >
         <Text style={S.label}>QUESTION</Text>
         <TextInput
           style={S.questionInput}
@@ -152,8 +177,11 @@ export default function CreatePollScreen() {
           <Switch
             value={allowMultiple}
             onValueChange={setAllowMultiple}
-            trackColor={{ true: colors.primary, false: colors.border }}
-            thumbColor={colors.card}
+            // The off state was a card-coloured thumb on a border-coloured
+            // track: near-black on near-black in the dark theme.
+            trackColor={{ true: colors.primary, false: offTrack }}
+            ios_backgroundColor={offTrack}
+            thumbColor="#FFFFFF"
           />
         </View>
       </ScrollView>
@@ -165,7 +193,7 @@ export default function CreatePollScreen() {
 const makeStyles = (c: Palette) => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.bg },
 
-  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
+  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
   backBtn:       { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },

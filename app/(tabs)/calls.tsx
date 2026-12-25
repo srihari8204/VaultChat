@@ -6,9 +6,10 @@
 // red), audio/video kind, time + duration. Tap = redial; long-press = menu;
 // the info button opens a call detail. A FAB starts a new call.
 
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { FlatList, StyleSheet, Text, TouchableOpacity, View, Alert, Modal, Pressable, ScrollView } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
@@ -16,6 +17,7 @@ import { Avatar } from '../../components/ui';
 import { getCallLog, clearCallLog, removeCallLog, callLogKey, getHiddenServerCalls, hideServerCalls, type CallLogEntry } from '../../lib/callLog';
 import { listChats, attachmentUrl } from '../../lib/chatService';
 import { getAccessToken, getCachedUser } from '../../lib/api';
+import { drainNativeCallLog } from '../../lib/CallService';
 import { fetchCallHistory } from '../../lib/callSession';
 import { mergeCallHistory, type CallHistoryEntry } from '../../lib/callHistory';
 
@@ -57,6 +59,7 @@ export default function CallsScreen() {
   const { colors } = useTheme();
   const S = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [log, setLog] = useState<CallHistoryEntry[]>([]);
   const [photos, setPhotos] = useState<Map<string, string>>(new Map());
   const [authHeader, setAuthHeader] = useState<string | null>(null);
@@ -69,6 +72,9 @@ export default function CallsScreen() {
     // request — and on an offline device or an unmigrated server, this is the
     // whole story and nothing below changes what's on screen.
     getCallLog().then(l => { if (alive) setLog(l); });
+    // Calls that rang while the app was closed (missed, or declined from the
+    // notification) are held by the native side until now.
+    drainNativeCallLog().then(n => { if (n && alive) getCallLog().then(l => { if (alive) setLog(l); }); });
 
     Promise.all([listChats(), getAccessToken(), getCachedUser(), fetchCallHistory(), getHiddenServerCalls()])
       .then(([chats, tok, me, server, hidden]) => {
@@ -114,9 +120,13 @@ export default function CallsScreen() {
 
   // Redial. A group call can't be redialled 1:1 — it goes back to the group call
   // hub for that chat, which loads the current member list and rings it.
+  const lastCallAt = useRef(0);
   const call = useCallback((
     g: { chatId?: string; peerUid: string; peerName: string; group?: boolean }, kind: 'audio' | 'video',
   ) => {
+    // A double tap opened two call screens and rang the person twice.
+    if (Date.now() - lastCallAt.current < 1000) return;
+    lastCallAt.current = Date.now();
     if (g.group) {
       router.push({
         pathname: '/group-calls' as any,
@@ -138,16 +148,16 @@ export default function CallsScreen() {
     setLog(prev => prev.filter(e => !g.entries.some(x => x.id === e.id)));
   }, []);
 
+  // Three buttons at most: Android shows no more than that, and with five the
+  // last two — "Remove from log" and "Cancel" — were the ones dropped. Voice and
+  // video are a tap on the row, or in Call info.
   const onLongPress = useCallback((g: CallGroup) => {
-    const latest = g.entries[0];
     Alert.alert(g.peerName, undefined, [
-      { text: 'Voice call', onPress: () => call({ chatId: latest.chatId, peerUid: g.peerUid, peerName: g.peerName, group: g.group }, 'audio') },
-      { text: 'Video call', onPress: () => call({ chatId: latest.chatId, peerUid: g.peerUid, peerName: g.peerName, group: g.group }, 'video') },
       { text: 'Call info', onPress: () => setInfoGroup(g) },
-      { text: 'Remove from log', style: 'destructive', onPress: () => removeGroup(g) },
       { text: 'Cancel', style: 'cancel' },
+      { text: 'Remove from log', style: 'destructive', onPress: () => removeGroup(g) },
     ]);
-  }, [call, removeGroup]);
+  }, [removeGroup]);
 
   const confirmClear = useCallback(() => {
     Alert.alert('Clear call log?', 'This removes all call history from this device.', [
@@ -228,7 +238,7 @@ export default function CallsScreen() {
           data={groups}
           keyExtractor={g => g.entries[0].id}
           renderItem={renderItem}
-          contentContainerStyle={{ paddingVertical: 6 }}
+          contentContainerStyle={{ paddingTop: 6, paddingBottom: 96 }}
           ListHeaderComponent={<Text style={S.sectionLabel}>RECENT</Text>}
           ItemSeparatorComponent={() => <View style={S.sep} />}
         />
@@ -241,7 +251,7 @@ export default function CallsScreen() {
       {/* Call info — every call with this person */}
       <Modal visible={infoGroup != null} transparent animationType="slide" onRequestClose={() => setInfoGroup(null)}>
         <Pressable style={S.infoBackdrop} onPress={() => setInfoGroup(null)}>
-          <Pressable style={S.infoSheet} onPress={() => {}}>
+          <Pressable style={[S.infoSheet, { paddingBottom: Math.max(28, insets.bottom + 16) }]} onPress={() => {}}>
             <View style={S.grip} />
             {infoGroup && (
               <>
@@ -298,7 +308,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   fab:     { position: 'absolute', right: 20, bottom: 28, width: 56, height: 56, borderRadius: 28, backgroundColor: c.primary, alignItems: 'center', justifyContent: 'center', shadowColor: c.primary, shadowOpacity: 0.4, shadowRadius: 8, shadowOffset: { width: 0, height: 4 }, elevation: 6 },
 
   infoBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.5)', justifyContent: 'flex-end' },
-  infoSheet:    { backgroundColor: c.surfaceSolid, borderTopLeftRadius: 20, borderTopRightRadius: 20, paddingHorizontal: 18, paddingTop: 8, paddingBottom: 28 },
+  infoSheet:    { backgroundColor: c.surfaceSolid, borderTopLeftRadius: 20, borderTopRightRadius: 20, paddingHorizontal: 18, paddingTop: 8 },
   grip:         { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, backgroundColor: c.border, marginBottom: 12 },
   infoHead:     { flexDirection: 'row', alignItems: 'center', gap: 14, marginBottom: 14 },
   infoName:     { color: c.text, fontSize: 18, fontWeight: '700', flex: 1 },

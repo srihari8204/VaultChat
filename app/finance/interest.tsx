@@ -3,13 +3,12 @@
 
 import React, { useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
-import { FIN } from '../../constants/financeTheme';
-import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine } from '../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDate, num } from '../../utils/financeFormat';
 import { round2, formatINR, type InterestType } from '../../utils/interest';
 import { periodRateToAnnualPct, type LedgerPeriod } from '../../utils/finance';
-import { interestFor } from '../../components/finance/calc';
+import { daysBetween, interestFor } from '../../components/finance/calc';
 import { insertInterest } from '../../db/interestHistory';
 import { sharePdf, pdfDocument, kvTable } from '../../utils/financeIO';
 import { useDatePicker } from '../../components/ui/DatePicker';
@@ -18,6 +17,7 @@ import { friendlyError } from '../../lib/friendlyError';
 import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 export default function InterestCalc() {
   const me = useMe();
+  const { FIN, s } = useFinStyles(makeStyles);
   const [type, setType] = useState<InterestType>('simple');
   const [principal, setPrincipal] = useState('');
   const [rateMode, setRateMode] = useState<'percent' | 'rupees'>('percent');
@@ -27,9 +27,12 @@ export default function InterestCalc() {
   const [from, setFrom] = useState<number | null>(null);
   const [to, setTo] = useState<number>(Date.now());
   const [durY, setDurY] = useState(''); const [durM, setDurM] = useState(''); const [durD, setDurD] = useState('');
-  const [res, setRes] = useState<{ interest: number; total: number; years: number } | null>(null);
+  // The result keeps the inputs it was worked out from, so the figures and the
+  // PDF still belong together after a field is edited without recalculating.
+  const [res, setRes] = useState<{ interest: number; total: number; years: number; days: number | null; type: InterestType; principal: number; rate: string } | null>(null);
   const picker = useDatePicker();
   const lastSaved = useRef('');
+  const sharing = useRef(false);
 
   const pick = (which: 'from' | 'to') => {
     picker.open({
@@ -44,17 +47,20 @@ export default function InterestCalc() {
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
     if (!(R > 0)) return Alert.alert('Rate', 'Enter a rate greater than 0.');
     let years: number;
+    let days: number | null = null;
     if (timeMode === 'dates') {
       if (!from) return Alert.alert('From date', 'Pick a start date.');
-      if (to <= from) return Alert.alert('Dates', 'End date must be after start date.');
-      years = (to - from) / 31536000000;
+      // whole days on a 365-day year, the same count the Ledger Book uses
+      days = daysBetween(from, to);
+      if (!(days > 0)) return Alert.alert('Dates', 'End date must be after start date.');
+      years = days / 365;
     } else {
       years = (num(durY) || 0) + (num(durM) || 0) / 12 + (num(durD) || 0) / 365;
       if (!(years > 0)) return Alert.alert('Duration', 'Enter a duration greater than 0.');
     }
     const annual = periodRateToAnnualPct(R, rateMode, period);
     const r = interestFor(type, P, annual, years);
-    const out = { interest: round2(r.interest), total: round2(r.total), years };
+    const out = { interest: round2(r.interest), total: round2(r.total), years, days, type, principal: P, rate: `${R}${rateMode === 'rupees' ? '₹ per ₹100' : '%'} ${period}` };
     setRes(out);
     // A double-tap (or Calculate again on the same inputs) must not add a second history row.
     const sig = [type, P, R, rateMode, period, years].join('|');
@@ -68,17 +74,22 @@ export default function InterestCalc() {
 
   const onClear = () => { setPrincipal(''); setRate(''); setFrom(null); setTo(Date.now()); setDurY(''); setDurM(''); setDurD(''); setRes(null); };
 
+  const duration = res ? (res.days != null ? `${res.days} day${res.days === 1 ? '' : 's'} (${res.years.toFixed(2)} years)` : `${res.years.toFixed(2)} years`) : '';
+
   const onShare = async () => {
-    if (!res) return;
+    if (!res || sharing.current) return;   // a second tap would open a second share sheet
+    sharing.current = true;
     const html = pdfDocument('Interest Calculation', kvTable([
-      { k: 'Interest type', v: type === 'simple' ? 'Simple' : 'Compound' },
-      { k: 'Principal', v: formatINR(num(principal)) },
-      { k: 'Rate', v: `${rate}${rateMode === 'rupees' ? '₹ per ₹100' : '%'} ${period}` },
-      { k: 'Duration', v: `${res.years.toFixed(2)} years` },
+      { k: 'Interest type', v: res.type === 'simple' ? 'Simple' : 'Compound (yearly)' },
+      { k: 'Principal', v: formatINR(res.principal) },
+      { k: 'Rate', v: res.rate },
+      { k: 'Duration', v: duration },
       { k: 'Interest', v: formatINR(res.interest) },
       { k: 'Total payable', v: formatINR(res.total), tot: true },
     ]));
-    try { await sharePdf(html, 'interest'); } catch (e) { Alert.alert('Share failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
+    try { await sharePdf(html, 'interest'); }
+    catch (e) { Alert.alert('Share failed', friendlyError(e, "Couldn't create the PDF. Please try again.")); }
+    finally { sharing.current = false; }
   };
 
   const monthly = res ? round2(res.interest / (res.years * 12 || 1)) : 0;
@@ -92,7 +103,7 @@ export default function InterestCalc() {
           <Label>Interest Type</Label>
           <View style={s.radioRow}>
             <Radio label="Simple" active={type === 'simple'} onPress={() => setType('simple')} />
-            <Radio label="Compound" active={type === 'compound'} onPress={() => setType('compound')} />
+            <Radio label="Compound (yearly)" active={type === 'compound'} onPress={() => setType('compound')} />
           </View>
 
           <Label>Principal Amount</Label>
@@ -145,7 +156,7 @@ export default function InterestCalc() {
                 <RowLine k="Interest" v={formatINR(res.interest)} bold />
                 <RowLine k="Monthly interest" v={formatINR(monthly)} />
                 <RowLine k="Daily interest" v={formatINR(daily)} />
-                <RowLine k="Duration" v={`${res.years.toFixed(2)} years`} />
+                <RowLine k="Duration" v={duration} />
               </Card>
               <View style={s.btnRow}>
                 <Btn label="Share PDF" kind="ghost" icon="share-outline" onPress={onShare} wide />
@@ -160,7 +171,7 @@ export default function InterestCalc() {
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16, paddingBottom: 40 },
   radioRow: { flexDirection: 'row', gap: 28, marginTop: 4 },

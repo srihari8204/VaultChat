@@ -3,18 +3,21 @@
 
 import { BRAND_ACCENT } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, StatusBar,
-  ActivityIndicator, Dimensions, ScrollView, Animated,
-  PanResponder, Alert, Share,
+  ActivityIndicator, ScrollView, Animated,
+  PanResponder, Alert, Platform,
 } from 'react-native';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Video, Audio, ResizeMode, type AVPlaybackStatusSuccess } from 'expo-av';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import * as MediaLibrary from 'expo-media-library';
 import { getMedia, copyToCache } from '../lib/mediaStore';
+import { getMediaKey } from '../lib/mediaKeyStore';
+import { decryptMediaFile, decryptMediaB64 } from '../lib/mediaCrypto';
 import { friendlyError } from '../lib/friendlyError';
 import { getAccessToken } from '../lib/api';
 import { attachmentUrl, markAttachmentViewed, reportScreenshotCaptured } from '../lib/chatService';
@@ -27,7 +30,6 @@ import { onScreenshot } from '../lib/screenGuard';
 // are absent until the first status callback lands.
 type PlaybackState = Partial<AVPlaybackStatusSuccess>;
 
-const { width: SW, height: SH } = Dimensions.get('window');
 const C = { bg: '#000', accent: '#4A9FFF', green: BRAND_ACCENT };
 
 const getFileType = (name) => {
@@ -44,6 +46,32 @@ const formatSize = (b) => { if (!b) return ''; if (b<1024) return b+' B'; if (b<
 const formatDur = (ms) => { if (!ms) return '0:00'; const s=Math.floor(ms/1000); return Math.floor(s/60)+':'+(s%60<10?'0':'')+(s%60); };
 // Extension of a file name or URI ('' when it has none).
 const extOf = (p) => (/\.([A-Za-z0-9]{1,5})$/.exec((p || '').split(/[?#]/)[0]) || [])[1]?.toLowerCase() || '';
+const isRemote = (u: string) => /^https?:\/\//i.test(u);
+const baseName = (u: string) => (u.split(/[?#]/)[0].split('/').pop() || 'media').replace(/[^\w.-]/g, '_');
+
+// iOS picks a decoder from the file extension and will not play a file that has
+// none — and the decrypt cache writes plain `dec_<id>`. Hand the player a copy
+// named for its type (an APFS clone, so the bytes are not duplicated) and remove
+// it when the viewer closes. Android reads the container itself and needs none.
+function useTypedCopy(fileUri: string, ext: string, enabled: boolean): string {
+  const [typed, setTyped] = useState('');
+  useEffect(() => {
+    if (!enabled || !fileUri) return;
+    let cancel = false;
+    const dest = FileSystem.cacheDirectory + 'vv_' + baseName(fileUri) + '.' + ext;
+    const drop = () => FileSystem.deleteAsync(dest, { idempotent: true }).catch(() => {});
+    (async () => {
+      try {
+        await FileSystem.deleteAsync(dest, { idempotent: true });
+        await FileSystem.copyAsync({ from: fileUri, to: dest });
+        if (cancel) drop(); else setTyped(dest);
+      } catch { if (!cancel) setTyped(fileUri); }   // let the player try the original
+    })();
+    return () => { cancel = true; drop(); };
+  }, [fileUri, ext, enabled]);
+  return enabled ? typed : fileUri;
+}
+const needsTypedCopy = (fileUri: string) => Platform.OS === 'ios' && !!fileUri && !isRemote(fileUri) && !extOf(fileUri);
 
 // The viewers below sit at module level on purpose. Declared inside
 // MediaViewerScreen they were a brand-new component type on every render, so
@@ -77,31 +105,38 @@ function ImageViewer({ fileUri, headers, setLoading, setError, onViewed }: {
 }
 
 // VIDEO — streams while loading
-function VideoPlayer({ fileUri, setLoading, setError, onViewed }: {
-  fileUri: string; setLoading: (v: boolean) => void; setError: (m: string) => void; onViewed: () => void;
+function VideoPlayer({ fileUri, ext, setLoading, setError, onViewed }: {
+  fileUri: string; ext: string; setLoading: (v: boolean) => void; setError: (m: string) => void; onViewed: () => void;
 }) {
+  const insets = useSafeAreaInsets();
   const videoRef = useRef(null);
   const [st, setSt] = useState<PlaybackState>({});
   const [ctrl, setCtrl] = useState(true);
   const [shouldPlay, setShouldPlay] = useState(true);
-  useEffect(() => { setLoading(false); }, [setLoading]);
+  const playUri = useTypedCopy(fileUri, ext, needsTypedCopy(fileUri));
+  // The screen's spinner covers the typed copy being made; after that the
+  // player shows its own buffering state.
+  useEffect(() => { if (playUri) setLoading(false); }, [playUri, setLoading]);
+  if (!playUri) return null;
   return (
     <TouchableOpacity style={s.full} activeOpacity={1} onPress={() => setCtrl(!ctrl)}>
-      <Video ref={videoRef} source={{ uri: fileUri }} style={s.fullVid} resizeMode={ResizeMode.CONTAIN}
+      <Video ref={videoRef} source={{ uri: playUri }} style={s.fullVid} resizeMode={ResizeMode.CONTAIN}
         shouldPlay={shouldPlay} isLooping={false} useNativeControls={false} progressUpdateIntervalMillis={250}
         onPlaybackStatusUpdate={(status) => { if (!status.isLoaded) return; setSt(status); if (status.didJustFinish) setShouldPlay(false); }}
         onLoad={() => { setLoading(false); onViewed(); }} onError={() => { setError('Failed to load video'); setLoading(false); }} />
       {st.isBuffering && !st.isPlaying && <View style={s.bufOverlay}><ActivityIndicator color={C.accent} size="large" /><Text style={s.bufTxt}>Streaming...</Text></View>}
       {ctrl && (
-        <View style={s.vidCtrl}>
+        <View style={[s.vidCtrl, { paddingBottom: 16 + insets.bottom }]}>
           <TouchableOpacity style={s.playBtn} onPress={async () => {
             const v = videoRef.current; if (!v) return;
-            if (st.isPlaying) { await v.pauseAsync(); setShouldPlay(false); }
-            else {
-              // Replay from the start if it had reached the end.
-              if (st.didJustFinish || (st.durationMillis && st.positionMillis >= st.durationMillis)) { await v.setPositionAsync(0); }
-              await v.playAsync(); setShouldPlay(true);
-            }
+            try {
+              if (st.isPlaying) { await v.pauseAsync(); setShouldPlay(false); }
+              else {
+                // Replay from the start if it had reached the end.
+                if (st.didJustFinish || (st.durationMillis && st.positionMillis >= st.durationMillis)) { await v.setPositionAsync(0); }
+                await v.playAsync(); setShouldPlay(true);
+              }
+            } catch { /* the player was torn down mid-tap */ }
           }}>
             <Ionicons name={st.isPlaying ? 'pause' : 'play'} size={40} color="#fff" />
           </TouchableOpacity>
@@ -120,9 +155,14 @@ function VideoPlayer({ fileUri, setLoading, setError, onViewed }: {
 }
 
 // AUDIO
-function AudioPlayer({ fileUri, fileName, fileSize, setLoading }: {
-  fileUri: string; fileName: string; fileSize: number; setLoading: (v: boolean) => void;
+function AudioPlayer({ fileUri, ext, fileName, fileSize, setLoading }: {
+  fileUri: string; ext: string; fileName: string; fileSize: number; setLoading: (v: boolean) => void;
 }) {
+  const typed = needsTypedCopy(fileUri);
+  const playUri = useTypedCopy(fileUri, ext, typed);
+  // Drawn once: random heights picked during render made the bars jump on every
+  // progress tick (five times a second).
+  const bars = useMemo(() => Array.from({ length: 40 }, () => 8 + Math.random() * 28), []);
   const soundRef = useRef(null);
   const [ast, setAst] = useState<PlaybackState>({});
   // A failed load used to reject unhandled and leave the screen's spinner up
@@ -130,21 +170,32 @@ function AudioPlayer({ fileUri, fileName, fileSize, setLoading }: {
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
+    if (!playUri) return;   // the typed copy is still being made
     let cancel = false;
     setFailed(false);
     setLoading(true);
     (async () => {
       try {
         await Audio.setAudioModeAsync({ playsInSilentModeIOS: true });
-        const { sound } = await Audio.Sound.createAsync({ uri: fileUri }, { shouldPlay: false, progressUpdateIntervalMillis: 200 }, (st) => { if (st.isLoaded) setAst(st); });
+        const { sound } = await Audio.Sound.createAsync({ uri: playUri }, { shouldPlay: false, progressUpdateIntervalMillis: 200 }, (st) => { if (st.isLoaded) setAst(st); });
         if (cancel) { sound.unloadAsync().catch(() => {}); return; }
         soundRef.current = sound;
       } catch { if (!cancel) setFailed(true); }
       if (!cancel) setLoading(false);
     })();
     return () => { cancel = true; soundRef.current?.unloadAsync().catch(() => {}); soundRef.current = null; };
-  }, [fileUri, attempt, setLoading]);
+  }, [playUri, attempt, setLoading]);
   const prog = (ast.positionMillis||0) / (ast.durationMillis||1);
+  const seek = async (to: number) => { try { await soundRef.current?.setPositionAsync(to * (ast.durationMillis || 0)); } catch {} };
+  const toggle = async () => {
+    const snd = soundRef.current; if (!snd) return;
+    try {
+      if (ast.isPlaying) { await snd.pauseAsync(); return; }
+      // At the end, Play starts it again instead of doing nothing.
+      if (ast.durationMillis && (ast.positionMillis || 0) >= ast.durationMillis) await snd.setPositionAsync(0);
+      await snd.playAsync();
+    } catch {}
+  };
   return (
     <View style={s.audioWrap}>
       <View style={s.audioCard}>
@@ -160,14 +211,14 @@ function AudioPlayer({ fileUri, fileName, fileSize, setLoading }: {
           </>
         ) : (
           <>
-            <View style={s.waveform}>{Array.from({length:40}).map((_,i) => <View key={i} style={[s.waveBar,{height:8+Math.random()*28,backgroundColor:i/40<prog?C.accent:'#D1D5DB'}]}/>)}</View>
+            <View style={s.waveform}>{bars.map((h,i) => <View key={i} style={[s.waveBar,{height:h,backgroundColor:i/40<prog?C.accent:'#D1D5DB'}]}/>)}</View>
             <View style={s.audioTimeRow}><Text style={s.audioTime}>{formatDur(ast.positionMillis)}</Text><Text style={s.audioTime}>{formatDur(ast.durationMillis)}</Text></View>
             <View style={s.audioCtrlRow}>
-              <TouchableOpacity onPress={async()=>{if(!soundRef.current)return;const p=Math.max(0,prog-0.1);await soundRef.current.setPositionAsync(p*(ast.durationMillis||0));}}><Ionicons name="play-back" size={26} color="#1F2937" /></TouchableOpacity>
-              <TouchableOpacity style={s.audioPlayBtn} onPress={async()=>{if(!soundRef.current)return;if(ast.isPlaying){await soundRef.current.pauseAsync();}else{await soundRef.current.playAsync();}}}>
+              <TouchableOpacity onPress={() => seek(Math.max(0, prog - 0.1))} hitSlop={8}><Ionicons name="play-back" size={26} color="#1F2937" /></TouchableOpacity>
+              <TouchableOpacity style={s.audioPlayBtn} onPress={toggle}>
                 <Ionicons name={ast.isPlaying?'pause':'play'} size={30} color="#000" />
               </TouchableOpacity>
-              <TouchableOpacity onPress={async()=>{if(!soundRef.current)return;const p=Math.min(1,prog+0.1);await soundRef.current.setPositionAsync(p*(ast.durationMillis||0));}}><Ionicons name="play-forward" size={26} color="#1F2937" /></TouchableOpacity>
+              <TouchableOpacity onPress={() => seek(Math.min(1, prog + 0.1))} hitSlop={8}><Ionicons name="play-forward" size={26} color="#1F2937" /></TouchableOpacity>
             </View>
           </>
         )}
@@ -177,34 +228,66 @@ function AudioPlayer({ fileUri, fileName, fileSize, setLoading }: {
 }
 
 // CODE/TEXT
-function CodeViewer({ fileUri, fileName, setLoading }: {
-  fileUri: string; fileName: string; setLoading: (v: boolean) => void;
+function CodeViewer({ fileUri, fileName, setLoading, allowExport, headers }: {
+  fileUri: string; fileName: string; setLoading: (v: boolean) => void; allowExport: boolean;
+  headers?: Record<string, string>;
 }) {
   const router = useRouter();
   const [content, setContent] = useState('');
+  // A failed load is shown as a message, not as the file's text: it used to be
+  // put in `content`, where it read (and counted) as a one-line file.
+  const [failed, setFailed] = useState('');
   useEffect(() => {
+    let cancel = false;
     (async () => {
       try {
-        if (fileUri.startsWith('http')) { const lp = FileSystem.cacheDirectory+'prev_'+Date.now(); await FileSystem.downloadAsync(fileUri,lp); setContent(await FileSystem.readAsStringAsync(lp)); }
-        else setContent(await FileSystem.readAsStringAsync(fileUri));
-      } catch(e) { setContent(friendlyError(e, "Couldn't open this file.")); }
-      setLoading(false);
+        let text: string;
+        if (fileUri.startsWith('http')) {
+          // The download is only a way to read the text; it is not kept. An
+          // error page (expired link, no access) is not shown as the file.
+          const lp = FileSystem.cacheDirectory + 'vv_prev_' + Date.now();
+          try {
+            const res = await FileSystem.downloadAsync(fileUri, lp, headers ? { headers } : {});
+            if (res.status >= 400) throw new Error('download failed (' + res.status + ')');
+            text = await FileSystem.readAsStringAsync(lp);
+          } finally { FileSystem.deleteAsync(lp, { idempotent: true }).catch(() => {}); }
+        } else text = await FileSystem.readAsStringAsync(fileUri);
+        if (!cancel) { setContent(text); setFailed(''); }
+      } catch (e) { if (!cancel) setFailed(friendlyError(e, "Couldn't open this file.")); }
+      if (!cancel) setLoading(false);
     })();
-  }, [fileUri, setLoading]);
+    return () => { cancel = true; };
+  // Keyed on the token, not the headers object (a new one every render). The
+  // token arrives a moment after the screen opens; the fetch is repeated then.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [fileUri, setLoading, headers?.Authorization]);
   const lines = content.split('\n');
-  return (
-    <ScrollView style={{flex:1,backgroundColor:'#FFFFFF'}}>
-      <View style={{padding:12,backgroundColor:'#161B22',borderBottomWidth:1,borderBottomColor:'#21262D'}}>
-        <Text style={{color:'#1F2937',fontSize:14,fontWeight:800}}>{fileName}</Text>
-        <Text style={{color:'#8B949E',fontSize:11,marginTop:4}}>{lines.length} lines | {formatSize(content.length)}</Text>
-        <TouchableOpacity style={{marginTop:10,backgroundColor:'#4A9FFF22',borderRadius:10,paddingVertical:10,flexDirection:'row',gap:6,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'#4A9FFF44'}}
-          onPress={()=>router.push({pathname:'/file-preview',params:{uri:fileUri,filename:fileName,mediaUrl:fileUri}})}>
-          <Ionicons name="code-slash-outline" size={14} color="#4A9FFF" />
-          <Text style={{color:'#4A9FFF',fontSize:12,fontWeight:'700'}}>Open with Syntax Highlighting</Text>
-        </TouchableOpacity>
+  if (failed) {
+    return (
+      <View style={{flex:1,backgroundColor:'#0D1117',justifyContent:'center',alignItems:'center',padding:32}}>
+        <Ionicons name="document-text-outline" size={40} color="#6E7681" />
+        <Text style={{color:'#E6EDF3',fontSize:15,fontWeight:'700',marginTop:12,textAlign:'center'}}>{fileName}</Text>
+        <Text style={{color:'#8B949E',fontSize:13,marginTop:8,textAlign:'center'}}>{failed}</Text>
       </View>
-      {lines.slice(0,500).map((l,i)=><View key={i} style={{flexDirection:'row',minHeight:22}}><Text style={{color:'#484F58',fontSize:12,fontFamily:'monospace',width:40,textAlign:'right',paddingRight:12,paddingTop:2}}>{i+1}</Text><Text style={{color:'#C9D1D9',fontSize:12,fontFamily:'monospace',flex:1,paddingTop:2}}>{l}</Text></View>)}
-      {lines.length>500&&<Text style={{color:'#484F58',fontSize:12,textAlign:'center',padding:20}}>...{lines.length-500} more lines</Text>}
+    );
+  }
+  return (
+    // One dark code palette throughout: the page was white with pale grey code
+    // on it, under a dark header whose title was dark too.
+    <ScrollView style={{flex:1,backgroundColor:'#0D1117'}}>
+      <View style={{padding:12,backgroundColor:'#161B22',borderBottomWidth:1,borderBottomColor:'#21262D'}}>
+        <Text style={{color:'#E6EDF3',fontSize:14,fontWeight:800}}>{fileName}</Text>
+        <Text style={{color:'#8B949E',fontSize:11,marginTop:4}}>{lines.length} lines | {formatSize(content.length)}</Text>
+        {allowExport && (
+          <TouchableOpacity style={{marginTop:10,backgroundColor:'#4A9FFF22',borderRadius:10,paddingVertical:10,flexDirection:'row',gap:6,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'#4A9FFF44'}}
+            onPress={()=>router.push({pathname:'/file-preview',params:{uri:fileUri,filename:fileName,mediaUrl:fileUri}})}>
+            <Ionicons name="code-slash-outline" size={14} color="#4A9FFF" />
+            <Text style={{color:'#4A9FFF',fontSize:12,fontWeight:'700'}}>Open with Syntax Highlighting</Text>
+          </TouchableOpacity>
+        )}
+      </View>
+      {lines.slice(0,500).map((l,i)=><View key={i} style={{flexDirection:'row',minHeight:22}}><Text style={{color:'#6E7681',fontSize:12,fontFamily:'monospace',width:40,textAlign:'right',paddingRight:12,paddingTop:2}}>{i+1}</Text><Text style={{color:'#C9D1D9',fontSize:12,fontFamily:'monospace',flex:1,paddingTop:2}}>{l}</Text></View>)}
+      {lines.length>500&&<Text style={{color:'#6E7681',fontSize:12,textAlign:'center',padding:20}}>...{lines.length-500} more lines</Text>}
       <View style={{height:100}}/>
     </ScrollView>
   );
@@ -212,18 +295,23 @@ function CodeViewer({ fileUri, fileName, setLoading }: {
 
 // PDF / UNKNOWN
 function GenericViewer({ fileName, fileSize, setLoading, onSave }: {
-  fileName: string; fileSize: number; setLoading: (v: boolean) => void; onSave: () => void;
+  fileName: string; fileSize: number; setLoading: (v: boolean) => void; onSave?: () => void;
 }) {
   useEffect(()=>{setLoading(false);},[setLoading]);
   return (<View style={s.audioWrap}><View style={s.audioCard}><Ionicons name="document-outline" size={48} color="#1F2937" /><Text style={s.audioName}>{fileName}</Text><Text style={s.audioMeta}>{formatSize(fileSize)}</Text>
-    <TouchableOpacity style={{marginTop:20,backgroundColor:C.accent,borderRadius:14,flexDirection:'row',gap:8,alignItems:'center',paddingVertical:14,paddingHorizontal:32}} onPress={onSave}><Ionicons name="download-outline" size={16} color="#000" /><Text style={{color:'#000',fontSize:14,fontWeight:'800'}}>Download & Open</Text></TouchableOpacity>
+    {onSave && <TouchableOpacity style={{marginTop:20,backgroundColor:C.accent,borderRadius:14,flexDirection:'row',gap:8,alignItems:'center',paddingVertical:14,paddingHorizontal:32}} onPress={onSave}><Ionicons name="download-outline" size={16} color="#000" /><Text style={{color:'#000',fontSize:14,fontWeight:'800'}}>Download & Open</Text></TouchableOpacity>}
   </View></View>);
 }
 
 export default function MediaViewerScreen() {
-  const { uri, mediaUrl, attachmentId, needsAuth, save, isMine, mime, filename, msgType, viewOnce, chatId, noExport } = useLocalSearchParams();
+  const { uri, mediaUrl, attachmentId, needsAuth, isMine, mime, filename, msgType, viewOnce, chatId, noExport } = useLocalSearchParams();
   const isViewOnce = viewOnce === '1';
   const hideExport = isViewOnce || noExport === '1';   // noExport: the sender's own view-once media
+  const initialUri = (mediaUrl || uri || '') + '';
+  // The attachment to burn once it has been seen. For encrypted media the
+  // bubble hands over its decrypted cache file (dec_<id>) and no id, which left
+  // the server copy un-burned — so the id is read back from that name.
+  const voId = isViewOnce ? String(attachmentId || (/(?:^|\/)dec_([^/.?#]+)$/.exec(initialUri) || [])[1] || '') : '';
 
   // ── VaultView watermark identity ─────────────────────────
   // The overlay carries the VIEWER's identity, not the sender's — that is what
@@ -248,23 +336,24 @@ export default function MediaViewerScreen() {
     return stop;
   }, [isViewOnce, chatId]);
   const viewedRef = useRef(false);
-  // Path of the ephemeral plaintext this viewer wrote (view-once only). The
-  // server burns the attachment on first view, so this cache file is the ONLY
-  // remaining copy — it must not outlive the screen. Deleted on unmount here;
-  // lib/mediaCacheGC.purgeEphemeralMedia() is the crash-recovery path.
-  const ephemeralRef = useRef<string | null>(null);
-  useEffect(() => () => {
-    const p = ephemeralRef.current;
-    ephemeralRef.current = null;
-    if (p) FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {});
-  }, []);
+  // Every plaintext file a view-once open can leave in the cache: the decrypted
+  // copy the bubble made, this viewer's own download, and the half-written
+  // stages of both. The server burns the attachment on first view, so these are
+  // the ONLY remaining copies — none may outlive the screen. Paths are added
+  // BEFORE anything is written, so a failed or abandoned load is covered too.
+  // Removed on unmount; lib/mediaCacheGC.purgeEphemeralMedia() covers a crash.
+  const ephemeral = useRef<Set<string>>(new Set()).current;
+  const dropEphemeral = useRef(() => {
+    ephemeral.forEach((p) => { FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {}); });
+  }).current;
+  useEffect(() => dropEphemeral, [dropEphemeral]);
   // Mark the server "viewed" only AFTER the media has loaded — never before, or
   // the POST /viewed flips viewed_at while the GET is still in flight and the GET
   // 410s. View-once is also downloaded to cache (below), never persisted.
   const markViewedAfterLoad = () => {
-    if (isViewOnce && attachmentId && !viewedRef.current) {
+    if (isViewOnce && voId && !viewedRef.current) {
       viewedRef.current = true;
-      markAttachmentViewed(String(attachmentId)).catch(() => {});
+      markAttachmentViewed(voId).catch(() => {});
     }
   };
   const fileName = (filename || 'file') + '';
@@ -275,38 +364,82 @@ export default function MediaViewerScreen() {
     if (needsAuth) getAccessToken().then(t => { if (t) setAuthHeaders({ Authorization: `Bearer ${t}` }); });
   }, [needsAuth]);
   const fileType = msgType === 'image' ? 'image' : msgType === 'video' ? 'video' : msgType === 'audio' ? 'audio' : getFileType(fileName);
+  // What to call it when the message carried no file name.
+  const label = filename ? fileName : fileType === 'image' ? 'Photo' : fileType === 'video' ? 'Video' : fileType === 'audio' ? 'Audio' : 'File';
+  const mediaExt = extOf(fileName) || (fileType === 'video' ? 'mp4' : fileType === 'audio' ? 'm4a' : 'jpg');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [fileSize, setFileSize] = useState(0);
+
+  // View-once: get exactly one readable copy into an EPHEMERAL cache file
+  // (vo_*, never the browsable media folder) and return it.
+  const resolveViewOnce = async (): Promise<string> => {
+    const cache = FileSystem.cacheDirectory || '';
+    if (initialUri) {
+      if (isRemote(initialUri) || !initialUri.startsWith(cache)) return initialUri;
+      // The bubble's decrypted copy sits in the shared decrypt cache, which
+      // nothing empties. Take it over under the ephemeral prefix (and with its
+      // real extension, which iOS needs to play a video).
+      const dest = cache + 'vo_' + baseName(initialUri) + '.' + mediaExt;
+      ephemeral.add(initialUri); ephemeral.add(dest);
+      try {
+        await FileSystem.deleteAsync(dest, { idempotent: true });
+        await FileSystem.moveAsync({ from: initialUri, to: dest });
+        return dest;
+      } catch { return initialUri; }   // shown from where it is; still removed on close
+    }
+    if (!voId) throw new Error('view-once: nothing to load');
+    const dest = cache + 'vo_' + voId + '.' + mediaExt;
+    const ct = cache + 'vo_' + voId + '.ct';
+    ephemeral.add(dest); ephemeral.add(ct); ephemeral.add(dest + '.vctmp');
+    const token = await getAccessToken();
+    // Encrypted media the bubble had not finished decrypting arrives here by id:
+    // the bytes on the server are ciphertext, so decrypt them — showing them
+    // as-is failed, and the one allowed view was already spent.
+    const mk = await getMediaKey(voId).catch(() => null);
+    // The GET runs while viewed_at is still NULL, so it serves; viewed_at is
+    // flipped only after onLoad (markViewedAfterLoad).
+    const res = await FileSystem.downloadAsync(attachmentUrl(voId), mk ? ct : dest, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (res.status >= 400) throw Object.assign(new Error('view-once GET ' + res.status), { gone: res.status === 410 || res.status === 404 });
+    if (mk) {
+      try {
+        if (!(await decryptMediaFile(ct, dest, mk))) {
+          // No native cipher (Expo Go): whole file through memory.
+          const ctB64 = await FileSystem.readAsStringAsync(ct, { encoding: 'base64' });
+          await FileSystem.writeAsStringAsync(dest, decryptMediaB64(ctB64, mk), { encoding: 'base64' });
+        }
+      } finally { await FileSystem.deleteAsync(ct, { idempotent: true }).catch(() => {}); }
+    }
+    return dest;
+  };
+
   // When opened by attachmentId (the common path from a chat bubble) we resolve
   // a local file here — so the bubble navigates INSTANTLY and we show a spinner,
   // instead of the bubble awaiting a download (which made taps feel unreliable
   // and stacked multiple viewers).
-  const [fileUri, setFileUri] = useState<string>((mediaUrl || uri || '') + '');
+  const [fileUri, setFileUri] = useState<string>(isViewOnce ? '' : initialUri);
   useEffect(() => {
-    if (fileUri || !attachmentId) return;
     let cancel = false;
-    const onErr = () => { if (!cancel) { setError('Failed to load media'); setLoading(false); } };
+    const onErr = (msg = 'Failed to load media') => { if (!cancel) { setError(msg); setLoading(false); } };
     if (isViewOnce) {
-      // View-once: download to an EPHEMERAL cache file (not the browsable media
-      // folder) so it's never saved. The GET runs while viewed_at is still NULL,
-      // so it serves; we flip viewed_at only after onLoad (markViewedAfterLoad).
       (async () => {
         try {
-          const token = await getAccessToken();
-          const ext = msgType === 'video' ? 'mp4' : 'jpg';
-          const dest = FileSystem.cacheDirectory + 'vo_' + String(attachmentId) + '.' + ext;
-          const res = await FileSystem.downloadAsync(attachmentUrl(String(attachmentId)), dest, {
-            headers: token ? { Authorization: `Bearer ${token}` } : {},
-          });
-          if (res.status >= 400) throw new Error('view-once GET ' + res.status);
-          ephemeralRef.current = res.uri;   // wiped on unmount
-          if (cancel) { FileSystem.deleteAsync(res.uri, { idempotent: true }).catch(() => {}); return; }
-          setFileUri(res.uri);
-        } catch { onErr(); }
+          const u = await resolveViewOnce();
+          // Closed while it was loading: the unmount sweep ran before this file
+          // was complete, so sweep again.
+          if (cancel) { dropEphemeral(); return; }
+          setFileUri(u);
+        } catch (e: any) {
+          dropEphemeral();   // nothing half-written is left behind
+          onErr(e?.gone ? 'This media is no longer available.' : undefined);
+        }
       })();
       return () => { cancel = true; };
     }
+    if (initialUri) return;
+    if (!attachmentId) { onErr(); return; }
     getMedia(String(attachmentId), {
       kind: msgType === 'video' ? 'video' : 'image',
       isMine: isMine === '1',
@@ -314,59 +447,83 @@ export default function MediaViewerScreen() {
       filename: filename ? String(filename) : undefined,
     })
       .then(u => { if (!cancel) setFileUri(u); })
-      .catch(onErr);
+      .catch(() => onErr());
     return () => { cancel = true; };
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- resolved once per opened attachment
   }, [attachmentId]);
 
   useEffect(() => {
     if (fileUri.startsWith('http')) fetch(fileUri, { method: 'HEAD' }).then(r => setFileSize(parseInt(r.headers.get('content-length') || '0'))).catch(() => {});
   }, [fileUri]);
 
-  const saveToDevice = async () => {
-    try {
-      // A typed name matters: the gallery refuses a file whose type it can't tell.
-      const ext = extOf(fileName) || extOf(fileUri) || (fileType === 'video' ? 'mp4' : fileType === 'image' ? 'jpg' : 'file');
-      const name = 'vc_' + Date.now() + '.' + ext;
-      let localPath: string;
-      if (/^https?:\/\//i.test(fileUri)) {
-        localPath = FileSystem.cacheDirectory + name;
-        await FileSystem.downloadAsync(fileUri, localPath);
-      } else {
-        // Already a file on this device (the bubble's saved copy, or a decrypted
-        // one) — downloadAsync only fetches http(s), so Save always failed here.
-        // Copy it into the cache instead: that is the only place the share
-        // sheet's FileProvider can serve from.
-        localPath = await copyToCache(fileUri, name);
-      }
-      if (['image','video'].includes(fileType)) {
-        const { status } = await MediaLibrary.requestPermissionsAsync();
-        if (status === 'granted') { await MediaLibrary.saveToLibraryAsync(localPath); Alert.alert('Saved!', fileName + ' saved to gallery'); }
-      } else if (await Sharing.isAvailableAsync()) { await Sharing.shareAsync(localPath); }
-    } catch (e) { Alert.alert('Error', friendlyError(e, "Couldn't save this file.")); }
+  // ── Share / Save ─────────────────────────────────────────
+  // Both hand another app a copy in the cache (the only place the share
+  // sheet's FileProvider serves from), named for its type: the gallery refuses a
+  // file whose type it can't tell. The copies go when the viewer closes.
+  const exportCopies = useRef<string[]>([]).current;
+  useEffect(() => () => {
+    exportCopies.forEach((p) => { FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {}); });
+  }, [exportCopies]);
+  const exportCopy = async (): Promise<string> => {
+    const ext = extOf(fileName) || extOf(fileUri) || (fileType === 'video' ? 'mp4' : fileType === 'image' ? 'jpg' : fileType === 'audio' ? 'm4a' : 'file');
+    const name = 'vc_' + Date.now() + '.' + ext;
+    if (isRemote(fileUri)) {
+      const localPath = FileSystem.cacheDirectory + name;
+      exportCopies.push(localPath);
+      const res = await FileSystem.downloadAsync(fileUri, localPath, needsAuth && authHeaders ? { headers: authHeaders } : {});
+      if (res.status >= 400) throw new Error('download failed (' + res.status + ')');
+      return localPath;
+    }
+    // Already a file on this device (the bubble's saved copy, or a decrypted
+    // one) — downloadAsync only fetches http(s), so Save always failed here.
+    const localPath = await copyToCache(fileUri, name);
+    exportCopies.push(localPath);
+    return localPath;
   };
+  const exporting = useRef(false);
+  const runExport = async (fallback: string, act: (path: string) => Promise<void>) => {
+    // hideExport is re-checked here, not only where the buttons are drawn.
+    if (hideExport || !fileUri || exporting.current) return;
+    exporting.current = true;
+    try { await act(await exportCopy()); }
+    catch (e) { Alert.alert('Error', friendlyError(e, fallback)); }
+    finally { exporting.current = false; }
+  };
+  const shareSheet = async (path: string) => {
+    if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(path, { dialogTitle: label });
+    else Alert.alert('Sharing unavailable', "This device can't share files.");
+  };
+  // Share used to pass the file's path as Share.share's `url`, which Android
+  // ignores: only the file name went out, as text.
+  const shareFile = () => runExport("Couldn't share this file.", shareSheet);
+  const saveToDevice = () => runExport("Couldn't save this file.", async (path) => {
+    if (fileType !== 'image' && fileType !== 'video') { await shareSheet(path); return; }
+    const { status } = await MediaLibrary.requestPermissionsAsync();
+    if (status !== 'granted') { Alert.alert('Permission needed', 'Allow access to your photos to save this to your gallery.'); return; }
+    await MediaLibrary.saveToLibraryAsync(path);
+    Alert.alert('Saved', label + ' saved to your gallery.');
+  });
 
   const imageEl = <ImageViewer fileUri={fileUri} headers={needsAuth && fileUri.startsWith('http') ? authHeaders : undefined} setLoading={setLoading} setError={setError} onViewed={markViewedAfterLoad} />;
-  const videoEl = <VideoPlayer fileUri={fileUri} setLoading={setLoading} setError={setError} onViewed={markViewedAfterLoad} />;
+  const videoEl = <VideoPlayer fileUri={fileUri} ext={mediaExt} setLoading={setLoading} setError={setError} onViewed={markViewedAfterLoad} />;
 
   return (
     <>
-      <Stack.Screen options={{ headerShown: true, title: fileName, headerStyle: { backgroundColor: '#000' }, headerTintColor: '#fff', headerShadowVisible: false,
+      <Stack.Screen options={{ headerShown: true, title: label, headerStyle: { backgroundColor: '#000' }, headerTintColor: '#fff', headerShadowVisible: false,
         // Share/Save are hidden for view-once media. Offering "Download" on a
         // photo the sender was promised is one-view-only would hand the
         // recipient a permanent copy through the app's own UI — the protection
         // has to hold in the viewer, not only on the server.
-        headerRight: () => hideExport ? null : <View style={{flexDirection:'row',gap:20,marginRight:8}}>
-          <TouchableOpacity onPress={()=>Share.share({url:fileUri,message:fileName})} hitSlop={8}><Ionicons name="share-social-outline" size={22} color="#fff" /></TouchableOpacity>
-          <TouchableOpacity onPress={saveToDevice} hitSlop={8}><Ionicons name="download-outline" size={22} color="#fff" /></TouchableOpacity>
+        headerRight: () => hideExport || !fileUri ? null : <View style={{flexDirection:'row',gap:20,marginRight:8}}>
+          <TouchableOpacity onPress={shareFile} hitSlop={8} accessibilityLabel="Share"><Ionicons name="share-social-outline" size={22} color="#fff" /></TouchableOpacity>
+          <TouchableOpacity onPress={saveToDevice} hitSlop={8} accessibilityLabel="Save"><Ionicons name="download-outline" size={22} color="#fff" /></TouchableOpacity>
         </View>,
       }} />
       <View style={s.container}>
         <StatusBar barStyle="light-content" backgroundColor="#000" />
-        {loading && <ActivityIndicator color={C.accent} style={s.center} />}
+        {loading && !error && <ActivityIndicator color={C.accent} style={s.center} />}
         {error ? <Text style={{color:'#FF3C6E',textAlign:'center',padding:20}}>{error}</Text> : null}
-        {!fileUri && !error ? (
-          <ActivityIndicator color={C.accent} style={s.center} size="large" />
-        ) : fileUri ? (
+        {!fileUri ? null : (
           // Protected media renders inside the VaultView guard: watermarked, and
           // refused outright while a recording/mirror is active. Everything else
           // renders exactly as before.
@@ -382,12 +539,12 @@ export default function MediaViewerScreen() {
             <>
               {fileType === 'image' && imageEl}
               {fileType === 'video' && videoEl}
-              {fileType === 'audio' && <AudioPlayer fileUri={fileUri} fileName={fileName} fileSize={fileSize} setLoading={setLoading} />}
-              {fileType === 'code' && <CodeViewer fileUri={fileUri} fileName={fileName} setLoading={setLoading} />}
-              {(fileType === 'pdf' || fileType === 'unknown') && <GenericViewer fileName={fileName} fileSize={fileSize} setLoading={setLoading} onSave={saveToDevice} />}
+              {fileType === 'audio' && <AudioPlayer fileUri={fileUri} ext={mediaExt} fileName={label} fileSize={fileSize} setLoading={setLoading} />}
+              {fileType === 'code' && <CodeViewer fileUri={fileUri} fileName={fileName} setLoading={setLoading} allowExport={!hideExport} headers={needsAuth && fileUri.startsWith('http') ? authHeaders : undefined} />}
+              {(fileType === 'pdf' || fileType === 'unknown') && <GenericViewer fileName={label} fileSize={fileSize} setLoading={setLoading} onSave={hideExport ? undefined : saveToDevice} />}
             </>
           )
-        ) : null}
+        )}
       </View>
     </>
   );
@@ -401,7 +558,7 @@ const s = StyleSheet.create({
   fullVid:{width:'100%',height:'100%'},
   bufOverlay:{position:'absolute',justifyContent:'center',alignItems:'center'},
   bufTxt:{color:'#6B7280',fontSize:12,marginTop:8},
-  vidCtrl:{position:'absolute',bottom:0,left:0,right:0,backgroundColor:'#000000AA',padding:16,paddingBottom:30},
+  vidCtrl:{position:'absolute',bottom:0,left:0,right:0,backgroundColor:'#000000AA',padding:16},
   playBtn:{alignSelf:'center',marginBottom:12},
   progRow:{flexDirection:'row',alignItems:'center',gap:8},
   timeTxt:{color:'#ccc',fontSize:11,width:40},

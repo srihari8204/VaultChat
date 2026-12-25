@@ -76,6 +76,7 @@ export default function ContactsScreen() {
   const [error,      setError]        = useState<string | null>(null);
   const [loadError,  setLoadError]    = useState<unknown>(null);
   const [openingId,  setOpeningId]    = useState<string | null>(null);
+  const [mustUseSettings, setMustUseSettings] = useState(false);   // the OS will not show the prompt again
 
   // ── Request permission + scan ─────────────────────────────
   const scan = useCallback(async () => {
@@ -86,12 +87,14 @@ export default function ContactsScreen() {
       const { status, canAskAgain } = await Contacts.requestPermissionsAsync();
       if (status !== 'granted') {
         setPermission('denied');
+        setMustUseSettings(!canAskAgain);
         if (!canAskAgain) {
           setError('Permission was denied. Enable Contacts access in system settings to find friends.');
         }
         return;
       }
       setPermission('granted');
+      setMustUseSettings(false);
 
       const { data } = await Contacts.getContactsAsync({
         fields: [Contacts.Fields.Name, Contacts.Fields.PhoneNumbers],
@@ -169,6 +172,7 @@ export default function ContactsScreen() {
   useEffect(() => { scan(); }, [scan]);
 
   const openChat = useCallback(async (m: MatchedRow) => {
+    if (openingId != null) return;   // one chat at a time: two quick taps opened two
     setOpeningId(m.id);
     try {
       const res = await createDirectChat({ userId: m.id });
@@ -178,15 +182,18 @@ export default function ContactsScreen() {
     } finally {
       setOpeningId(null);
     }
-  }, [router]);
+  }, [router, openingId]);
 
   const sendInvite = useCallback(async (row: InviteRow) => {
     const message = `Hey, I'm on VaultChat — encrypted messaging without the noise. Try it: ${INVITE_URL}`;
     try {
       const smsBody = encodeURIComponent(message);
+      // Address-book numbers carry spaces, dashes and brackets, which are not
+      // valid in an sms: link.
+      const to = row.rawPhone.replace(/[^\d+]/g, '');
       const smsUrl  = Platform.OS === 'ios'
-        ? `sms:${row.rawPhone}&body=${smsBody}`
-        : `sms:${row.rawPhone}?body=${smsBody}`;
+        ? `sms:${to}&body=${smsBody}`
+        : `sms:${to}?body=${smsBody}`;
       const can = await Linking.canOpenURL(smsUrl);
       if (can) {
         await Linking.openURL(smsUrl);
@@ -208,7 +215,7 @@ export default function ContactsScreen() {
       const m: MatchedRow = item;
       const initial = (m.contactName?.trim()[0] || m.name?.trim()[0] || '?').toUpperCase();
       return (
-        <TouchableOpacity style={S.row} onPress={() => openChat(m)} activeOpacity={0.7} disabled={openingId === m.id}>
+        <TouchableOpacity style={S.row} onPress={() => openChat(m)} activeOpacity={0.7} disabled={openingId != null}>
           <View style={[S.avatar, S.avatarOnApp]}><Text style={S.avatarTxt}>{initial}</Text></View>
           <View style={S.rowBody}>
             <Text style={S.rowName} numberOfLines={1}>{m.contactName || m.name || 'VaultChat user'}</Text>
@@ -224,7 +231,7 @@ export default function ContactsScreen() {
     const initial = (r.contactName.trim()[0] || '?').toUpperCase();
     return (
       <TouchableOpacity style={S.row} onPress={() => sendInvite(r)} activeOpacity={0.7}>
-        <View style={[S.avatar, S.avatarInvite]}><Text style={S.avatarTxt}>{initial}</Text></View>
+        <View style={[S.avatar, S.avatarInvite]}><Text style={[S.avatarTxt, S.avatarTxtInvite]}>{initial}</Text></View>
         <View style={S.rowBody}>
           <Text style={S.rowName} numberOfLines={1}>{r.contactName}</Text>
           <Text style={S.rowSub} numberOfLines={1}>{r.rawPhone}</Text>
@@ -270,8 +277,9 @@ export default function ContactsScreen() {
           <Text style={S.icon}>📇</Text>
           <Text style={S.heading}>Contacts permission needed</Text>
           <Text style={S.sub}>{error ?? 'Allow VaultChat to read your contacts so you can find friends who are on the app.'}</Text>
-          <TouchableOpacity style={S.ctaBtn} onPress={scan} activeOpacity={0.85}>
-            <Text style={S.ctaTxt}>Try again</Text>
+          {/* Asking again does nothing once the OS has stopped prompting. */}
+          <TouchableOpacity style={S.ctaBtn} onPress={mustUseSettings ? () => { Linking.openSettings().catch(() => {}); } : scan} activeOpacity={0.85}>
+            <Text style={S.ctaTxt}>{mustUseSettings ? 'Open Settings' : 'Try again'}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -326,6 +334,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   avatarOnApp:   { backgroundColor: c.primary },
   avatarInvite:  { backgroundColor: c.card, borderWidth: 1, borderColor: c.border },
   avatarTxt:     { color: '#fff', fontSize: 16, fontWeight: '700' },
+  avatarTxtInvite: { color: c.textDim },   // this avatar is card-coloured: white vanished in the light theme
   rowBody:       { flex: 1 },
   rowName:       { color: c.text, fontSize: 15, fontWeight: '600' },
   rowSub:        { color: c.textDim, fontSize: 12, marginTop: 2 },

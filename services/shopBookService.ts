@@ -3,7 +3,7 @@
 // JWT attach + refresh are handled by api(); this file is just endpoint shapes.
 
 import { api } from '../lib/api';
-import type { ItemAvailability, OrderStatus, ShopStatus } from '../utils/shopbook';
+import { normalizeOrderStatus, type ItemAvailability, type OrderStatus, type ShopStatus } from '../utils/shopbook';
 
 // ── shared shapes ─────────────────────────────────────────────────
 export interface Shop {
@@ -253,8 +253,10 @@ export function nearbyShops(lat?: number, lng?: number, category?: string) {
   return api<{ shops: Shop[] }>(`/shopbook/shops${qs ? '?' + qs : ''}`).then((r) => r.shops);
 }
 
+// `id` can come straight from a scanned QR / deep link, so it is escaped: it
+// must not be able to steer the request to another path.
 export function shopDetails(id: string) {
-  return api<Shop>(`/shopbook/shops/${id}`);
+  return api<Shop>(`/shopbook/shops/${encodeURIComponent(id)}`);
 }
 
 export function shopProducts(id: string) {
@@ -373,8 +375,10 @@ export function deleteProduct(id: string) {
 }
 
 export function ownerOrders(status?: string) {
-  const qs = status && status !== 'all' ? `?status=${status}` : '';
-  return api<{ orders: OrderSummary[] }>(`/shopbook/my-shop/orders${qs}`).then((r) => r.orders);
+  const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+  // Unlike the customer's list, this endpoint returns the stored status as-is.
+  return api<{ orders: OrderSummary[] }>(`/shopbook/my-shop/orders${qs}`)
+    .then((r) => r.orders.map((o) => ({ ...o, status: normalizeOrderStatus(o.status) })));
 }
 
 export function setItemAvailability(
@@ -386,10 +390,12 @@ export function setItemAvailability(
 }
 
 // `reason` is required for 'rejected' (one of the six codes) and 'cancelled'
-// (free text); the backend validates transitions and windows.
-export function setOrderStatus(orderId: string, status: OrderStatus, reason = '') {
+// (free text); the backend validates transitions and windows. `note` is what
+// the owner typed when rejecting with reason 'other' — the backend keeps up to
+// 200 characters of it and shows it to the customer in place of "Other".
+export function setOrderStatus(orderId: string, status: OrderStatus, reason = '', note = '') {
   return api<{ ok: boolean; status: OrderStatus }>(`/shopbook/my-shop/orders/${orderId}/status`, {
-    method: 'POST', json: { status, reason },
+    method: 'POST', json: note ? { status, reason, note } : { status, reason },
   });
 }
 
@@ -402,7 +408,7 @@ export function ownerLedgerSummary() {
 }
 
 export function ownerCustomerLedger(customerId: string) {
-  return api<Ledger>(`/shopbook/my-shop/ledger?customerId=${customerId}`);
+  return api<Ledger>(`/shopbook/my-shop/ledger?customerId=${encodeURIComponent(customerId)}`);
 }
 
 export function addLedgerEntry(

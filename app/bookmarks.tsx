@@ -33,6 +33,7 @@ import {
 import { readCache, writeCache } from '../lib/localCache';
 import { friendlyError } from '../lib/friendlyError';
 import { LoadError } from '../components/ui/LoadError';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 
 type BookmarkedMessage = NonNullable<BookmarkRow['message']>;
 
@@ -71,8 +72,44 @@ function BookmarkPreview({ m, style }: { m: BookmarkedMessage; style: StyleProp<
 
   let shown: string;
   if (sealed) shown = text === undefined ? '…' : (text ?? 'Encrypted message');
-  else shown = (!looksEncrypted(m.content) && m.content) || typeLabel(m.type);
+  // Only text-like types print their content: a location's is raw JSON, and
+  // media content is never text.
+  else shown = (TEXTUAL.has(m.type) && !looksEncrypted(m.content) && m.content) || typeLabel(m.type);
   return <Text style={style} numberOfLines={2}>{shown}</Text>;
+}
+
+// A bookmark from a locked or hidden chat that has not been unlocked this
+// session shows neither the chat's name nor the message: this list is not
+// behind the chat's PIN. Tapping the row opens the chat, which asks for it.
+function BookmarkBody({ m, nameStyle, textStyle }: {
+  m: BookmarkedMessage; nameStyle: StyleProp<TextStyle>; textStyle: StyleProp<TextStyle>;
+}) {
+  // undefined = still checking; nothing readable is shown until it is known.
+  const [locked, setLocked] = useState<boolean | undefined>(undefined);
+  useEffect(() => {
+    let cancel = false;
+    chatNeedsUnlock(m.chatId).then(v => { if (!cancel) setLocked(v); }).catch(() => { if (!cancel) setLocked(true); });
+    return () => { cancel = true; };
+  }, [m.chatId]);
+
+  if (locked !== false) {
+    return (
+      <>
+        <Text style={nameStyle} numberOfLines={1}>{locked ? 'Locked chat' : ' '}</Text>
+        <Text style={textStyle} numberOfLines={2}>{locked ? 'Open the chat and unlock it to see this message.' : '…'}</Text>
+      </>
+    );
+  }
+  return (
+    <>
+      <Text style={nameStyle} numberOfLines={1}>
+        {m.chatName || (m.chatType === 'group' ? 'Group' : 'Direct chat')}
+      </Text>
+      {m.deletedAt
+        ? <Text style={textStyle} numberOfLines={2}>(message deleted by sender)</Text>
+        : <BookmarkPreview m={m} style={textStyle} />}
+    </>
+  );
 }
 
 function useS() {
@@ -159,6 +196,11 @@ export default function BookmarksScreen() {
         <Text style={S.title}>Bookmarks</Text>
       </View>
 
+      {rows.length > 0 && error != null && (
+        // The rows below are the saved copy, not a fresh list.
+        <LoadError compact error={error} fallback="Couldn't refresh your bookmarks." onRetry={onRefresh} retrying={refreshing} />
+      )}
+
       {rows.length === 0 && error != null ? (
         <LoadError
           error={error}
@@ -171,13 +213,13 @@ export default function BookmarksScreen() {
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No bookmarks yet</Text>
           <Text style={S.emptySub}>
-            Long-press any message in a chat → 🔖 Bookmark to save it here.
+            Long-press any message in a chat and choose Star to save it here.
           </Text>
         </View>
       ) : (
         <FlatList
           data={rows}
-          keyExtractor={(b) => b.id}
+          keyExtractor={(b) => String(b.id)}
           refreshControl={<RefreshControl tintColor={colors.primary} refreshing={refreshing} onRefresh={onRefresh} />}
           contentContainerStyle={{ paddingBottom: 32 }}
           renderItem={({ item: b }) => (
@@ -190,17 +232,13 @@ export default function BookmarksScreen() {
             >
               <View style={S.iconBox}><Text style={S.iconTxt}>🔖</Text></View>
               <View style={{ flex: 1 }}>
-                <Text style={S.rowChat} numberOfLines={1}>
-                  {b.message?.chatName
-                    || (b.message?.chatType === 'group' ? 'Group' : 'Direct chat')
-                    || '(deleted chat)'}
-                </Text>
-                {b.message && !b.message.deletedAt ? (
-                  <BookmarkPreview m={b.message} style={S.rowContent} />
+                {b.message ? (
+                  <BookmarkBody m={b.message} nameStyle={S.rowChat} textStyle={S.rowContent} />
                 ) : (
-                  <Text style={S.rowContent} numberOfLines={2}>
-                    {b.message ? '(message deleted by sender)' : '(message no longer available)'}
-                  </Text>
+                  <>
+                    <Text style={S.rowChat} numberOfLines={1}>(deleted chat)</Text>
+                    <Text style={S.rowContent} numberOfLines={2}>(message no longer available)</Text>
+                  </>
                 )}
                 <Text style={S.rowWhen}>Saved {formatAgo(b.createdAt)}</Text>
               </View>
@@ -220,6 +258,8 @@ function typeLabel(t: string): string {
     case 'file':    return '📎 File';
     case 'sticker': return '🎨 Sticker';
     case 'location': return '📍 Location';
+    case 'poll':    return '📊 Poll';
+    case 'vaultbeam': return '📦 File';
     default:        return '(no text)';
   }
 }

@@ -1,9 +1,16 @@
 // app/verify-contact.tsx — Verify safety number (#101).
 //
 // Shows the 60-digit safety number derived from both parties' public identity
-// keys. If it matches what the contact sees on their device (read aloud or
-// compared), there is no man-in-the-middle. The "verified" decision is the
-// user's own and is persisted (synced across their devices).
+// keys, to be compared with what the contact sees on their device (read aloud
+// or side by side). The "verified" decision is the user's own and is persisted
+// (synced across their devices).
+//
+// What a match proves is limited by where the keys come from: both are fetched
+// from the server (lib/verification.ts), not read from this device's key store
+// or from the session it is actually encrypting with, and the saved "verified"
+// mark is stored per contact, not per key. The copy below therefore claims
+// only "you both see the same keys" and tells the user the mark does not clear
+// itself.
 
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useState , useMemo} from 'react';
@@ -93,7 +100,7 @@ export default function VerifyContactScreen() {
         <TouchableOpacity onPress={() => router.back()} hitSlop={10}>
           <Ionicons name="chevron-back" size={26} color={colors.text} />
         </TouchableOpacity>
-        <Text style={S.title}>Verify {peerName}</Text>
+        <Text style={S.title} numberOfLines={1}>Verify {peerName}</Text>
         <View style={{ width: 26 }} />
       </View>
 
@@ -122,9 +129,13 @@ export default function VerifyContactScreen() {
 
             <Text style={S.explain}>
               Compare this 60-digit number with {peerName} in person or over a trusted channel
-              (read it aloud or screen-share). If it matches on both devices, your conversation is
-              not being intercepted. If the numbers ever differ, the keys changed — do not trust
-              the chat until you re-verify.
+              (read it aloud or screen-share). If it matches on both devices, you are both seeing
+              the same encryption keys for each other. If the numbers ever differ, the keys
+              changed — do not trust the chat until you re-verify.
+            </Text>
+            <Text style={[S.explain, { marginTop: -10 }]}>
+              Marking as verified is your own note. It is not cleared automatically if the keys
+              change, so compare again whenever either of you reinstalls VaultChat or changes phone.
             </Text>
 
             {verifiedError != null && (
@@ -162,7 +173,7 @@ export default function VerifyContactScreen() {
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
   header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 54, paddingBottom: 12, paddingHorizontal: 14, borderBottomWidth: 1, borderBottomColor: c.border },
-  title: { color: c.text, fontSize: 17, fontWeight: '800' },
+  title: { flex: 1, textAlign: 'center', marginHorizontal: 8, color: c.text, fontSize: 17, fontWeight: '800' },
   center: { paddingVertical: 60, alignItems: 'center' },
 
   card: { backgroundColor: c.card, borderRadius: 16, borderWidth: 1, borderColor: c.border, padding: 20, alignItems: 'center', gap: 10 },

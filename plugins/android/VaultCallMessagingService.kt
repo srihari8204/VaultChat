@@ -34,11 +34,14 @@ import kotlin.math.abs
  *
  * On type="incoming_call" it immediately:
  *   1. wakes the screen,
- *   2. starts the call foreground service,
- *   3. posts a full-screen-intent CATEGORY_CALL notification with the caller's
+ *   2. posts a full-screen-intent CATEGORY_CALL notification with the caller's
  *      NAME (content title) and DP (large icon, loaded async with an initials
  *      fallback), plus Answer/Decline actions.
  * On type="call_cancelled" it cancels the ring.
+ *
+ * Ringing does NOT start CallForegroundService — JS starts it once a call has
+ * connected — so nothing here may stop it: that would end the service keeping
+ * a call already in progress alive whenever a second caller rang and gave up.
  */
 class VaultCallMessagingService : FirebaseMessagingService() {
 
@@ -54,9 +57,39 @@ class VaultCallMessagingService : FirebaseMessagingService() {
         const val PREFS = "vaultchat_call_prefs"
         const val KEY_FCM = "fcm_token"
         const val KEY_CHAT_DIR = "chat_dir"          // JSON map chatId → display name (set by JS)
+        const val KEY_PENDING_LOG = "pending_call_log"   // JSON array, read once by JS (CallModule.consumePendingCallLog)
+        private const val PENDING_LOG_MAX = 50
 
         const val ACTION_ANSWER = "com.vaultchat.app.CALL_ANSWER"
         const val ACTION_DECLINE = "com.vaultchat.app.CALL_DECLINE"
+
+        /**
+         * The ring described by the ring_* prefs ended without the app (missed, or
+         * declined from the notification). JS is not running to write its call
+         * log, so keep the entry here until it is. Call BEFORE clearing ring_*.
+         */
+        fun appendPendingLog(ctx: Context, direction: String) {
+            try {
+                val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                val callId = prefs.getString("ring_callId", null) ?: return
+                val callerId = prefs.getString("ring_callerId", "") ?: ""
+                if (callerId.isBlank()) return
+                val old = org.json.JSONArray(prefs.getString(KEY_PENDING_LOG, "[]") ?: "[]")
+                val next = org.json.JSONArray()
+                // Bounded: only the newest are kept if JS does not run for a long time.
+                for (i in maxOf(0, old.length() - (PENDING_LOG_MAX - 1)) until old.length()) next.put(old.get(i))
+                next.put(
+                    org.json.JSONObject()
+                        .put("callId", callId)
+                        .put("callerId", callerId)
+                        .put("callerName", prefs.getString("ring_name", "") ?: "")
+                        .put("isVideo", prefs.getBoolean("ring_video", false))
+                        .put("direction", direction)
+                        .put("at", System.currentTimeMillis())
+                )
+                prefs.edit().putString(KEY_PENDING_LOG, next.toString()).apply()
+            } catch (_: Throwable) {}
+        }
     }
 
     override fun onNewToken(token: String) {
@@ -209,7 +242,6 @@ class VaultCallMessagingService : FirebaseMessagingService() {
      */
     private fun handleCancel(callId: String?) {
         (getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).cancel(INCOMING_NOTIF_ID)
-        CallForegroundService.stop(this)
 
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val pending = prefs.getString("ring_callId", null)
@@ -217,8 +249,9 @@ class VaultCallMessagingService : FirebaseMessagingService() {
             val name = prefs.getString("ring_name", "VaultChat user") ?: "VaultChat user"
             val dpUrl = prefs.getString("ring_dp", "") ?: ""
             val video = prefs.getBoolean("ring_video", false)
+            appendPendingLog(this, "missed")
+            prefs.edit().remove("ring_callId").remove("ring_callerId").remove("ring_name").remove("ring_dp").remove("ring_video").apply()
             postMissed(name, dpUrl, video)
-            prefs.edit().remove("ring_callId").remove("ring_name").remove("ring_dp").remove("ring_video").apply()
         }
     }
 
@@ -237,7 +270,7 @@ class VaultCallMessagingService : FirebaseMessagingService() {
 
         // Remember who is ringing so an unanswered cancel becomes a missed call.
         getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString("ring_callId", callId).putString("ring_name", name)
+            .putString("ring_callId", callId).putString("ring_callerId", callerId).putString("ring_name", name)
             .putString("ring_dp", dpUrl).putBoolean("ring_video", isVideo).apply()
 
         wakeScreen()
@@ -426,13 +459,14 @@ class CallActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
             .cancel(VaultCallMessagingService.INCOMING_NOTIF_ID)
-        CallForegroundService.stop(context)
+        // For the in-app call log: declined, not missed.
+        VaultCallMessagingService.appendPendingLog(context, "declined")
         // Best-effort: persist a "declined" marker the JS reads on next launch to
         // notify the caller over the socket. (A killed app can't open a socket here.)
         // Also drop the ring marker: it was left behind, so the caller's cancel
         // push then posted "Missed call" for a call the user had declined.
         context.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
             .edit().putString("declined_call", intent.getStringExtra("callId"))
-            .remove("ring_callId").remove("ring_name").remove("ring_dp").remove("ring_video").apply()
+            .remove("ring_callId").remove("ring_callerId").remove("ring_name").remove("ring_dp").remove("ring_video").apply()
     }
 }

@@ -14,7 +14,8 @@
 // Last-seen blanking happens in the GET /chats query.
 
 import { Ionicons } from '@expo/vector-icons';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
@@ -49,9 +50,6 @@ function useS() {
 }
 
 export default function GhostModeScreen() {
-  const { colors } = useTheme();
-  const S = useS();
-  const router = useRouter();
   const { targetId, targetName } = useLocalSearchParams<{ targetId?: string; targetName?: string }>();
 
   if (targetId) return <PerTargetEditor targetId={targetId} targetName={targetName ?? null} />;
@@ -63,6 +61,7 @@ function ListView() {
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [rows,    setRows]    = useState<GhostMode[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
@@ -90,7 +89,9 @@ function ListView() {
       if (alive.current) { setLoading(false); setRetrying(false); }
     }
   }, []);
-  useEffect(() => { load(); }, [load]);
+  // On focus, not just on mount: the per-contact editor is opened on top of
+  // this list, and coming back must show what was changed or cleared there.
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
   if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
@@ -98,7 +99,7 @@ function ListView() {
 
   return (
     <View style={S.screen}>
-      <View style={S.header}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -178,11 +179,13 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [state,   setState]   = useState<GhostMode | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadErr, setLoadErr] = useState<unknown>(null);
   const [retrying, setRetrying] = useState(false);
   const [saving,  setSaving]  = useState<null | keyof GhostMode>(null);
+  const savingRef = useRef(false);
 
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
@@ -203,19 +206,25 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
   useEffect(() => { load(); }, [load]);
 
   const toggle = useCallback(async (key: keyof Pick<GhostMode, 'hideOnline' | 'hideTyping' | 'hideRead' | 'hideLastSeen'>) => {
-    if (!state || saving) return;
+    // A ref: two taps in the same frame both see the old `saving` state.
+    if (!state || savingRef.current) return;
+    savingRef.current = true;
     const next = { ...state, [key]: !state[key] };
     setState(next);
     setSaving(key);
     try {
       await setGhostMode(targetId, { [key]: next[key] });
+      // Keep the copy painted on the next open in step with what was saved;
+      // offline, that copy is all the screen has to show.
+      writeCache('ghost-mode:' + targetId, next);
     } catch (e: any) {
-      setState(state); // rollback
+      if (alive.current) setState(state); // rollback
       Alert.alert('Save failed', friendlyError(e, "Couldn't save that setting."));
     } finally {
-      setSaving(null);
+      savingRef.current = false;
+      if (alive.current) setSaving(null);
     }
-  }, [state, saving, targetId]);
+  }, [state, targetId]);
 
   const onClearAll = useCallback(() => {
     Alert.alert(
@@ -226,6 +235,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
         { text: 'Clear', style: 'destructive', onPress: async () => {
             try {
               await clearGhostMode(targetId);
+              if (state) writeCache('ghost-mode:' + targetId, { ...state, hideOnline: false, hideTyping: false, hideRead: false, hideLastSeen: false });
               router.back();
             } catch (e: any) {
               Alert.alert('Failed', friendlyError(e, "Couldn't clear Ghost Mode for this contact."));
@@ -234,7 +244,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
         },
       ],
     );
-  }, [targetId, router]);
+  }, [targetId, router, state]);
 
   if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
@@ -243,7 +253,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
     // The load failed and nothing is cached — say so instead of spinning forever.
     return (
       <View style={S.screen}>
-        <View style={S.header}>
+        <View style={[S.header, { paddingTop: insets.top + 12 }]}>
           <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
             <Ionicons name="arrow-back" size={24} color={colors.text} />
           </TouchableOpacity>
@@ -263,8 +273,8 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
   const anySet = state.hideOnline || state.hideTyping || state.hideRead || state.hideLastSeen;
 
   return (
-    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 }}>
-      <View style={S.header}>
+    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 + insets.bottom }}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -350,7 +360,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.bg },
   center:        { justifyContent: 'center', alignItems: 'center' },
 
-  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
+  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
   backBtn:       { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },

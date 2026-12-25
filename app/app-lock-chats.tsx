@@ -4,13 +4,15 @@
  */
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { LoadError } from '../components/ui/LoadError';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Stack, useRouter } from 'expo-router';
-import React, { useEffect, useRef, useState , useMemo} from 'react';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
+  ActivityIndicator,
   Alert,
   Animated,
   FlatList,
@@ -25,10 +27,13 @@ import {
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { getCachedUser } from '../lib/api';
 import { listChats } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import { verifyMpinRemote } from '../lib/onboarding';
 import {
-  getAllLocks, setChatLock, removeChatLock, verifyBiometric, verifyPin, hasBiometric,
-  type LockedChat, type LockMethod, type AutoLockTimer,
+  getAllLocks, getLock, setChatLock, removeChatLock, verifyBiometric, verifyPin, hasBiometric,
+  type LockedChat, type LockMethod,
 } from '../lib/chatLock';
 
 
@@ -37,15 +42,7 @@ const TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 44;
 interface ChatItem {
   id: string;
   name: string;
-  avatar?: string;
-  lastMessage?: string;
 }
-
-const AUTO_LOCK_OPTIONS: { label: string; value: AutoLockTimer }[] = [
-  { label: 'Immediately', value: 0 },
-  { label: 'After 1 min', value: 60 },
-  { label: 'After 5 min', value: 300 },
-];
 
 const LOCK_METHOD_OPTIONS: { label: string; value: LockMethod; icon: string }[] = [
   { label: 'Biometric', value: 'biometric', icon: 'finger-print' },
@@ -64,112 +61,185 @@ export default function AppLockChatsScreen() {
   const router = useRouter();
 
   const [chats, setChats] = useState<ChatItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [lockedChats, setLockedChats] = useState<Record<string, LockedChat>>({});
   const [configChat, setConfigChat] = useState<string | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [bioAvailable, setBioAvailable] = useState(false);
   const [configMethod, setConfigMethod] = useState<LockMethod>('biometric');
-  const [configTimer, setConfigTimer] = useState<AutoLockTimer>(0);
-  // Removing a PIN lock asks for that chat's PIN first.
+  const [saving, setSaving] = useState(false);
+  // Removing a lock asks for that chat's PIN — or, when it has been forgotten
+  // or the phone's biometrics no longer work, the account MPIN (checked by the
+  // server, which also limits the number of tries).
   const [unlockChat, setUnlockChat] = useState<string | null>(null);
+  const [unlockMode, setUnlockMode] = useState<'pin' | 'mpin'>('pin');
   const [unlockPin, setUnlockPin] = useState('');
-  const [unlockErr, setUnlockErr] = useState(false);
+  const [unlockErr, setUnlockErr] = useState<string | null>(null);
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const toggling = useRef(false);
 
   const fadeIn = useRef(new Animated.Value(0)).current;
 
-  useEffect(() => {
-    Animated.timing(fadeIn, { toValue: 1, duration: 400, useNativeDriver: true }).start();
-    (async () => {
+  const load = useCallback(async () => {
+    setLoading(true); setLoadError(null);
+    try {
       setBioAvailable(await hasBiometric());
       setLockedChats(await getAllLocks());
-      try {
-        const list = await listChats();
-        setChats(list.map(c => ({ id: c.id, name: c.name || c.peerName || 'Chat' })));
-      } catch {}
-    })();
-  }, [fadeIn]);
+      const list = await listChats();
+      setChats(list.map(c => ({ id: c.id, name: c.name || c.peerName || 'Chat' })));
+    } catch (e) {
+      setLoadError(e);
+    } finally { setLoading(false); }
+  }, []);
+
+  useEffect(() => {
+    Animated.timing(fadeIn, { toValue: 1, duration: 400, useNativeDriver: true }).start();
+    load();
+  }, [fadeIn, load]);
 
   const reloadLocks = async () => setLockedChats(await getAllLocks());
 
+  const openUnlock = (chatId: string, mode: 'pin' | 'mpin') => {
+    setUnlockPin(''); setUnlockErr(null); setUnlockBusy(false); setUnlockMode(mode); setUnlockChat(chatId);
+  };
+  const closeUnlock = () => { setUnlockChat(null); setUnlockPin(''); setUnlockErr(null); setUnlockBusy(false); };
+
   const toggleLock = async (chat: ChatItem) => {
-    const existing = lockedChats[chat.id];
-    if (existing?.locked) {
+    if (toggling.current) return;
+    toggling.current = true;
+    try {
+      // The lock as stored, not this screen's copy of it: a chat shown here as
+      // unlocked must not get a new lock written over the one it really has.
+      const existing = await getLock(chat.id);
+      if (!existing) {
+        setConfigMethod(bioAvailable ? 'biometric' : 'pin');
+        setPinInput('');
+        setConfigChat(chat.id);
+        return;
+      }
       // Removing a lock needs the same proof as opening the chat. It used to
       // need none at all on a phone without fingerprint/face, so anyone holding
       // the phone could strip a PIN lock from this screen.
       const wantsBio = existing.lockMethod === 'biometric' || existing.lockMethod === 'both';
       const hasPin = (existing.lockMethod === 'pin' || existing.lockMethod === 'both') && !!existing.pinHash;
-      if (wantsBio && bioAvailable && await verifyBiometric('Verify to remove this lock')) {
+      let ok = false;
+      if (wantsBio && bioAvailable) {
+        ok = await verifyBiometric('Verify to remove this lock');
+      } else if (wantsBio && !hasPin) {
+        // Fingerprint/face was removed from the phone since the lock was set:
+        // fall back to the phone's own screen lock.
+        try { ok = (await LocalAuthentication.authenticateAsync({ promptMessage: 'Verify to remove this lock' })).success; } catch {}
+      }
+      if (ok) {
         await removeChatLock(chat.id);
         await reloadLocks();
         return;
       }
-      if (hasPin) { setUnlockPin(''); setUnlockErr(false); setUnlockChat(chat.id); return; }
-      if (wantsBio && !bioAvailable) {
-        // Fingerprint/face was removed from the phone since the lock was set:
-        // fall back to the phone's own screen lock.
-        let ok = false;
-        try { ok = (await LocalAuthentication.authenticateAsync({ promptMessage: 'Verify to remove this lock' })).success; } catch {}
-        if (!ok) { Alert.alert("Couldn't verify", "Unlock with this phone's screen lock to remove the chat lock."); return; }
-        await removeChatLock(chat.id);
-        await reloadLocks();
-      }
-    } else {
-      const ex = lockedChats[chat.id];
-      setConfigMethod(ex?.lockMethod || (bioAvailable ? 'biometric' : 'pin'));
-      setConfigTimer(ex?.autoLockTimer || 0);
-      setConfigChat(chat.id);
-    }
+      openUnlock(chat.id, hasPin ? 'pin' : 'mpin');
+    } catch (e) {
+      Alert.alert('Could not change the lock', friendlyError(e, 'Please try again.'));
+    } finally { toggling.current = false; }
   };
 
-  const confirmLockSetup = async (chatId: string, method: LockMethod, timer: AutoLockTimer, pin?: string) => {
-    if ((method === 'pin' || method === 'both') && (!pin || pin.length < 4)) {
+  const confirmLockSetup = async () => {
+    const chatId = configChat;
+    if (!chatId || saving) return;
+    const method = configMethod;
+    const needsPin = method === 'pin' || method === 'both';
+    if (needsPin && pinInput.length < 4) {
       Alert.alert('Invalid PIN', 'PIN must be at least 4 digits.');
       return;
     }
-    const chat = chats.find(c => c.id === chatId);
-    await setChatLock(chatId, chat?.name || 'Chat', method, timer, pin);
-    await reloadLocks();
-    setConfigChat(null);
-    setPinInput('');
+    if (method === 'biometric' && !bioAvailable) {
+      // Saved anyway, this lock could never be opened: the chat screen has no
+      // fingerprint to ask for.
+      Alert.alert('No fingerprint or face unlock', 'Set one up in this phone’s settings first, or lock this chat with a PIN.');
+      return;
+    }
+    setSaving(true);
+    try {
+      // Never over an existing lock — that would swap its PIN with no proof.
+      if (!(await getLock(chatId))) {
+        const chat = chats.find(c => c.id === chatId);
+        await setChatLock(chatId, chat?.name || 'Chat', method, 0, needsPin ? pinInput : undefined);
+      }
+      await reloadLocks();
+      setConfigChat(null);
+      setPinInput('');
+    } catch (e) {
+      Alert.alert('Could not lock this chat', friendlyError(e, 'Please try again.'));
+    } finally { setSaving(false); }
   };
 
-  const submitUnlockPin = async () => {
-    const lock = unlockChat ? lockedChats[unlockChat] : null;
-    if (!unlockChat || !lock) { setUnlockChat(null); return; }
-    if (!verifyPin(lock, unlockPin)) { setUnlockErr(true); setUnlockPin(''); return; }
-    await removeChatLock(unlockChat);
-    await reloadLocks();
-    setUnlockChat(null); setUnlockPin(''); setUnlockErr(false);
+  const submitUnlock = async () => {
+    const chatId = unlockChat;
+    if (!chatId || unlockBusy) return;
+    setUnlockBusy(true);
+    try {
+      if (unlockMode === 'pin') {
+        const lock = await getLock(chatId);
+        if (lock && !verifyPin(lock, unlockPin)) { setUnlockErr('Wrong PIN. Try again.'); setUnlockPin(''); return; }
+      } else {
+        if (unlockPin.length !== 6) { setUnlockErr('Enter your 6-digit account MPIN.'); return; }
+        try {
+          const userId = (await getCachedUser())?.id;
+          if (!userId) { setUnlockErr('Sign in again to do this.'); return; }
+          await verifyMpinRemote(userId, unlockPin);
+        } catch (e: any) {
+          setUnlockPin('');
+          setUnlockErr(e?.status === 401 ? 'Wrong MPIN. Try again.' : friendlyError(e, 'Could not check your MPIN. Please try again.'));
+          return;
+        }
+      }
+      await removeChatLock(chatId);
+      await reloadLocks();
+      closeUnlock();
+    } catch (e) {
+      setUnlockErr(friendlyError(e, 'Could not remove the lock. Please try again.'));
+    } finally { setUnlockBusy(false); }
   };
 
   const renderUnlockPanel = () => {
     if (!unlockChat) return null;
     const chat = chats.find(c => c.id === unlockChat);
+    const lock = lockedChats[unlockChat];
+    const mpin = unlockMode === 'mpin';
     return (
       <KeyboardAvoid style={s.overlay}>
         <View style={s.configPanel}>
-          <Text style={s.configTitle}>Remove lock from &quot;{chat?.name ?? lockedChats[unlockChat]?.chatName ?? 'Chat'}&quot;</Text>
-          <Text style={s.configLabel}>Enter this chat&apos;s PIN</Text>
+          <Text style={s.configTitle}>Remove lock from &quot;{chat?.name ?? lock?.chatName ?? 'Chat'}&quot;</Text>
+          <Text style={s.configLabel}>
+            {mpin ? 'Enter your account MPIN (the 6 digits you sign in with)' : 'Enter this chat’s PIN'}
+          </Text>
           <TextInput
+            key={unlockMode}
             style={s.pinInput}
             value={unlockPin}
-            onChangeText={(t) => { setUnlockPin(t); setUnlockErr(false); }}
+            onChangeText={(t) => { setUnlockPin(t.replace(/\D/g, '')); setUnlockErr(null); }}
             keyboardType="number-pad"
             secureTextEntry
             autoFocus
-            maxLength={8}
+            editable={!unlockBusy}
+            maxLength={mpin ? 6 : 8}
             placeholderTextColor={colors.textFaint}
-            placeholder="PIN"
-            onSubmitEditing={submitUnlockPin}
+            placeholder={mpin ? 'MPIN' : 'PIN'}
+            onSubmitEditing={submitUnlock}
           />
-          {unlockErr && <Text style={{ color: colors.danger, fontSize: 13, marginTop: 8 }}>Wrong PIN. Try again.</Text>}
+          {!!unlockErr && <Text style={{ color: colors.danger, fontSize: 13, marginTop: 8 }}>{unlockErr}</Text>}
+          {!mpin && (
+            <TouchableOpacity onPress={() => openUnlock(unlockChat, 'mpin')} style={{ marginTop: 14, alignSelf: 'center', padding: 4 }}>
+              <Text style={{ color: colors.accent, fontSize: 13, fontWeight: '600' }}>Forgot this PIN? Use your account MPIN</Text>
+            </TouchableOpacity>
+          )}
           <View style={s.configActions}>
-            <TouchableOpacity style={s.cancelBtn} onPress={() => { setUnlockChat(null); setUnlockPin(''); setUnlockErr(false); }}>
+            <TouchableOpacity style={s.cancelBtn} onPress={closeUnlock}>
               <Text style={s.cancelBtnText}>Cancel</Text>
             </TouchableOpacity>
-            <TouchableOpacity style={[s.cancelBtn, { flex: 2, borderColor: colors.danger }]} onPress={submitUnlockPin}>
-              <Text style={[s.cancelBtnText, { color: colors.danger }]}>Remove lock</Text>
+            <TouchableOpacity style={[s.cancelBtn, { flex: 2, borderColor: colors.danger }]} onPress={submitUnlock} disabled={unlockBusy}>
+              {unlockBusy
+                ? <ActivityIndicator size="small" color={colors.danger} />
+                : <Text style={[s.cancelBtnText, { color: colors.danger }]}>Remove lock</Text>}
             </TouchableOpacity>
           </View>
         </View>
@@ -183,8 +253,6 @@ export default function AppLockChatsScreen() {
     const chat = chats.find(c => c.id === configChat);
     const method = configMethod;
     const setMethod = setConfigMethod;
-    const timer = configTimer;
-    const setTimer = setConfigTimer;
 
     return (
       <KeyboardAvoid style={s.overlay}>
@@ -211,7 +279,7 @@ export default function AppLockChatsScreen() {
               <TextInput
                 style={s.pinInput}
                 value={pinInput}
-                onChangeText={setPinInput}
+                onChangeText={(t) => setPinInput(t.replace(/\D/g, ''))}
                 keyboardType="number-pad"
                 secureTextEntry
                 maxLength={8}
@@ -221,18 +289,11 @@ export default function AppLockChatsScreen() {
             </>
           )}
 
-          <Text style={s.configLabel}>Auto-Lock After</Text>
-          <View style={s.chipRow}>
-            {AUTO_LOCK_OPTIONS.map(opt => (
-              <TouchableOpacity
-                key={opt.value}
-                style={[s.chip, timer === opt.value && s.chipActive]}
-                onPress={() => setTimer(opt.value)}
-              >
-                <Text style={[s.chipText, timer === opt.value && s.chipTextActive]}>{opt.label}</Text>
-              </TouchableOpacity>
-            ))}
-          </View>
+          {/* There was an "auto-lock after 1 / 5 min" choice here that nothing
+              read: the chat has always locked again as soon as it is left. */}
+          <Text style={[s.configLabel, { fontWeight: '400' }]}>
+            The chat locks again every time you leave it. If you forget the PIN, you can remove the lock here with your account MPIN.
+          </Text>
 
           <View style={s.configActions}>
             <TouchableOpacity
@@ -243,7 +304,8 @@ export default function AppLockChatsScreen() {
             </TouchableOpacity>
             <TouchableOpacity
               style={s.confirmBtn}
-              onPress={() => confirmLockSetup(configChat, method, timer, pinInput)}
+              onPress={confirmLockSetup}
+              disabled={saving}
             >
               <LinearGradient
                 colors={[colors.accent, '#2B7FE0']}
@@ -279,7 +341,7 @@ export default function AppLockChatsScreen() {
         <View style={s.chatInfo}>
           <Text style={s.chatName}>{item.name}</Text>
           <Text style={s.chatPreview}>
-            {isLocked ? '\uD83D\uDD12 Chat locked' : item.lastMessage || 'No messages'}
+            {isLocked ? '\uD83D\uDD12 Chat locked' : 'Not locked'}
           </Text>
           {isLocked && config && (
             <View style={s.lockMeta}>
@@ -290,8 +352,6 @@ export default function AppLockChatsScreen() {
               />
               <Text style={s.lockMetaText}>
                 {LOCK_METHOD_OPTIONS.find(o => o.value === config.lockMethod)?.label}
-                {' \u2022 '}
-                {AUTO_LOCK_OPTIONS.find(o => o.value === config.autoLockTimer)?.label}
               </Text>
             </View>
           )}
@@ -342,7 +402,11 @@ export default function AppLockChatsScreen() {
           renderItem={renderChatItem}
           contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
           ItemSeparatorComponent={() => <View style={{ height: 2 }} />}
-          ListEmptyComponent={<Text style={{ color: colors.textDim, textAlign: 'center', marginTop: 40 }}>No chats yet</Text>}
+          ListEmptyComponent={
+            loading ? <ActivityIndicator color={colors.accent} style={{ marginTop: 40 }} />
+              : loadError ? <LoadError error={loadError} fallback="Couldn’t load your chats." onRetry={load} />
+              : <Text style={{ color: colors.textDim, textAlign: 'center', marginTop: 40 }}>No chats yet</Text>
+          }
         />
       </Animated.View>
 
@@ -403,7 +467,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     width: 44,
     height: 44,
     borderRadius: 22,
-    backgroundColor: '#111D32',
+    backgroundColor: c.surfaceSolid,
     justifyContent: 'center',
     alignItems: 'center',
     marginRight: 12,
@@ -452,7 +516,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 8,
-    backgroundColor: '#111D32',
+    backgroundColor: c.surfaceSolid,
     borderWidth: 1,
     borderColor: c.border,
     flexDirection: 'row',
@@ -464,7 +528,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   chipTextActive: { color: c.accent },
 
   pinInput: {
-    backgroundColor: '#111D32',
+    backgroundColor: c.surfaceSolid,
     borderRadius: 10,
     paddingHorizontal: 14,
     paddingVertical: 10,

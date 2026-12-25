@@ -108,6 +108,55 @@ export function summarizeSizes(sizes: Record<string, number>): CacheSizeSummary 
   return { rows, totalBytes: rows.reduce((a, r) => a + r.bytes, 0) };
 }
 
+// ── What is on disk, and whose it is ─────────────────────────────────────────
+// Everything this feature may delete is under the OS cache directory, and only
+// part of that is ours. The app keeps its cache as LOOSE FILES at the top of the
+// cache directory — decrypted media copies (dec_*), interrupted uploads (enc_*,
+// mp_*, ct_*), viewer / share / export copies — and the capture, pick, edit and
+// print libraries leave their output in a few known folders. Any other folder
+// belongs to a library that is running right now (HTTP cache, WebView, crash
+// reporter …): removing files out from under it is not safe, so it is neither
+// counted nor touched. The image library's own cache is counted, and emptied
+// through that library's API rather than by deleting its files.
+
+export type CacheEntryKind =
+  | 'file'            // loose file at the top level — ours
+  | 'outputDir'       // library output folder — every file inside is ours to remove
+  | 'imageCacheDir'   // the image library's disk cache — measure only
+  | 'foreign';        // anything else — never counted, never touched
+
+// Same folders as lib/accountData.ts (purgeCacheFiles), which clears them on an
+// account switch.
+const OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
+const IMAGE_CACHE_DIR = /^(image_manager_disk_cache|.*ImageCache.*)$/i;   // Glide (Android), SDWebImage (iOS)
+
+/** How one TOP-LEVEL entry of the cache directory is treated. Pure. */
+export function classifyCacheEntry(name: string, isDirectory: boolean): CacheEntryKind {
+  if (typeof name !== 'string' || !name || name === '.' || name === '..' || /[\\/]/.test(name)) return 'foreign';
+  if (!isDirectory) return 'file';
+  if (OUTPUT_DIRS.test(name)) return 'outputDir';
+  if (IMAGE_CACHE_DIR.test(name)) return 'imageCacheDir';
+  return 'foreign';
+}
+
+const FILE_TYPES: [CacheCategoryId, string[]][] = [
+  ['image',    ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif', 'bmp', 'img']],
+  ['video',    ['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v', '3gp']],
+  ['audio',    ['m4a', 'mp3', 'wav', 'aac', 'ogg', 'opus', 'caf', 'amr']],
+  ['document', ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'html', 'zip', 'json']],
+];
+
+/**
+ * The category a cache file is shown under, from its name. Most of the cache has
+ * no extension (dec_<id>, enc_*, mp_*), so it lands in "Temporary files". Pure.
+ */
+export function categoryForFile(name: string): CacheCategoryId {
+  const dot = typeof name === 'string' ? name.lastIndexOf('.') : -1;
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  for (const [id, exts] of FILE_TYPES) if (exts.includes(ext)) return id;
+  return 'temp';
+}
+
 /** Automatic Cleanup: is a cleanup due given the last run and the configured age? */
 export function dueForAutoClean(lastCleanAt: number | null, now: number, days: number): boolean {
   if (days <= 0) return false;                 // 0/negative = automatic cleanup off

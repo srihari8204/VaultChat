@@ -1,28 +1,20 @@
 // app/current-location.tsx
 // Current Location — share exact coordinates as a snapshot
-// Uses expo-location for real GPS, sends via Firestore chat message
+// Uses expo-location for real GPS, sends as an ordinary 'location' chat message
 
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState , useMemo} from 'react';
+import React, { useEffect, useRef, useState, useMemo } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Alert, Platform, ActivityIndicator, Linking,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Location from 'expo-location';
 import { sendMessage } from '../lib/chatService';
 import { friendlyError } from '../lib/friendlyError';
-
-// const RED = '#EF4444';
-
-// A GPS fix can take forever (indoors, GPS off): give a fresh one 10 s, then
-// settle for the last known position. null = no position at all.
-async function currentPosition(accuracy: Location.Accuracy): Promise<Location.LocationObject | null> {
-  const fresh = Location.getCurrentPositionAsync({ accuracy }).catch(() => null);
-  const timeout = new Promise<null>(r => setTimeout(() => r(null), 10000));
-  return (await Promise.race([fresh, timeout])) ?? (await Location.getLastKnownPositionAsync().catch(() => null));
-}
+import { getPosition, describeAge } from '../lib/currentPosition';
 
 function useS() {
   const { colors } = useTheme();
@@ -33,12 +25,19 @@ export default function CurrentLocationScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId } = useLocalSearchParams<{ chatId?: string; peerUid?: string }>();
 
   const [location, setLocation] = useState<Location.LocationObject | null>(null);
+  // Set when no current fix could be had and `location` is the device's last
+  // known position: how old it was when read. null = `location` is current.
+  const [staleAgeMs, setStaleAgeMs] = useState<number | null>(null);
   const [loading, setLoading] = useState(false);
-  const [, setShared] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const sharingRef = useRef(false);
   const [address, setAddress] = useState('');
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   // Why the last attempt found nothing: permission refused, or no GPS fix.
   const [locError, setLocError] = useState<null | 'denied' | 'gps'>(null);
 
@@ -47,11 +46,17 @@ export default function CurrentLocationScreen() {
     setLocError(null);
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();
+      if (!mounted.current) return;
       if (status !== 'granted') { setLocError('denied'); return; }
 
-      const loc = await currentPosition(Location.Accuracy.High);
-      if (!loc) { setLocError('gps'); return; }
+      const fix = await getPosition({ accuracy: Location.Accuracy.High });
+      if (!mounted.current) return;
+      if (!fix) { setLocError('gps'); return; }
+      const loc = fix.location;
       setLocation(loc);
+      setStaleAgeMs(fix.stale ? fix.ageMs : null);
+      // The address shown must belong to the position shown.
+      setAddress('');
 
       // Reverse geocode for address. Not awaited: the lookup can be slow and
       // the coordinates are already on screen.
@@ -59,16 +64,14 @@ export default function CurrentLocationScreen() {
         latitude: loc.coords.latitude,
         longitude: loc.coords.longitude,
       }).then(([geo]) => {
-        if (geo) {
+        if (geo && mounted.current) {
           setAddress([geo.street, geo.city, geo.region, geo.country].filter(Boolean).join(', '));
         }
-      }).catch(() => {
-        setAddress(`${loc.coords.latitude.toFixed(6)}, ${loc.coords.longitude.toFixed(6)}`);
-      });
+      }).catch(() => {});
     } catch {
-      setLocError('gps');
+      if (mounted.current) setLocError('gps');
     } finally {
-      setLoading(false);
+      if (mounted.current) setLoading(false);
     }
   };
 
@@ -88,37 +91,57 @@ export default function CurrentLocationScreen() {
     </View>
   ) : null;
 
-  const shareLocation = async () => {
-    if (!location || !chatId) {
-      Alert.alert('Error', 'No location or chat to share to');
-      return;
-    }
-
+  const send = async () => {
+    if (!location || !chatId || sharingRef.current) return;
+    sharingRef.current = true;
+    setSharing(true);
     try {
+      // An old position is labelled with the time it was taken, in the text the
+      // other person sees on the pin, so it cannot read as "I am here now".
+      const taken = new Date(location.timestamp || Date.now() - (staleAgeMs ?? 0)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const label = staleAgeMs != null ? [`Last known location at ${taken}`, address].filter(Boolean).join(' · ') : address;
       // Send as a location-type chat message. Coordinates ride in the CONTENT
       // (end-to-end encrypted in direct chats), NOT in plaintext meta.
       await sendMessage(chatId, JSON.stringify({
         lat: location.coords.latitude,
         lng: location.coords.longitude,
         accuracy: location.coords.accuracy,
-        address,
+        address: label,
         live: false,
       }), 'location');
 
-      setShared(true);
-      Alert.alert('Shared!', 'Your current location has been sent', [
+      Alert.alert('Shared!', staleAgeMs != null ? 'Your last known location has been sent' : 'Your current location has been sent', [
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
       Alert.alert('Could not share', friendlyError(e, "Couldn't send your location."));
+    } finally {
+      sharingRef.current = false;
+      if (mounted.current) setSharing(false);
     }
+  };
+
+  const shareLocation = () => {
+    if (!location || !chatId) {
+      Alert.alert('Error', 'No location or chat to share to');
+      return;
+    }
+    if (staleAgeMs == null) { send(); return; }
+    Alert.alert(
+      'Not your current location',
+      `We couldn't get a GPS fix. This is where your phone last knew it was, ${describeAge(staleAgeMs)}. Send it anyway?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Send last known', onPress: () => { send(); } },
+      ],
+    );
   };
 
   return (
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
 
-      <View style={s.header}>
+      <View style={[s.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -128,7 +151,7 @@ export default function CurrentLocationScreen() {
         </View>
       </View>
 
-      <View style={s.body}>
+      <View style={[s.body, { paddingBottom: 24 + insets.bottom }]}>
         {!location ? (
           <>
             <Text style={s.bigIcon}>{'\uD83D\uDCCC'}</Text>
@@ -156,7 +179,12 @@ export default function CurrentLocationScreen() {
           <>
             <View style={s.locCard}>
               <Text style={s.locIcon}>{'\uD83D\uDCCD'}</Text>
-              <Text style={s.locTitle}>Location Found</Text>
+              <Text style={s.locTitle}>{staleAgeMs != null ? 'Last Known Location' : 'Location Found'}</Text>
+              {staleAgeMs != null && (
+                <Text style={s.staleNote}>
+                  Not a current fix: this is where your phone last knew it was, {describeAge(staleAgeMs)}. Tap Refresh Location to try again.
+                </Text>
+              )}
               <View style={s.coordRow}>
                 <View style={s.coordItem}>
                   <Text style={s.coordLabel}>Latitude</Text>
@@ -173,20 +201,26 @@ export default function CurrentLocationScreen() {
                   <Text style={s.coordVal}>{location.coords.altitude.toFixed(1)}m</Text>
                 </View>
               )}
-              <Text style={s.coordLabel}>Accuracy: {'\u00B1'}{location.coords.accuracy?.toFixed(0)}m</Text>
+              {location.coords.accuracy != null && (
+                <Text style={s.coordLabel}>Accuracy: {'\u00B1'}{location.coords.accuracy.toFixed(0)}m</Text>
+              )}
               {address ? <Text style={s.addressTxt}>{'\uD83C\uDFE0'} {address}</Text> : null}
             </View>
 
             {chatId ? (
-              <TouchableOpacity style={s.shareBtn} onPress={shareLocation} activeOpacity={0.8}>
-                <Ionicons name="share-outline" size={18} color="#FFF" />
-                <Text style={[s.shareBtnTxt, { marginLeft: 8 }]}>Share to Chat</Text>
+              <TouchableOpacity style={[s.shareBtn, sharing && { opacity: 0.6 }]} onPress={shareLocation} disabled={sharing || loading} activeOpacity={0.8}>
+                {sharing ? <ActivityIndicator color="#FFF" /> : (
+                  <>
+                    <Ionicons name="share-outline" size={18} color="#FFF" />
+                    <Text style={[s.shareBtnTxt, { marginLeft: 8 }]}>Share to Chat</Text>
+                  </>
+                )}
               </TouchableOpacity>
             ) : (
               <Text style={s.noChat}>Open from a chat to share location</Text>
             )}
 
-            <TouchableOpacity style={s.refreshBtn} onPress={getLocation} disabled={loading}>
+            <TouchableOpacity style={s.refreshBtn} onPress={getLocation} disabled={loading || sharing}>
               {loading
                 ? <ActivityIndicator size="small" color={colors.textDim} />
                 : <Ionicons name="refresh" size={16} color={colors.textDim} />}
@@ -202,8 +236,8 @@ export default function CurrentLocationScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: c.bg },
-  header: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingTop: Platform.OS === 'ios' ? 56 : 44, paddingBottom: 14, paddingHorizontal: 16, backgroundColor: c.card, borderBottomWidth: 1, borderBottomColor: c.border },
-  backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#2A2D3A', alignItems: 'center', justifyContent: 'center' },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingBottom: 14, paddingHorizontal: 16, backgroundColor: c.card, borderBottomWidth: 1, borderBottomColor: c.border },
+  backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: c.surface, alignItems: 'center', justifyContent: 'center' },
   backTxt: { fontSize: 18, color: c.text },
   headerTitle: { fontSize: 16, fontWeight: '700', color: c.text },
   headerSub: { fontSize: 11, color: c.textDim, marginTop: 1 },
@@ -227,6 +261,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   locCard: { backgroundColor: c.card, borderRadius: 18, padding: 20, width: '100%', marginBottom: 20, borderWidth: 1, borderColor: c.primary + '40', alignItems: 'center' },
   locIcon: { fontSize: 36, marginBottom: 8 },
   locTitle: { color: c.primary, fontSize: 18, fontWeight: '700', marginBottom: 16 },
+  staleNote: { color: c.text, fontSize: 12.5, lineHeight: 18, textAlign: 'center', marginBottom: 14, padding: 10, borderRadius: 10, backgroundColor: c.danger + '14', borderWidth: 1, borderColor: c.danger + '44', alignSelf: 'stretch' },
   coordRow: { flexDirection: 'row', gap: 20, marginBottom: 12 },
   coordItem: { alignItems: 'center' },
   coordLabel: { color: c.textDim, fontSize: 11, fontWeight: '600', marginBottom: 4 },

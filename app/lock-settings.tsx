@@ -6,6 +6,7 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Switch, Platform } from 'react-native';
 import { Stack } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import {
@@ -19,6 +20,7 @@ const REPEAT_GAPS = [5, 10, 30, 60];
 
 export default function LockSettingsScreen() {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const s = useLockSettings();
   const a = s.alerts;
 
@@ -49,7 +51,7 @@ export default function LockSettingsScreen() {
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
       <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Alarm & Alert Settings', headerTitleAlign: 'center' }} />
-      <ScrollView contentContainerStyle={st.body}>
+      <ScrollView contentContainerStyle={[st.body, { paddingBottom: 48 + insets.bottom }]}>
         <Text style={[st.h, { color: colors.text }]}>Channels</Text>
         <Row icon="volume-high" label="Loud siren" keyName="siren" />
         <Row icon="pulse" label="Continuous beep" keyName="continuousBeep" />

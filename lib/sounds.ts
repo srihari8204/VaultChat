@@ -91,10 +91,17 @@ export function playReceived(): Promise<void> { return blip('recv', RECEIVED, 0.
 
 // ── Call ringtone (looping) ─────────────────────────────────────
 let ringSnd: Audio.Sound | null = null;
+// Bumped by every start, preview and stop. Loading a tone takes a moment: if
+// the ring was stopped meanwhile (call answered, settings screen left), the
+// sound that arrives late must not start — nothing would be left to stop it,
+// and the call ringtone loops.
+let ringGen = 0;
 
 export async function startRingtone(): Promise<void> {
   await stopRingtone();
+  const gen = ringGen;
   const p = await getSoundPrefs();
+  if (gen !== ringGen) return;
   // Prefer the phone's OWN default ringtone on Android (what users expect);
   // fall back to a bundled tone if the native module isn't available (Expo Go).
   if (nativeRingAvailable()) {
@@ -103,15 +110,19 @@ export async function startRingtone(): Promise<void> {
     await ensureAudioMode();
     const rt = RINGTONES.find(r => r.id === p.ringtone) || RINGTONES[0];
     try {
-      const { sound } = await Audio.Sound.createAsync(rt.asset, { isLooping: true, volume: 1.0, shouldPlay: true });
+      const { sound } = await Audio.Sound.createAsync(rt.asset, { isLooping: true, volume: 1.0, shouldPlay: false });
+      if (gen !== ringGen) { sound.unloadAsync().catch(() => {}); return; }
       ringSnd = sound;
+      await sound.playAsync();
     } catch {}
+    if (gen !== ringGen) return;
   }
   if (p.vibrate && Platform.OS === 'android') {
     try { Vibration.vibrate([0, 700, 800], true); } catch {}
   }
 }
 export async function stopRingtone(): Promise<void> {
+  ringGen++;
   try { Vibration.cancel(); } catch {}
   if (nativeRingAvailable()) { try { VaultCalls.stopSystemRingtone(); } catch {} }
   if (ringSnd) {
@@ -123,14 +134,18 @@ export async function stopRingtone(): Promise<void> {
 // ── Preview a ringtone once (settings screen) ───────────────────
 export async function previewRingtone(id: string): Promise<void> {
   await stopRingtone();
+  const gen = ringGen;
   await ensureAudioMode();
   const rt = RINGTONES.find(r => r.id === id) || RINGTONES[0];
   try {
-    const { sound } = await Audio.Sound.createAsync(rt.asset, { volume: 1.0, shouldPlay: true });
+    const { sound } = await Audio.Sound.createAsync(rt.asset, { volume: 1.0, shouldPlay: false });
+    // Stopped, or another tone picked, while this one was loading.
+    if (gen !== ringGen) { sound.unloadAsync().catch(() => {}); return; }
     ringSnd = sound;
     sound.setOnPlaybackStatusUpdate((st: any) => {
       if (st?.isLoaded && st.didJustFinish) { sound.unloadAsync().catch(() => {}); if (ringSnd === sound) ringSnd = null; }
     });
+    await sound.playAsync();
   } catch {}
 }
 

@@ -10,31 +10,25 @@ import { Ionicons } from '@expo/vector-icons';
 // 4. App Lock — link to Device MFA in Settings
 // 5. Export — where chat export and the Vault file-list export live
 //
-// Every control here does something. The lock-after timer and the four
-// "privacy" switches that used to be on this screen only wrote a SecureStore
-// blob that nothing in the app ever read, so they were removed.
+// Every control here does something. The lock-after timer, the four "privacy"
+// switches and the in-screen "fake PIN" that used to be on this screen only
+// wrote SecureStore values that nothing in the app ever read, so they were
+// removed (the real decoy is the Duress PIN screen).
 
-import { BRAND_ACCENT } from '../constants/theme';
-import React, { useState, useEffect } from 'react';
+import { brandAlpha, type Palette } from '../constants/theme';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet,
   ScrollView, Alert, ActivityIndicator,
-  Modal, TextInput, Share,
+  Modal, Share,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as SecureStore from 'expo-secure-store';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
 import { createSyncCode, getSettings, updateSettings } from '../lib/chatService';
 import { friendlyError } from '../lib/friendlyError';
-import KeyboardAvoid from '../components/ui/KeyboardAvoid';
-
-// ─────────────────────────────────────────────────────────────────
-// Types
-// ─────────────────────────────────────────────────────────────────
-
-interface VaultSettings {
-  fakePinEnabled:     boolean;
-}
+import { useTheme } from '../lib/theme';
 
 // ─────────────────────────────────────────────────────────────────
 // Constants
@@ -48,44 +42,22 @@ const DISAPPEAR_OPTIONS: { label: string; seconds: number }[] = [
   { label: '90 days',  seconds: 90 * 86400 },
 ];
 
-const DEFAULT_SETTINGS: VaultSettings = {
-  fakePinEnabled:    false,
-};
-
-// ─────────────────────────────────────────────────────────────────
-// Generate temp chat code — 8 chars, alphanumeric
-// ─────────────────────────────────────────────────────────────────
-
-function generateCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let code = '';
-  for (let i = 0; i < 8; i++) {
-    code += chars[Math.floor(Math.random() * chars.length)];
-  }
-  // Format as XXXX-XXXX
-  return code.slice(0, 4) + '-' + code.slice(4);
-}
-
 // ─────────────────────────────────────────────────────────────────
 // Main Screen
 // ─────────────────────────────────────────────────────────────────
 
 export default function VaultFeaturesScreen() {
   const router = useRouter();
-
-  const [settings,      setSettings]      = useState<VaultSettings>(DEFAULT_SETTINGS);
+  const insets = useSafeAreaInsets();
+  const { colors } = useTheme();
+  const styles = useMemo(() => makeStyles(colors), [colors]);
+  const modalStyles = useMemo(() => makeModalStyles(colors), [colors]);
 
   // Temp chat code
   const [chatCode,      setChatCode]      = useState<string | null>(null);
   const [codeExpiry,    setCodeExpiry]    = useState<string | null>(null);
   const [generatingCode,setGeneratingCode]= useState(false);
   const [codeCopied,    setCodeCopied]    = useState(false);
-
-  // Fake PIN modal
-  const [showFakePin,   setShowFakePin]   = useState(false);
-  const [fakePin,       setFakePin]       = useState('');
-  const [fakePinConfirm,setFakePinConfirm]= useState('');
-  const [savingFakePin, setSavingFakePin] = useState(false);
 
   // Disappear picker modal
   const [showDisappear, setShowDisappear] = useState(false);
@@ -124,9 +96,6 @@ export default function VaultFeaturesScreen() {
 
   const loadSettings = async () => {
     try {
-      const raw = await SecureStore.getItemAsync('vault_features_settings');
-      if (raw) setSettings({ ...DEFAULT_SETTINGS, ...JSON.parse(raw) });
-
       const code   = await SecureStore.getItemAsync('vault_chat_code');
       const expiry = await SecureStore.getItemAsync('vault_chat_code_expiry');
       if (code && expiry) {
@@ -141,16 +110,6 @@ export default function VaultFeaturesScreen() {
         }
       }
     } catch {}
-  };
-
-  const saveSetting = async (key: keyof VaultSettings, value: any) => {
-    const updated = { ...settings, [key]: value };
-    setSettings(updated);
-    // Device-local preferences (no server enforcement layer).
-    await SecureStore.setItemAsync(
-      'vault_features_settings',
-      JSON.stringify(updated)
-    );
   };
 
   // ── Generate temp chat code ───────────────────────────────────
@@ -208,53 +167,20 @@ export default function VaultFeaturesScreen() {
     ]);
   };
 
-  // ── Fake PIN ──────────────────────────────────────────────────
-  const handleSaveFakePin = async () => {
-    if (fakePin.length !== 8) {
-      Alert.alert('Error', 'Fake PIN must be 8 digits');
-      return;
-    }
-    if (fakePin !== fakePinConfirm) {
-      Alert.alert('Error', 'PINs do not match');
-      return;
-    }
-    // Check it's different from real PIN
-    const realPin = await SecureStore.getItemAsync('vault_pin');
-    if (fakePin === realPin) {
-      Alert.alert('Error', 'Fake PIN must be different from your real PIN');
-      return;
-    }
-
-    setSavingFakePin(true);
-    try {
-      await SecureStore.setItemAsync('vault_fake_pin', fakePin);
-      await saveSetting('fakePinEnabled', true);
-      setShowFakePin(false);
-      setFakePin('');
-      setFakePinConfirm('');
-      Alert.alert(
-        'Decoy Mode Enabled',
-        'When someone enters this PIN, they will see an empty VaultChat account with no messages or contacts.'
-      );
-    } catch (e: any) {
-      Alert.alert('Error', friendlyError(e, 'Could not save the PIN.'));
-    } finally {
-      setSavingFakePin(false);
-    }
-  };
-
-  const handleDisableFakePin = async () => {
-    Alert.alert('Disable Decoy Mode', 'Remove the fake PIN?', [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Disable', style: 'destructive',
-        onPress: async () => {
-          await SecureStore.deleteItemAsync('vault_fake_pin');
-          await saveSetting('fakePinEnabled', false);
-        },
-      },
-    ]);
-  };
+  // The code is good for five minutes. Without this the screen went on showing
+  // "Expires in 5m" (and then a dead code) for as long as it stayed open.
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!codeExpiry) return;
+    const id = setInterval(() => {
+      if (new Date(codeExpiry).getTime() <= Date.now()) {
+        setChatCode(null); setCodeExpiry(null);
+        SecureStore.deleteItemAsync('vault_chat_code').catch(() => {});
+        SecureStore.deleteItemAsync('vault_chat_code_expiry').catch(() => {});
+      } else setTick(t => t + 1);
+    }, 15000);
+    return () => clearInterval(id);
+  }, [codeExpiry]);
 
   // ── Format expiry time ────────────────────────────────────────
   const formatExpiry = (expiryStr: string): string => {
@@ -262,8 +188,8 @@ export default function VaultFeaturesScreen() {
     const diff   = expiry.getTime() - Date.now();
     const h      = Math.floor(diff / 3600000);
     const m      = Math.floor((diff % 3600000) / 60000);
-    if (h <= 0 && m <= 0) return 'Expired';
-    if (h === 0) return `Expires in ${m}m`;
+    if (diff <= 0) return 'Expired';
+    if (h === 0) return m < 1 ? 'Expires in under a minute' : `Expires in ${m}m`;
     return `Expires in ${h}h ${m}m`;
   };
 
@@ -274,9 +200,9 @@ export default function VaultFeaturesScreen() {
     <View style={styles.container}>
 
       {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => router.back()}>
-          <Ionicons name="arrow-back" size={26} color={BRAND_ACCENT} />
+      <View style={[styles.header, { paddingTop: insets.top + 12 }]}>
+        <TouchableOpacity onPress={() => router.back()} hitSlop={10} accessibilityRole="button" accessibilityLabel="Back">
+          <Ionicons name="arrow-back" size={26} color={colors.primary} />
         </TouchableOpacity>
         <View style={styles.headerCenter}>
           <Text style={styles.headerTitle}>Vault Features</Text>
@@ -295,7 +221,7 @@ export default function VaultFeaturesScreen() {
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionIcon}>🔗</Text>
-            <View>
+            <View style={{ flex: 1 }}>
               <Text style={styles.sectionTitle}>Temp Chat Code</Text>
               <Text style={styles.sectionDesc}>
                 Single-use invite code — expires in 5 minutes
@@ -352,7 +278,7 @@ export default function VaultFeaturesScreen() {
         <View style={styles.section}>
           <View style={styles.sectionHeader}>
             <Text style={styles.sectionIcon}>⏱️</Text>
-            <View>
+            <View style={{ flex: 1 }}>
               <Text style={styles.sectionTitle}>Disappearing Messages</Text>
               <Text style={styles.sectionDesc}>
                 Default timer for new chats you start
@@ -374,7 +300,7 @@ export default function VaultFeaturesScreen() {
             <Text style={styles.pickerLabel}>Default timer</Text>
             <View style={styles.pickerValue}>
               <Text style={styles.pickerValueText}>{disappearLabel}</Text>
-              <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+              <Ionicons name="chevron-forward" size={18} color={colors.textFaint} />
             </View>
           </TouchableOpacity>
 
@@ -401,7 +327,7 @@ export default function VaultFeaturesScreen() {
                 Set a separate PIN that opens a believable decoy vault — real and cryptographically isolated from your data.
               </Text>
             </View>
-            <Ionicons name="chevron-forward" size={18} color="#9CA3AF" style={{ marginLeft: 'auto' }} />
+            <Ionicons name="chevron-forward" size={18} color={colors.textFaint} style={{ marginLeft: 'auto' }} />
           </View>
         </TouchableOpacity>
 
@@ -416,7 +342,7 @@ export default function VaultFeaturesScreen() {
                 Lock VaultChat with your device PIN, fingerprint or face. Turn on Device MFA in Settings.
               </Text>
             </View>
-            <Ionicons name="chevron-forward" size={18} color="#9CA3AF" style={{ marginLeft: 'auto' }} />
+            <Ionicons name="chevron-forward" size={18} color={colors.textFaint} style={{ marginLeft: 'auto' }} />
           </View>
         </TouchableOpacity>
 
@@ -437,7 +363,7 @@ export default function VaultFeaturesScreen() {
               <Text style={styles.exportTitle}>Export a Chat</Text>
               <Text style={styles.exportDesc}>Save a chat as text or HTML — the file is not encrypted</Text>
             </View>
-            <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+            <Ionicons name="chevron-forward" size={18} color={colors.textFaint} />
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -449,7 +375,7 @@ export default function VaultFeaturesScreen() {
               <Text style={styles.exportTitle}>Vault File List</Text>
               <Text style={styles.exportDesc}>Open the Vault to export the list of your files — not the files themselves</Text>
             </View>
-            <Ionicons name="chevron-forward" size={18} color="#9CA3AF" />
+            <Ionicons name="chevron-forward" size={18} color={colors.textFaint} />
           </TouchableOpacity>
         </View>
 
@@ -468,7 +394,7 @@ export default function VaultFeaturesScreen() {
           activeOpacity={1}
           onPress={() => setShowDisappear(false)}
         >
-          <View style={modalStyles.panel}>
+          <View style={[modalStyles.panel, { paddingBottom: 20 + insets.bottom }]}>
             <View style={modalStyles.handle} />
             <Text style={modalStyles.title}>Disappearing Messages</Text>
             {DISAPPEAR_OPTIONS.map(opt => (
@@ -490,7 +416,7 @@ export default function VaultFeaturesScreen() {
                   {opt.label}
                 </Text>
                 {disappearSeconds === opt.seconds && (
-                  <Ionicons name="checkmark" size={16} color={BRAND_ACCENT} />
+                  <Ionicons name="checkmark" size={16} color={colors.primary} />
                 )}
               </TouchableOpacity>
             ))}
@@ -498,93 +424,26 @@ export default function VaultFeaturesScreen() {
         </TouchableOpacity>
       </Modal>
 
-      {/* ── Fake PIN setup modal ── */}
-      <Modal
-        visible={showFakePin}
-        transparent
-        animationType="slide"
-        onRequestClose={() => setShowFakePin(false)}
-      >
-        <KeyboardAvoid style={{ flex: 1 }}>
-        <TouchableOpacity
-          style={modalStyles.overlay}
-          activeOpacity={1}
-          onPress={() => setShowFakePin(false)}
-        >
-          <View style={modalStyles.panel}>
-            <View style={modalStyles.handle} />
-            <Text style={modalStyles.title}>🎭 Set Decoy PIN</Text>
-            <Text style={modalStyles.subtitle}>
-              When this PIN is entered, a clean empty account is shown.
-              Your real messages stay hidden.
-            </Text>
-
-            <Text style={modalStyles.inputLabel}>Fake PIN (8 digits)</Text>
-            <TextInput
-              style={modalStyles.pinInput}
-              value={fakePin}
-              onChangeText={v => setFakePin(v.replace(/[^0-9]/g, ''))}
-              keyboardType="number-pad"
-              maxLength={8}
-              secureTextEntry
-              placeholder="8-digit PIN"
-              placeholderTextColor="#6B7280"
-            />
-
-            <Text style={modalStyles.inputLabel}>Confirm Fake PIN</Text>
-            <TextInput
-              style={modalStyles.pinInput}
-              value={fakePinConfirm}
-              onChangeText={v => setFakePinConfirm(v.replace(/[^0-9]/g, ''))}
-              keyboardType="number-pad"
-              maxLength={8}
-              secureTextEntry
-              placeholder="Confirm PIN"
-              placeholderTextColor="#6B7280"
-            />
-
-            <View style={modalStyles.btnRow}>
-              <TouchableOpacity
-                style={modalStyles.cancelBtn}
-                onPress={() => { setShowFakePin(false); setFakePin(''); setFakePinConfirm(''); }}
-              >
-                <Text style={modalStyles.cancelText}>Cancel</Text>
-              </TouchableOpacity>
-              <TouchableOpacity
-                style={[modalStyles.confirmBtn, savingFakePin && modalStyles.confirmBtnDim]}
-                onPress={handleSaveFakePin}
-                disabled={savingFakePin}
-              >
-                {savingFakePin
-                  ? <ActivityIndicator color="#FFFFFF" size="small" />
-                  : <Text style={modalStyles.confirmText}>Enable Decoy</Text>
-                }
-              </TouchableOpacity>
-            </View>
-          </View>
-        </TouchableOpacity>
-        </KeyboardAvoid>
-      </Modal>
     </View>
   );
 }
 
 // ─────────────────────────────────────────────────────────────────
-// Styles
+// Styles — from the active palette. They were fixed light colours (white
+// panels, black titles), so the screen stayed white in dark mode.
 // ─────────────────────────────────────────────────────────────────
 
-const styles = StyleSheet.create({
-  container:    { flex: 1, backgroundColor: '#FFFFFF' },
+const makeStyles = (c: Palette) => StyleSheet.create({
+  container:    { flex: 1, backgroundColor: c.bg },
   header: {
     flexDirection: 'row', alignItems: 'center',
-    backgroundColor: '#F9FAFB',
-    paddingTop: 48, paddingBottom: 12, paddingHorizontal: 16,
-    borderBottomWidth: 0.5, borderBottomColor: '#E5E7EB', gap: 12,
+    backgroundColor: c.card,
+    paddingBottom: 12, paddingHorizontal: 16,
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border, gap: 12,
   },
-  back:          { fontSize: 28, color: BRAND_ACCENT, fontWeight: 'bold' },
   headerCenter:  { flex: 1 },
-  headerTitle:   { fontSize: 18, fontWeight: 'bold', color: '#000000' },
-  headerSub:     { fontSize: 9, color: BRAND_ACCENT, marginTop: 1, fontWeight: 'bold' },
+  headerTitle:   { fontSize: 18, fontWeight: 'bold', color: c.text },
+  headerSub:     { fontSize: 9, color: c.primary, marginTop: 1, fontWeight: 'bold' },
   headerBadge:   { fontSize: 22 },
 
   scroll:        { flex: 1 },
@@ -592,69 +451,68 @@ const styles = StyleSheet.create({
 
   // Section
   section: {
-    backgroundColor: '#F9FAFB',
-    borderRadius: 14, borderWidth: 0.5, borderColor: '#E5E7EB',
+    backgroundColor: c.card,
+    borderRadius: 14, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border,
     padding: 16, marginBottom: 12,
   },
   sectionHeader: {
     flexDirection: 'row', alignItems: 'flex-start', gap: 12, marginBottom: 14,
   },
   sectionIcon:   { fontSize: 26, marginTop: 2 },
-  sectionTitle:  { fontSize: 15, fontWeight: 'bold', color: '#000000', marginBottom: 3 },
-  sectionDesc:   { fontSize: 12, color: '#6B7280', lineHeight: 17 },
+  sectionTitle:  { fontSize: 15, fontWeight: 'bold', color: c.text, marginBottom: 3 },
+  sectionDesc:   { fontSize: 12, color: c.textDim, lineHeight: 17 },
 
   // Temp chat code
   codeCard: {
-    backgroundColor: '#FFFFFF', borderRadius: 12,
-    borderWidth: 0.5, borderColor: '#E5E7EB',
+    backgroundColor: c.bg, borderRadius: 12,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: c.border,
     padding: 14, alignItems: 'center', gap: 6,
   },
   codeValue: {
-    fontSize: 28, fontWeight: 'bold', color: BRAND_ACCENT,
+    fontSize: 28, fontWeight: 'bold', color: c.primary,
     letterSpacing: 3, fontFamily: 'monospace',
   },
-  codeExpiry:   { fontSize: 11, color: '#6B7280', marginBottom: 4 },
+  codeExpiry:   { fontSize: 11, color: c.textDim, marginBottom: 4 },
   codeActions:  { flexDirection: 'row', gap: 8, marginTop: 4 },
   codeBtn: {
-    backgroundColor: '#F3F4F6', borderRadius: 8,
-    borderWidth: 0.5, borderColor: '#E5E7EB',
+    backgroundColor: c.surfaceSolid, borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: c.border,
     paddingHorizontal: 12, paddingVertical: 7,
   },
-  codeBtnCopied:    { backgroundColor: '#D1FAE5', borderColor: BRAND_ACCENT },
-  codeBtnRevoke:    { borderColor: '#FF4D6D44' },
-  codeBtnText:      { fontSize: 12, color: '#000000' },
-  codeBtnTextRevoke:{ color: '#FF4D6D' },
+  codeBtnCopied:    { backgroundColor: brandAlpha(0.18), borderColor: c.primary },
+  codeBtnRevoke:    { borderColor: c.danger },
+  codeBtnText:      { fontSize: 12, color: c.text },
+  codeBtnTextRevoke:{ color: c.danger },
 
   actionBtn: {
-    backgroundColor: BRAND_ACCENT, borderRadius: 10,
+    backgroundColor: c.primary, borderRadius: 10,
     paddingVertical: 12, alignItems: 'center',
   },
-  actionBtnDim:   { backgroundColor: '#D1FAE5' },
+  actionBtnDim:   { opacity: 0.6 },
   actionBtnText:  { color: '#FFFFFF', fontWeight: 'bold', fontSize: 14 },
 
   // Picker row
   pickerRow: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-    backgroundColor: '#F3F4F6', borderRadius: 10,
-    borderWidth: 0.5, borderColor: '#E5E7EB',
+    backgroundColor: c.surfaceSolid, borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: c.border,
     paddingHorizontal: 14, paddingVertical: 12,
   },
-  pickerLabel:      { fontSize: 14, color: '#000000' },
+  pickerLabel:      { fontSize: 14, color: c.text },
   pickerValue:      { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  pickerValueText:  { fontSize: 14, color: BRAND_ACCENT, fontWeight: 'bold' },
-  pickerChevron:    { fontSize: 18, color: '#6B7280' },
+  pickerValueText:  { fontSize: 14, color: c.primary, fontWeight: 'bold' },
 
   // Info banner
   infoBanner: {
-    backgroundColor: '#D1FAE520', borderRadius: 8,
-    borderWidth: 0.5, borderColor: BRAND_ACCENT + '33',
+    backgroundColor: brandAlpha(0.12), borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: brandAlpha(0.3),
     paddingHorizontal: 12, paddingVertical: 7, marginTop: 10,
   },
-  infoBannerText: { fontSize: 12, color: BRAND_ACCENT, lineHeight: 17 },
+  infoBannerText: { fontSize: 12, color: c.text, lineHeight: 17 },
 
   // Toggle section
   toggleSectionLabel: {
-    fontSize: 10, fontWeight: 'bold', color: '#6B7280',
+    fontSize: 10, fontWeight: 'bold', color: c.textDim,
     letterSpacing: 0.8, marginBottom: 10,
   },
 
@@ -662,63 +520,36 @@ const styles = StyleSheet.create({
   exportRow: {
     flexDirection: 'row', alignItems: 'center',
     paddingVertical: 12, gap: 12,
-    borderBottomWidth: 0.5, borderBottomColor: '#F3F4F6',
+    borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.separator,
   },
   exportIcon:    { fontSize: 22 },
   exportInfo:    { flex: 1 },
-  exportTitle:   { fontSize: 13, fontWeight: 'bold', color: '#000000', marginBottom: 2 },
-  exportDesc:    { fontSize: 11, color: '#6B7280' },
-  exportChevron: { fontSize: 18, color: '#6B7280' },
+  exportTitle:   { fontSize: 13, fontWeight: 'bold', color: c.text, marginBottom: 2 },
+  exportDesc:    { fontSize: 11, color: c.textDim },
 });
 
-const modalStyles = StyleSheet.create({
+const makeModalStyles = (c: Palette) => StyleSheet.create({
   overlay:  { flex: 1, backgroundColor: '#00000088', justifyContent: 'flex-end' },
   panel: {
-    backgroundColor: '#F9FAFB',
+    backgroundColor: c.card,
     borderTopLeftRadius: 20, borderTopRightRadius: 20,
-    padding: 20, paddingBottom: 36,
+    padding: 20,
   },
   handle: {
-    width: 40, height: 4, backgroundColor: '#E5E7EB',
+    width: 40, height: 4, backgroundColor: c.border,
     borderRadius: 2, alignSelf: 'center', marginBottom: 16,
   },
   title: {
-    fontSize: 17, fontWeight: 'bold', color: '#000000',
+    fontSize: 17, fontWeight: 'bold', color: c.text,
     textAlign: 'center', marginBottom: 8,
-  },
-  subtitle: {
-    fontSize: 13, color: '#6B7280', textAlign: 'center',
-    lineHeight: 19, marginBottom: 16,
   },
   option: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
     paddingVertical: 14, paddingHorizontal: 16, borderRadius: 10,
-    marginBottom: 6, backgroundColor: '#F3F4F6',
-    borderWidth: 0.5, borderColor: '#E5E7EB',
+    marginBottom: 6, backgroundColor: c.surfaceSolid,
+    borderWidth: StyleSheet.hairlineWidth, borderColor: c.border,
   },
-  optionActive:     { backgroundColor: '#D1FAE5', borderColor: BRAND_ACCENT },
-  optionText:       { fontSize: 15, color: '#000000' },
-  optionTextActive: { color: BRAND_ACCENT, fontWeight: 'bold' },
-  checkmark:        { fontSize: 16, color: BRAND_ACCENT, fontWeight: 'bold' },
-  inputLabel:       { fontSize: 11, color: '#6B7280', marginBottom: 6, marginTop: 4 },
-  pinInput: {
-    backgroundColor: '#F3F4F6', borderRadius: 10,
-    borderWidth: 0.5, borderColor: '#E5E7EB',
-    paddingHorizontal: 14, paddingVertical: 11,
-    color: '#000000', fontSize: 20,
-    letterSpacing: 4, textAlign: 'center', marginBottom: 12,
-  },
-  btnRow:       { flexDirection: 'row', gap: 10, marginTop: 8 },
-  cancelBtn: {
-    flex: 1, backgroundColor: '#F3F4F6', borderRadius: 10,
-    borderWidth: 0.5, borderColor: '#E5E7EB',
-    paddingVertical: 13, alignItems: 'center',
-  },
-  cancelText:   { color: '#6B7280', fontWeight: 'bold' },
-  confirmBtn: {
-    flex: 1, backgroundColor: BRAND_ACCENT,
-    borderRadius: 10, paddingVertical: 13, alignItems: 'center',
-  },
-  confirmBtnDim:  { backgroundColor: '#D1FAE5' },
-  confirmText:    { color: '#FFFFFF', fontWeight: 'bold', fontSize: 15 },
+  optionActive:     { backgroundColor: brandAlpha(0.18), borderColor: c.primary },
+  optionText:       { fontSize: 15, color: c.text },
+  optionTextActive: { color: c.primary, fontWeight: 'bold' },
 });

@@ -3,9 +3,10 @@
 // Runs a backup when one is due, honoring the user's settings:
 //   • frequency: daily (default) | weekly | monthly | manual
 //   • network:   'wifi' (default — Wi-Fi only) | 'any' (Wi-Fi or mobile data)
-// Auto-backup is silent, so it needs the backup passphrase stored securely
-// (captured the first time the user runs a manual backup). Without it, auto
-// backup is skipped (manual still works).
+// Auto-backup is silent: the backup key is account-managed (lib/cloudBackup),
+// so there is no passphrase to ask for.
+//
+// A backup holds messages and settings only — no photos, videos or files.
 
 import NetInfo from '@react-native-community/netinfo';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -16,11 +17,10 @@ const SETTINGS_KEY = 'vc_backup_settings';
 export interface BackupSettings {
   frequency: 'daily' | 'weekly' | 'monthly' | 'manual';
   network: 'wifi' | 'any';
-  includeVideos: boolean;
   lastBackupAt: number;
 }
 export const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
-  frequency: 'daily', network: 'wifi', includeVideos: false, lastBackupAt: 0,
+  frequency: 'daily', network: 'wifi', lastBackupAt: 0,
 };
 
 const INTERVAL_MS: Record<string, number> = {
@@ -60,9 +60,13 @@ export async function runScheduledBackupIfDue(): Promise<void> {
     // No passphrase: the backup key is account-managed. Local file always;
     // Google Drive SILENTLY (interactive=false) — only if already signed in, so
     // auto-backup never pops a sign-in dialog.
-    await writeLocalBackup(new Date()).catch(() => {});
-    await backupToGoogleDrive(false).catch(() => {});
-    await saveBackupSettings({ ...s, lastBackupAt: Date.now() });
+    const local = await writeLocalBackup(new Date()).then(() => true, () => false);
+    const drive = await backupToGoogleDrive(false).then(() => true, () => false);
+    // Only a backup that was actually written resets the timer; a failed run
+    // used to count, and then nothing was tried again for a day, week or month.
+    // markBackupDone re-reads the settings: the user may have changed them
+    // while the backup was running.
+    if (local || drive) await markBackupDone();
   } catch { /* never let a backup attempt crash startup */ }
 }
 

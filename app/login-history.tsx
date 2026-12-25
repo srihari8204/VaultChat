@@ -21,6 +21,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
@@ -44,6 +45,7 @@ export default function LoginHistoryScreen() {
   const { colors } = useTheme();
   const S = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [rows,       setRows]       = useState<SessionRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -64,7 +66,7 @@ export default function LoginHistoryScreen() {
   useEffect(() => {
     (async () => {
       const cached = await readCache<SessionRow[]>(CACHE_KEY);
-      if (cached) { setRows(cached); setLoading(false); }
+      if (Array.isArray(cached)) { setRows(cached); setLoading(false); }
       await fetchAll();
       setLoading(false);
     })();
@@ -86,7 +88,11 @@ export default function LoginHistoryScreen() {
         { text: 'Sign out', style: 'destructive', onPress: async () => {
             try {
               await revokeSession(row.id);
-              setRows(prev => prev.filter(r => r.id !== row.id));
+              setRows(prev => {
+                const next = prev.filter(r => r.id !== row.id);
+                writeCache(CACHE_KEY, next);   // or the signed-out device is back on the next (offline) open
+                return next;
+              });
             } catch (e: any) {
               Alert.alert('Could not revoke', friendlyError(e, "Couldn't sign that device out. Please try again."));
             }
@@ -125,6 +131,9 @@ export default function LoginHistoryScreen() {
   }
 
   const others = rows.filter(r => !r.isCurrent);
+  // If the server could not tell which row is this device, every row would
+  // offer "Sign out" — including this one. Offer none until it can.
+  const hasCurrent = rows.some(r => r.isCurrent);
 
   return (
     <View style={S.screen}>
@@ -147,11 +156,13 @@ export default function LoginHistoryScreen() {
         data={rows}
         keyExtractor={(r) => r.id}
         refreshControl={<RefreshControl tintColor={colors.primary} refreshing={refreshing} onRefresh={onRefresh} />}
-        contentContainerStyle={{ paddingBottom: 24 }}
+        contentContainerStyle={{ paddingBottom: 24 + insets.bottom }}
         ListHeaderComponent={
           <View style={S.intro}>
             <Text style={S.introTxt}>
-              {rows.length} signed-in device{rows.length === 1 ? '' : 's'}. Tap any other device to sign it out remotely.
+              {rows.length} signed-in device{rows.length === 1 ? '' : 's'}. {hasCurrent || rows.length === 0
+                ? 'Tap any other device to sign it out remotely.'
+                : "This device couldn't be picked out of the list, so signing out from here is off for now. Pull down to refresh."}
             </Text>
           </View>
         }
@@ -160,7 +171,7 @@ export default function LoginHistoryScreen() {
             style={[S.row, r.isCurrent && S.rowCurrent]}
             onPress={() => onRevoke(r)}
             activeOpacity={r.isCurrent ? 1 : 0.7}
-            disabled={r.isCurrent}
+            disabled={r.isCurrent || !hasCurrent}
           >
             <View style={{ flex: 1 }}>
               <View style={S.rowTop}>
@@ -172,11 +183,11 @@ export default function LoginHistoryScreen() {
               </Text>
               <Text style={S.rowSubSmall}>Signed in {formatRelative(r.createdAt)} · expires {formatRelative(r.expiresAt)}</Text>
             </View>
-            {!r.isCurrent && <Text style={S.revokeTxt}>Sign out</Text>}
+            {!r.isCurrent && hasCurrent && <Text style={S.revokeTxt}>Sign out</Text>}
           </TouchableOpacity>
         )}
         ListFooterComponent={
-          others.length > 0 ? (
+          hasCurrent && others.length > 0 ? (
             <TouchableOpacity style={S.revokeAllBtn} onPress={onRevokeAllOthers} activeOpacity={0.85}>
               <Text style={S.revokeAllTxt}>Sign out all other devices ({others.length})</Text>
             </TouchableOpacity>

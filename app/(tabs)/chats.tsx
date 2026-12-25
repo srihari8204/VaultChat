@@ -186,6 +186,7 @@ export default function ChatsScreen() {
       try {
         if (await AsyncStorage.getItem('vc_restore_prompted')) return;
         const meta = await cloudBackupMeta();
+        if (meta.unknown) return;   // couldn't check (offline): ask again next launch, don't record "asked"
         await AsyncStorage.setItem('vc_restore_prompted', '1');
         if (meta.exists) {
           Alert.alert(
@@ -208,6 +209,7 @@ export default function ChatsScreen() {
     (async () => {
       try {
         const s = await getSocket();
+        if (cancelled) return;                     // unmounted while connecting: attach nothing
         const refresh = () => scheduleRefresh();   // P1.2: coalesced, history-free refetch
         const onPresence = (e: { userId: string; online: boolean; lastSeenAt: string | null }) => {
           if (!e?.userId) return;
@@ -232,12 +234,17 @@ export default function ChatsScreen() {
         s.on('presence_changed', onPresence);
         s.on('typing_start', onTyping);
         s.on('typing_stop', onTypingStop);
-        if (!cancelled) off = () => {
+        off = () => {
           s.off('new_message', refresh); s.off('message_deleted', refresh);
           s.off('message_edited', refresh); s.off('presence_changed', onPresence);
           s.off('typing_start', onTyping); s.off('typing_stop', onTypingStop);
         };
-      } catch (e: any) { if (!cancelled) setError(friendlyError(e, 'Realtime unavailable')); }
+        if (cancelled) off();
+      } catch {
+        // The socket being down is ConnectionBanner's to report. Putting it in
+        // the list error showed a red bar over a list that had loaded fine, and
+        // nothing cleared it when the socket came back.
+      }
     })();
     return () => { cancelled = true; if (off) off(); };
   }, [scheduleRefresh]);
@@ -316,8 +323,12 @@ export default function ChatsScreen() {
   const bulkRun = async (fn: (id: string) => Promise<any>) => {
     const ids = [...selected];
     exitSelect();
-    for (const id of ids) { try { await fn(id); } catch {} }
-    fetchList();
+    let failed = 0;
+    for (const id of ids) { try { await fn(id); } catch { failed++; } }
+    // The reload puts back whatever the server refused; say so rather than
+    // letting those rows silently snap back.
+    await fetchList();
+    if (failed) setError(`Couldn't update ${failed} of ${ids.length} chat${ids.length > 1 ? 's' : ''}. Please try again.`);
   };
   const bulkPin     = () => bulkRun(id => { patch(id, { pinned: true });   return pinChat(id, true); });
   const bulkMute    = () => bulkRun(id => { patch(id, { muted: true });    return muteChat(id, true); });
@@ -329,8 +340,10 @@ export default function ChatsScreen() {
       { text: 'Delete', style: 'destructive', onPress: async () => {
         exitSelect();
         setChats(prev => prev.filter(c => !ids.includes(c.id)));
-        for (const id of ids) { try { await setHidden(id, true); } catch {} }
-        fetchList();
+        let failed = 0;
+        for (const id of ids) { try { await setHidden(id, true); } catch { failed++; } }
+        await fetchList();
+        if (failed) setError(`Couldn't delete ${failed} of ${ids.length} chat${ids.length > 1 ? 's' : ''}. Please try again.`);
       } },
     ]);
   };
@@ -627,7 +640,7 @@ const ChatRow = memo(function ChatRow({
             <Text style={S.rowName} numberOfLines={1}>{title}</Text>
             {chat.muted && <Ionicons name="volume-mute" size={15} color={colors.textFaint} style={{ marginLeft: 2 }} />}
             {chat.pinned && <Ionicons name="pin" size={14} color={colors.textFaint} style={{ marginLeft: 2 }} />}
-            <Text style={[S.rowTime, chat.unreadCount > 0 && { color: colors.primary, fontWeight: '700' }]}>{time}</Text>
+            <Text style={[S.rowTime, chat.unreadCount > 0 && { color: colors.primary, fontWeight: '700' }]} numberOfLines={1}>{time}</Text>
           </View>
           <View style={S.rowBottom}>
             {isTyping ? (
@@ -735,7 +748,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   rowPin: { fontSize: 11 },
   rowName: { color: c.text, fontSize: 16, fontWeight: '700', flexShrink: 1 },
   rowMuted: { fontSize: 12 },
-  rowTime: { color: c.textFaint, fontSize: 12, marginLeft: 'auto' },
+  rowTime: { color: c.textFaint, fontSize: 12, marginLeft: 'auto', flexShrink: 0 },
   rowBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   rowPreview: { color: c.textDim, fontSize: 14, flex: 1 },
   rowPreviewUnread: { color: c.text, fontWeight: '600' },

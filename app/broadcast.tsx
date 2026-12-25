@@ -5,10 +5,12 @@
 // join flow is replaced with a cross-platform modal.
 
 import { brandAlpha } from '../constants/theme';
-import React, { useState, useEffect, useCallback , useMemo} from 'react';
+import React, { useState, useEffect, useCallback , useMemo, useRef} from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, TextInput, Modal, Share, ActivityIndicator,
+  View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, TextInput, Modal, Share, ActivityIndicator, BackHandler,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
@@ -33,6 +35,7 @@ export default function BroadcastScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<unknown>(null);
@@ -50,6 +53,7 @@ export default function BroadcastScreen() {
   const [postsError, setPostsError] = useState<unknown>(null);
   const [postText, setPostText] = useState('');
   const [posting, setPosting] = useState(false);
+  const sending = useRef(false);   // a double tap must not broadcast the same post twice
 
   const load = useCallback(async () => {
     try {
@@ -98,8 +102,18 @@ export default function BroadcastScreen() {
     return () => { active = false; cleanup(); };
   }, [selected?.id]);
 
+  // Android Back returns from a channel to the list instead of leaving the screen.
+  useEffect(() => {
+    if (!selected) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      setSelected(null); setPosts([]); setPostsError(null);
+      return true;
+    });
+    return () => sub.remove();
+  }, [selected]);
+
   const create = async () => {
-    if (!name.trim()) return;
+    if (!name.trim() || busy) return;
     setBusy(true);
     try {
       const ch = await createChannel(name.trim(), desc.trim());
@@ -112,7 +126,7 @@ export default function BroadcastScreen() {
 
   const join = async () => {
     const code = joinCode.trim();
-    if (!code) return;
+    if (!code || busy) return;
     setBusy(true);
     try {
       const ch = await joinChannel(code);
@@ -141,23 +155,28 @@ export default function BroadcastScreen() {
   };
 
   const sendPost = async () => {
-    if (!postText.trim() || !selected) return;
+    if (!postText.trim() || !selected || sending.current) return;
+    sending.current = true;
     setPosting(true);
     try {
       const post = await postToChannel(selected.id, postText.trim());
-      setPosts(prev => [post, ...prev]);
+      // The live event for this post may already have added it.
+      setPosts(prev => prev.some(x => x.id === post.id) ? prev : [post, ...prev]);
       setPostText('');
     } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not post. Please try again.')); }
-    finally { setPosting(false); }
+    finally { sending.current = false; setPosting(false); }
   };
 
+  // The code is what joins a channel. (The message used to carry a
+  // vaultchat.app/channel/… link as well, which nothing opens.)
   const shareInvite = (ch: Channel) =>
-    Share.share({ message: `Join my VaultChat channel "${ch.name}"!\nCode: ${ch.inviteCode}\nhttps://vaultchat.app/channel/${ch.inviteCode}` });
+    Share.share({ message: `Join my VaultChat channel "${ch.name}"!\nIn VaultChat, open Broadcast Channels → Join Channel and enter this code: ${ch.inviteCode}` }).catch(() => {});
 
   // ── Channel detail view ──
   if (selected) {
+    const subs = selected.subscriberCount ?? 1;
     return (
-      <View style={s.container}>
+      <KeyboardAvoid style={s.container}>
         <Stack.Screen options={{ headerShown: false }} />
         <View style={s.header}>
           <TouchableOpacity onPress={() => { setSelected(null); setPosts([]); setPostsError(null); }} style={s.backBtn} hitSlop={10}>
@@ -171,7 +190,7 @@ export default function BroadcastScreen() {
 
         <View style={s.channelInfo}>
           <Text style={s.channelMeta}>
-            {(selected.subscriberCount ?? 1)} subscribers{selected.isAdmin ? ' • You are admin' : ''}
+            {subs} subscriber{subs === 1 ? '' : 's'}{selected.isAdmin ? ' • You are admin' : ''}
           </Text>
           {!!selected.description && <Text style={s.channelDesc}>{selected.description}</Text>}
         </View>
@@ -204,7 +223,7 @@ export default function BroadcastScreen() {
         )}
 
         {selected.isAdmin ? (
-          <View style={s.postBar}>
+          <View style={[s.postBar, { paddingBottom: 10 + insets.bottom }]}>
             <TextInput
               style={s.postInput}
               value={postText}
@@ -218,9 +237,9 @@ export default function BroadcastScreen() {
             </TouchableOpacity>
           </View>
         ) : (
-          <View style={s.readOnly}><Text style={s.readOnlyTxt}>Only the admin can post in this channel</Text></View>
+          <View style={[s.readOnly, { paddingBottom: 14 + insets.bottom }]}><Text style={s.readOnlyTxt}>Only the admin can post in this channel</Text></View>
         )}
-      </View>
+      </KeyboardAvoid>
     );
   }
 
@@ -266,13 +285,14 @@ export default function BroadcastScreen() {
               <View style={{ flex: 1 }}>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
                   <Text style={s.chName} numberOfLines={1}>{item.name}</Text>
-                  <Text style={s.chSubs}>{item.subscriberCount ?? 1} subs</Text>
+                  <Text style={s.chSubs}>{item.subscriberCount ?? 1} {(item.subscriberCount ?? 1) === 1 ? 'sub' : 'subs'}</Text>
                 </View>
                 <Text style={s.chLast} numberOfLines={1}>{item.lastPost || 'No posts yet'}</Text>
               </View>
               {item.isAdmin && <View style={s.adminBadge}><Text style={s.adminTxt}>Admin</Text></View>}
             </TouchableOpacity>
           )}
+          contentContainerStyle={{ paddingBottom: 16 + insets.bottom }}
           ListEmptyComponent={
             <View style={s.emptyBox}>
               <Text style={s.emptyTxt}>No channels yet</Text>
@@ -284,8 +304,8 @@ export default function BroadcastScreen() {
 
       {/* Create modal */}
       <Modal visible={showCreate} transparent animationType="slide" onRequestClose={() => setShowCreate(false)}>
-        <View style={s.modalBg}>
-          <View style={s.modal}>
+        <KeyboardAvoid style={s.modalBg}>
+          <View style={[s.modal, { paddingBottom: 24 + insets.bottom }]}>
             <Text style={s.modalTitle}>Create Broadcast Channel</Text>
             <TextInput style={s.modalInput} value={name} onChangeText={setName} placeholder="Channel name" placeholderTextColor={colors.textFaint} />
             <TextInput style={[s.modalInput, { height: 80, textAlignVertical: 'top' }]} value={desc} onChangeText={setDesc} placeholder="Description (optional)" placeholderTextColor={colors.textFaint} multiline />
@@ -294,13 +314,13 @@ export default function BroadcastScreen() {
             </TouchableOpacity>
             <TouchableOpacity onPress={() => setShowCreate(false)}><Text style={s.modalCancel}>Cancel</Text></TouchableOpacity>
           </View>
-        </View>
+        </KeyboardAvoid>
       </Modal>
 
       {/* Join modal */}
       <Modal visible={showJoin} transparent animationType="slide" onRequestClose={() => setShowJoin(false)}>
-        <View style={s.modalBg}>
-          <View style={s.modal}>
+        <KeyboardAvoid style={s.modalBg}>
+          <View style={[s.modal, { paddingBottom: 24 + insets.bottom }]}>
             <Text style={s.modalTitle}>Join a Channel</Text>
             <TextInput
               style={s.modalInput}
@@ -316,7 +336,7 @@ export default function BroadcastScreen() {
             </TouchableOpacity>
             <TouchableOpacity onPress={() => setShowJoin(false)}><Text style={s.modalCancel}>Cancel</Text></TouchableOpacity>
           </View>
-        </View>
+        </KeyboardAvoid>
       </Modal>
     </View>
   );

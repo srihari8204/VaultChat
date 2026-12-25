@@ -33,6 +33,10 @@ export default function VoiceSpeedPlayer() {
   const [duration, setDuration] = useState(parseInt(durParam || '0') || 0);
   const soundRef = useRef<Audio.Sound | null>(null);
   const progressAnim = useRef(new Animated.Value(0)).current;
+  const [failed, setFailed] = useState(false);
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+  const endedRef = useRef(false);
 
   // Waveform bars (simulated)
   const bars = useRef(Array.from({ length: 40 }, () => Math.random() * 0.7 + 0.3)).current;
@@ -48,44 +52,69 @@ export default function VoiceSpeedPlayer() {
         progressAnim.setValue(pct);
       }
       if (status.didJustFinish) {
+        endedRef.current = true;
         setIsPlaying(false);
         setPosition(0);
         progressAnim.setValue(0);
       }
     };
+    // Loaded once per message. It used to be reloaded on every speed change
+    // (speed was a dependency), which stopped playback and threw the position
+    // away; the speed chips set the rate on the loaded sound instead.
+    let cancel = false;
+    let mine: Audio.Sound | null = null;
     const loadAudio = async () => {
+      if (!uri) { setFailed(true); return; }
       try {
         const { sound, status } = await Audio.Sound.createAsync(
           { uri: uri as string },
-          { shouldPlay: false, rate: speed, shouldCorrectPitch: true },
+          { shouldPlay: false, rate: speedRef.current, shouldCorrectPitch: true },
           onPlaybackUpdateInEffect
         );
+        // Left the screen while it was loading: this sound was never handed to
+        // the cleanup below, so it is released here.
+        if (cancel) { sound.unloadAsync().catch(() => {}); return; }
+        mine = sound;
         soundRef.current = sound;
+        setFailed(false);
         if (status.isLoaded && status.durationMillis) {
           setDuration(Math.floor(status.durationMillis / 1000));
         }
-      } catch {}
+      } catch { if (!cancel) setFailed(true); }
     };
     loadAudio();
-    return () => { soundRef.current?.unloadAsync(); };
-  }, [uri, speed, progressAnim]);
+    return () => {
+      cancel = true;
+      mine?.unloadAsync().catch(() => {});
+      if (soundRef.current === mine) soundRef.current = null;
+    };
+  }, [uri, progressAnim]);
 
   const togglePlay = async () => {
     if (!soundRef.current) return;
-    if (isPlaying) {
-      await soundRef.current.pauseAsync();
-    } else {
-      await soundRef.current.playAsync();
-    }
+    try {
+      if (isPlaying) {
+        await soundRef.current.pauseAsync();
+      } else if (endedRef.current) {
+        // At the end the position stays at the end: Play did nothing.
+        endedRef.current = false;
+        await soundRef.current.replayAsync();
+      } else {
+        await soundRef.current.playAsync();
+      }
+    } catch { /* the sound was unloaded under us */ }
   };
 
   const skip = async (secs: number) => {
     if (!soundRef.current) return;
-    const status = await soundRef.current.getStatusAsync();
-    if (status.isLoaded) {
-      const newPos = Math.max(0, Math.min((status.positionMillis || 0) + secs * 1000, status.durationMillis || 0));
-      await soundRef.current.setPositionAsync(newPos);
-    }
+    try {
+      const status = await soundRef.current.getStatusAsync();
+      if (status.isLoaded) {
+        const newPos = Math.max(0, Math.min((status.positionMillis || 0) + secs * 1000, status.durationMillis || 0));
+        endedRef.current = false;
+        await soundRef.current.setPositionAsync(newPos);
+      }
+    } catch { /* the sound was unloaded under us */ }
   };
 
   const fmt = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, '0')}`;
@@ -106,6 +135,9 @@ export default function VoiceSpeedPlayer() {
         <View style={st.card}>
           {/* Sender */}
           <Text style={st.sender}>{senderName || 'Voice Message'}</Text>
+          {/* A message that would not load left working-looking controls that
+              did nothing. */}
+          {failed && <Text style={st.failed}>This voice message couldn&apos;t be loaded.</Text>}
 
           {/* Waveform */}
           <View style={st.waveform}>
@@ -157,9 +189,9 @@ export default function VoiceSpeedPlayer() {
               <TouchableOpacity
                 key={s}
                 style={[st.speedChip, speed === s && st.speedChipActive]}
-                onPress={async () => {
+                onPress={() => {
                   setSpeed(s);
-                  if (soundRef.current) await soundRef.current.setRateAsync(s, true);
+                  soundRef.current?.setRateAsync(s, true).catch(() => {});
                 }}
               >
                 <Text style={[st.speedTxt, speed === s && st.speedTxtActive]}>{s}x</Text>
@@ -171,7 +203,7 @@ export default function VoiceSpeedPlayer() {
         {/* Info */}
         <View style={st.infoCard}>
           <Text style={{ color: colors.textDim, fontSize: 12 }}>
-            🔐 Voice messages are encrypted in transit — end-to-end coverage is rolling out
+            🔐 Voice messages in one-to-one chats are end-to-end encrypted
           </Text>
         </View>
       </View>
@@ -183,6 +215,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: c.bg, justifyContent: 'center', padding: 20 },
   card: { backgroundColor: c.card, borderRadius: 24, padding: 24, borderWidth: 1, borderColor: c.border },
   sender: { color: c.text, fontSize: 18, fontWeight: '800', textAlign: 'center', marginBottom: 20 },
+  failed: { color: c.danger, fontSize: 13, textAlign: 'center', marginTop: -10, marginBottom: 16 },
   waveform: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 60, gap: 2, marginBottom: 16 },
   bar: { width: 4, borderRadius: 2 },
   progressBg: { height: 4, backgroundColor: c.border, borderRadius: 2, overflow: 'hidden', marginBottom: 8 },

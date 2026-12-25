@@ -3,10 +3,12 @@
 // A community is an umbrella over group chats with an auto-created Announcements
 // group. List your communities → open one → see its groups → tap to chat.
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  View, Text, FlatList, TouchableOpacity, StyleSheet, Modal, TextInput, Alert, ActivityIndicator,
+  View, Text, FlatList, TouchableOpacity, StyleSheet, Modal, TextInput, Alert, ActivityIndicator, BackHandler,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { useRouter, useFocusEffect, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
@@ -24,6 +26,7 @@ export default function CommunitiesScreen() {
   const { colors } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
 
   const [list, setList] = useState<Community[]>([]);
   const [detail, setDetail] = useState<CommunityDetail | null>(null);
@@ -40,7 +43,7 @@ export default function CommunitiesScreen() {
   const loadList = useCallback(async () => {
     // Local-first: paint cached list instantly, then refresh in background.
     const cached = await readCache<Community[]>('communities');
-    if (cached) { setList(cached); setLoading(false); }
+    if (Array.isArray(cached)) { setList(cached); setLoading(false); }
     try {
       // Deliberately not chatService.listCommunities(): it catches every error
       // and resolves [], so a failed request looked like "no communities" and
@@ -60,24 +63,47 @@ export default function CommunitiesScreen() {
   }, [loadList]);
   useFocusEffect(useCallback(() => { if (!detail) loadList(); }, [detail, loadList]));
 
+  // Bumped whenever a community is opened or closed, so a reply that arrives
+  // after the user has gone back does not reopen the community on its own.
+  const openSeq = useRef(0);
+  const closeDetail = useCallback(() => {
+    openSeq.current++;
+    setDetail(null);
+    setDetailError(null);
+    setLoading(false);
+  }, []);
+
   const openCommunity = useCallback(async (id: string) => {
+    const seq = ++openSeq.current;
     // Local-first: paint cached detail instantly, else show spinner.
-    const cached = await readCache<CommunityDetail>('community:' + id);
+    const saved = await readCache<CommunityDetail>('community:' + id);
+    const cached = saved && Array.isArray(saved.groups) ? saved : null;
+    if (seq !== openSeq.current) return;
     if (cached) { setDetail(cached); setLoading(false); }
     else setLoading(true);
     try {
       const d = await getCommunity(id);
+      if (seq !== openSeq.current) return;
       setDetail(d);
       setDetailError(null);
       writeCache('community:' + id, d);
     } catch (e) {
+      if (seq !== openSeq.current) return;
       // With a cached copy on screen, say it may be out of date; otherwise we
       // are still on the list and an alert is the only place to report it.
       if (cached) setDetailError(e);
       else Alert.alert('Error', friendlyError(e, 'Could not open this community.'));
     }
-    finally { setLoading(false); }
+    finally { if (seq === openSeq.current) setLoading(false); }
   }, []);
+
+  // Android Back returns from a community to the list instead of leaving the screen.
+  const inDetail = detail != null;
+  useEffect(() => {
+    if (!inDetail) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { closeDetail(); return true; });
+    return () => sub.remove();
+  }, [inDetail, closeDetail]);
   const retryDetail = useCallback(async (id: string) => {
     setRetrying(true);
     await openCommunity(id);
@@ -109,7 +135,7 @@ export default function CommunitiesScreen() {
       <View style={S.screen}>
         <Stack.Screen options={{ headerShown: false }} />
         <View style={S.header}>
-          <TouchableOpacity onPress={() => { setDetail(null); setDetailError(null); }} style={S.hBtn} hitSlop={8}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
+          <TouchableOpacity onPress={closeDetail} style={S.hBtn} hitSlop={8}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
           <Text style={S.hTitle} numberOfLines={1}>{detail.name}</Text>
         </View>
 
@@ -120,6 +146,7 @@ export default function CommunitiesScreen() {
         <FlatList
           data={detail.groups}
           keyExtractor={g => g.id}
+          contentContainerStyle={{ paddingBottom: 16 + insets.bottom }}
           ListHeaderComponent={
             <View>
               <View style={S.commHero}>
@@ -179,7 +206,7 @@ export default function CommunitiesScreen() {
         <FlatList
           data={list}
           keyExtractor={c => c.id}
-          contentContainerStyle={{ paddingVertical: 6 }}
+          contentContainerStyle={{ paddingTop: 6, paddingBottom: 6 + insets.bottom }}
           ListHeaderComponent={loadError != null
             ? <LoadError compact error={loadError} fallback="Couldn't refresh your communities." onRetry={retryList} retrying={retrying} />
             : null}
@@ -202,7 +229,7 @@ export default function CommunitiesScreen() {
   function nameModal() {
     return (
       <Modal visible={modal != null} transparent animationType="fade" onRequestClose={() => setModal(null)}>
-        <View style={S.modalBackdrop}>
+        <KeyboardAvoid style={S.modalBackdrop}>
           <View style={S.modalCard}>
             <Text style={S.modalTitle}>{modal === 'group' ? 'New group' : 'New community'}</Text>
             <TextInput style={S.modalInput} value={name} onChangeText={setName} placeholder={modal === 'group' ? 'Group name' : 'Community name'} placeholderTextColor={colors.textDim} autoFocus maxLength={100} />
@@ -216,7 +243,7 @@ export default function CommunitiesScreen() {
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAvoid>
       </Modal>
     );
   }

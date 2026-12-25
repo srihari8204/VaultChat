@@ -168,6 +168,40 @@ function deviceId(): Promise<string | null> {
   return _deviceIdPromise;
 }
 
+/**
+ * fetch() that gives up after `limitMs` (0 = never) and fails the way the rest
+ * of the app expects: `code` 'timeout' or 'network' with a readable message.
+ * A caller's own abort signal still wins and is rethrown untouched.
+ * Exported for requests that do not go to our API (presigned transfers, Drive).
+ */
+export async function timedFetch(url: string, init: RequestInit = {}, limitMs: number = DEFAULT_TIMEOUT_MS): Promise<Response> {
+  // No request used to have a timeout: a stalled connection left every spinner
+  // and disabled button waiting forever.
+  const callerSignal = init.signal as AbortSignal | null | undefined;
+  const ctrl = limitMs > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
+  let timedOut = false;
+  const timer = ctrl ? setTimeout(() => { timedOut = true; ctrl.abort(); }, limitMs) : null;
+  const onCallerAbort = () => ctrl?.abort();
+  if (ctrl && callerSignal) {
+    if (callerSignal.aborted) ctrl.abort();
+    else callerSignal.addEventListener?.('abort', onCallerAbort);
+  }
+
+  try {
+    return await fetch(url, { ...init, signal: ctrl ? ctrl.signal : callerSignal ?? undefined });
+  } catch (cause: any) {
+    // The caller cancelled on purpose — let that through untouched.
+    if (!timedOut && callerSignal?.aborted) throw cause;
+    const err: any = new Error(timedOut ? MSG_TIMEOUT : MSG_OFFLINE);
+    err.code = timedOut ? 'timeout' : 'network';
+    err.cause = cause;
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (ctrl && callerSignal) callerSignal.removeEventListener?.('abort', onCallerAbort);
+  }
+}
+
 async function rawFetch(path: string, opts: ApiOptions): Promise<Response> {
   // Strip our internal keys so they don't leak into fetch init.
   const { json, auth, headers: optHeaders, body: optBody, timeoutMs, ...init } = opts;
@@ -194,32 +228,8 @@ async function rawFetch(path: string, opts: ApiOptions): Promise<Response> {
   const url = `${SERVER_URL}${path}`;
   if (__DEV__) console.log(`[api] ${init.method || 'GET'} ${url}`);
 
-  // No request used to have a timeout: a stalled connection left every spinner
-  // and disabled button waiting forever. A caller's own signal still wins.
   const limit = timeoutMs ?? (optBody !== undefined ? UPLOAD_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
-  const callerSignal = init.signal as AbortSignal | null | undefined;
-  const ctrl = limit > 0 && typeof AbortController !== 'undefined' ? new AbortController() : null;
-  let timedOut = false;
-  const timer = ctrl ? setTimeout(() => { timedOut = true; ctrl.abort(); }, limit) : null;
-  const onCallerAbort = () => ctrl?.abort();
-  if (ctrl && callerSignal) {
-    if (callerSignal.aborted) ctrl.abort();
-    else callerSignal.addEventListener?.('abort', onCallerAbort);
-  }
-
-  try {
-    return await fetch(url, { ...init, headers, body, signal: ctrl ? ctrl.signal : callerSignal ?? undefined });
-  } catch (cause: any) {
-    // The caller cancelled on purpose — let that through untouched.
-    if (!timedOut && callerSignal?.aborted) throw cause;
-    const err: any = new Error(timedOut ? MSG_TIMEOUT : MSG_OFFLINE);
-    err.code = timedOut ? 'timeout' : 'network';
-    err.cause = cause;
-    throw err;
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (ctrl && callerSignal) callerSignal.removeEventListener?.('abort', onCallerAbort);
-  }
+  return timedFetch(url, { ...init, headers, body }, limit);
 }
 
 // Refresh tokens ROTATE (single-use): the server revokes the presented token and
@@ -227,30 +237,39 @@ async function rawFetch(path: string, opts: ApiOptions): Promise<Response> {
 // token expired), they must NOT each fire their own /auth/refresh — the first
 // rotates the token and the rest would present the now-revoked one and get logged
 // out. All concurrent callers therefore share ONE in-flight refresh.
-let refreshInFlight: Promise<boolean> | null = null;
-function tryRefresh(): Promise<boolean> {
+// 'ok'   → new tokens stored, retry the request.
+// 'dead' → the server refused the refresh token: the session is over.
+// 'none' → there was no session to refresh (signed out).
+// Error  → could not find out (offline, timed out, server trouble). The session
+//          is kept: a dropped connection must never sign the user out.
+type RefreshOutcome = 'ok' | 'dead' | 'none' | Error;
+let refreshInFlight: Promise<RefreshOutcome> | null = null;
+function tryRefresh(): Promise<RefreshOutcome> {
   if (!refreshInFlight) {
     refreshInFlight = doRefresh().finally(() => { refreshInFlight = null; });
   }
   return refreshInFlight;
 }
 
-async function doRefresh(): Promise<boolean> {
+async function doRefresh(): Promise<RefreshOutcome> {
   const refresh = await getRefreshToken();
-  if (!refresh) return false;
+  if (!refresh) return (await getAccessToken()) ? 'dead' : 'none';
   try {
-    const res = await fetch(`${SERVER_URL}/auth/refresh`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ refreshToken: refresh }),
-    });
-    if (!res.ok) return false;
-    const data = await res.json();
-    if (!data?.accessToken || !data?.refreshToken) return false;
+    const res = await rawFetch('/auth/refresh', { method: 'POST', auth: false, json: { refreshToken: refresh } });
+    // Only the route's own refusal ends the session; a 403/5xx can come from a
+    // proxy in between and says nothing about the token.
+    if (res.status === 400 || res.status === 401) return 'dead';
+    const data: any = res.ok ? await res.json().catch(() => null) : null;
+    if (!data?.accessToken || !data?.refreshToken) {
+      const status = res.ok ? 502 : res.status;
+      const err: any = new Error(messageForStatus(status) || MSG_GENERIC);
+      err.status = status;
+      return err;
+    }
     await setTokens(data.accessToken, data.refreshToken);
-    return true;
-  } catch {
-    return false;
+    return 'ok';
+  } catch (e: any) {
+    return e instanceof Error ? e : new Error(MSG_GENERIC);
   }
 }
 
@@ -284,50 +303,27 @@ async function endSessionAndBounce(): Promise<void> {
 export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise<T> {
   let res = await rawFetch(path, opts);
 
-  // Auto-refresh once on 401
+  // Auto-refresh once on 401. A 401 comes from the auth check, before the
+  // route ran, so sending the request a second time cannot repeat an action.
   if (res.status === 401 && opts.auth !== false) {
-    const ok = await tryRefresh();
-    if (ok) res = await rawFetch(path, opts);
-    else {
-      // Refresh failed → session is dead. Clear tokens and bounce to /welcome
+    const outcome = await tryRefresh();
+    if (outcome === 'ok') res = await rawFetch(path, opts);
+    else if (outcome === 'dead') {
+      // Refresh refused → session is dead. Clear tokens and bounce to /onboard
       // so the user can sign in again instead of staring at a "token_expired"
       // alert with no way forward.
       await endSessionAndBounce();
+    } else if (outcome !== 'none') {
+      throw outcome;
     }
+    // 'none': nobody is signed in (a queued retry after sign-out, say). There is
+    // no session to end and the user may be mid sign-in: just report the 401.
   }
 
   if (!res.ok) {
-    let msg = '';
-    let code: string | undefined;
-    try {
-      const j: any = await res.json();
-      // Old routes: { error: "msg" }. New onboarding routes: { error: { code, message } }.
-      if (j?.error) {
-        if (typeof j.error === 'string') msg = j.error;
-        else { msg = j.error.message || ''; code = j.error.code || undefined; }
-      } else if (typeof j?.message === 'string') {
-        msg = j.message;
-      }
-    } catch {}
-    // Many routes answer with a bare code ("not_found", "rate_limited") or a
-    // terse internal phrase ("db error"). Keep a code on `err.code` for logic,
-    // and give `err.message` — which screens show to the user — a real sentence.
-    const bare = !!msg && !/\s/.test(msg);
-    if (bare && !code) code = msg;
-    const terse = !!msg && (bare || (msg === msg.toLowerCase() && msg.trim().split(/\s+/).length <= 3));
-    let readable = msg;
-    if (!msg) {
-      readable = messageForStatus(res.status) || MSG_GENERIC;
-    } else if (terse) {
-      const norm = msg.trim().toLowerCase().replace(/[\s_.:-]+/g, '_');
-      readable = GENERIC_CODES.has(norm) || res.status >= 500
-        ? (messageForStatus(res.status) || MSG_GENERIC)
-        : humanizeCode(msg);
-    }
-    const err: any = new Error(readable);
-    err.status = res.status;
-    if (code) err.code = code;
-    throw err;
+    let body: any = null;
+    try { body = await res.json(); } catch {}
+    throw errorFromResponse(res.status, body);
   }
 
   // 204 / empty body
@@ -339,15 +335,55 @@ export async function api<T = any>(path: string, opts: ApiOptions = {}): Promise
 // Codes that say nothing beyond their HTTP status.
 const GENERIC_CODES = new Set([
   'not_found', 'forbidden', 'unauthorized', 'bad_request', 'server_error', 'internal',
-  'internal_error', 'error', 'failed', 'db_error', 'rate_limited', 'too_many_requests', 'timeout',
-  'stale_session', 'invalid_token', 'token_expired',
+  'internal_error', 'internal_server_error', 'error', 'failed', 'db_error', 'rate_limited',
+  'too_many_requests', 'timeout', 'stale_session', 'invalid_token', 'token_expired',
+  'missing_bearer_token',
 ]);
 
+const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+
+/**
+ * The error `api()` throws for a non-2xx answer: `status`, a machine `code`
+ * when the server gave one, and a `message` that is safe to show.
+ */
+function errorFromResponse(status: number, j: any): Error {
+  // Old routes: { error: "msg" }, some with a top-level `code`.
+  // New onboarding routes: { error: { code, message } }.
+  const e = j?.error;
+  let code = str(e?.code) || str(j?.code);
+  const msg = str(e) || str(e?.message) || str(j?.message) || code;
+
+  // Many routes answer with a bare code ("not_found", "rate_limited") or a
+  // terse internal phrase ("db error"). Keep a code on `err.code` for logic,
+  // and give `err.message` — which screens show to the user — a real sentence.
+  const bare = /^[A-Za-z0-9_.:-]+$/.test(msg);
+  const terse = bare || (/^[a-z0-9]/.test(msg) && msg === msg.toLowerCase() && msg.split(/\s+/).length <= 3);
+  const norm = msg.toLowerCase().replace(/[\s_.:-]+/g, '_');
+  const generic = GENERIC_CODES.has(norm);
+  if (!code && (terse || generic)) code = bare ? msg : norm;
+
+  let readable = msg;
+  if (!msg || generic || (terse && status >= 500)) {
+    readable = messageForStatus(status) || MSG_GENERIC;
+  } else if (terse) {
+    readable = humanizeCode(msg, bare);
+  } else if (/^[a-z]+\s/.test(msg)) {
+    // A server sentence written in lower case ("name cannot be empty").
+    readable = msg.charAt(0).toUpperCase() + msg.slice(1);
+  }
+  const err: any = new Error(readable);
+  err.status = status;
+  if (code) err.code = code;
+  return err;
+}
+
 /** "invalid_invite_code" → "Invalid invite code." — for a specific 4xx code. */
-function humanizeCode(code: string): string {
-  const words = code.replace(/[_.:-]+/g, ' ').trim().toLowerCase();
+function humanizeCode(code: string, bare: boolean): string {
+  // Only a bare token uses _ . : - as word separators; in a phrase they are
+  // punctuation ("6-digit code required") and stay.
+  const words = (bare ? code.replace(/[_.:-]+/g, ' ') : code).trim().toLowerCase();
   if (!words) return MSG_GENERIC;
-  return words.charAt(0).toUpperCase() + words.slice(1) + '.';
+  return words.charAt(0).toUpperCase() + words.slice(1) + (/[.!?…)]$/.test(words) ? '' : '.');
 }
 
 // ✅ Required by expo-router to suppress "no default export" route warning

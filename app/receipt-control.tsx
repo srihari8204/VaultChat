@@ -13,6 +13,7 @@ import {
   View, Text, TouchableOpacity, StyleSheet, FlatList, ActivityIndicator, TextInput,
 } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette, brandAlpha } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -32,6 +33,7 @@ export default function ReceiptControlScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [contacts, setContacts] = useState<Contact[]>([]);
   const [rules, setRules] = useState<Record<string, GhostMode>>({});
   const [loading, setLoading] = useState(true);
@@ -76,36 +78,47 @@ export default function ReceiptControlScreen() {
     };
   }, [rules]);
 
+  // Switches being saved right now, as "userId:field". A second tap on one of
+  // them waits its turn instead of racing the first to the server.
+  const inFlight = useRef(new Set<string>());
   const toggleRule = useCallback(async (userId: string, field: Field) => {
+    const tag = `${userId}:${field}`;
+    if (inFlight.current.has(tag)) return;
+    inFlight.current.add(tag);
     const cur = shownFor(userId);
     const nextShown = !cur[field];           // user is toggling visibility
     const hideKey = field === 'read' ? 'hideRead' : field === 'typing' ? 'hideTyping' : 'hideLastSeen';
-    const prev = rules;
-    // Optimistic local patch.
-    setRules(r => {
+    const patch = (hide: boolean) => setRules(r => {
       const base = r[userId] ?? {
         targetId: userId, hideOnline: false, hideTyping: false, hideRead: false, hideLastSeen: false,
       };
-      return { ...r, [userId]: { ...base, [hideKey]: !nextShown } };
+      return { ...r, [userId]: { ...base, [hideKey]: hide } };
     });
+    setError(null);
+    patch(!nextShown);   // optimistic
     try {
       await setGhostMode(userId, { [hideKey]: !nextShown } as any);
     } catch (e: any) {
-      setRules(prev);
-      setError(friendlyError(e, "Couldn't save that change."));
+      // Put back this one switch only — not every change made since.
+      if (active.current) { patch(nextShown); setError(friendlyError(e, "Couldn't save that change.")); }
+    } finally {
+      inFlight.current.delete(tag);
     }
-  }, [rules, shownFor]);
+  }, [shownFor]);
 
   const filtered = useMemo(
     () => contacts.filter(c => !search || c.name.toLowerCase().includes(search.toLowerCase())),
     [contacts, search],
   );
 
-  const Toggle = ({ on, icon, onPress }: { on: boolean; icon: any; onPress: () => void }) => (
+  const Toggle = ({ on, icon, label, onPress }: { on: boolean; icon: any; label: string; onPress: () => void }) => (
     <TouchableOpacity
       style={[s.toggleBtn, on && s.toggleBtnOn]}
       onPress={onPress}
       hitSlop={4}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: on }}
+      accessibilityLabel={label}
     >
       <Ionicons name={icon} size={16} color={on ? colors.primary : colors.textFaint} />
     </TouchableOpacity>
@@ -115,7 +128,7 @@ export default function ReceiptControlScreen() {
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
 
-      <View style={s.header}>
+      <View style={[s.header, { paddingTop: insets.top + 10 }]}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -157,6 +170,8 @@ export default function ReceiptControlScreen() {
           <FlatList
             data={filtered}
             keyExtractor={c => c.userId}
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingBottom: insets.bottom }}
             renderItem={({ item }) => {
               const r = shownFor(item.userId);
               return (
@@ -164,9 +179,9 @@ export default function ReceiptControlScreen() {
                   <View style={s.avatar}><Text style={s.avatarTxt}>{(item.name.trim()[0] ?? '#').toUpperCase()}</Text></View>
                   <Text style={s.contactName} numberOfLines={1}>{item.name}</Text>
                   <View style={s.toggleGroup}>
-                    <Toggle on={r.read} icon="checkmark-done" onPress={() => toggleRule(item.userId, 'read')} />
-                    <Toggle on={r.typing} icon="create-outline" onPress={() => toggleRule(item.userId, 'typing')} />
-                    <Toggle on={r.lastSeen} icon="time-outline" onPress={() => toggleRule(item.userId, 'lastSeen')} />
+                    <Toggle on={r.read} icon="checkmark-done" label={`Read receipts to ${item.name}`} onPress={() => toggleRule(item.userId, 'read')} />
+                    <Toggle on={r.typing} icon="create-outline" label={`Typing indicator to ${item.name}`} onPress={() => toggleRule(item.userId, 'typing')} />
+                    <Toggle on={r.lastSeen} icon="time-outline" label={`Last seen to ${item.name}`} onPress={() => toggleRule(item.userId, 'lastSeen')} />
                   </View>
                 </View>
               );
@@ -185,7 +200,7 @@ export default function ReceiptControlScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
-  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 54, paddingHorizontal: 16, paddingBottom: 8 },
+  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingBottom: 8 },
   backBtn: { width: 40, height: 40, justifyContent: 'center', alignItems: 'center' },
   headerTitle: { color: c.text, fontSize: 18, fontWeight: '700' },
   body: { flex: 1, padding: 16 },

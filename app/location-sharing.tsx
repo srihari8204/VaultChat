@@ -9,27 +9,20 @@ import { Ionicons } from '@expo/vector-icons';
 // Real GPS via expo-location. Removed the fake "D2DE" stubs + false crypto
 // claims (the flag is off; coordinates are sent like any other message).
 
-import { brandAlpha } from '../constants/theme';
 import * as Location from 'expo-location';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
-  ActivityIndicator, Alert, Linking, Platform, SafeAreaView, ScrollView, StyleSheet, Text, TouchableOpacity, View,
+  ActivityIndicator, Alert, Linking, ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getSocket } from '../lib/socket';
 import { sendMessage } from '../lib/chatService';
 import { newLiveKey, encryptPosition } from '../lib/liveLocationCrypto';
 import { friendlyError } from '../lib/friendlyError';
-
-// A GPS fix can take forever (indoors, GPS off): give a fresh one 10 s, then
-// settle for the last known position. null = no position at all.
-async function currentPosition(accuracy: Location.Accuracy): Promise<Location.LocationObject | null> {
-  const fresh = Location.getCurrentPositionAsync({ accuracy }).catch(() => null);
-  const timeout = new Promise<null>(r => setTimeout(() => r(null), 10000));
-  return (await Promise.race([fresh, timeout])) ?? (await Location.getLastKnownPositionAsync().catch(() => null));
-}
+import { getPosition, describeAge } from '../lib/currentPosition';
 
 const DURATIONS = [
   { val: 15, label: '15 min' }, { val: 30, label: '30 min' }, { val: 60, label: '1 hr' },
@@ -37,7 +30,7 @@ const DURATIONS = [
 ];
 
 type Mode = 'current' | 'live' | 'manual';
-type Screen = 'picker' | 'dur-current' | 'dur-live' | 'active';
+type Screen = 'picker' | 'dur-live' | 'active';
 
 function useS() {
   const { colors } = useTheme();
@@ -48,11 +41,14 @@ export default function LocationSharingScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId } = useLocalSearchParams<{ chatId?: string }>();
 
   // Brand-only accents. Live status uses the WhatsApp live-location red purely
   // as a status indicator; all chrome/CTAs use the lavender brand color.
   const C = { current: colors.primary, live: colors.danger, manual: colors.primary, link: colors.primary };
+  // The app is edge-to-edge: keep content clear of the status and navigation bars.
+  const frame = { paddingTop: insets.top, paddingBottom: insets.bottom };
 
   const [screen, setScreen] = useState<Screen>('picker');
   const [mode, setMode] = useState<Mode>('current');
@@ -60,6 +56,9 @@ export default function LocationSharingScreen() {
   const [timeLeft, setTimeLeft] = useState(0);
   const [loading, setLoading] = useState(false);
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
+  // Set when no current fix could be had and `coords` is the device's last
+  // known position: how old it was when read. null = `coords` is current.
+  const [staleAgeMs, setStaleAgeMs] = useState<number | null>(null);
   const [address, setAddress] = useState('Getting your location…');
   // Why there is no position: permission refused, or no GPS fix.
   const [locError, setLocError] = useState<null | 'denied' | 'gps'>(null);
@@ -67,6 +66,8 @@ export default function LocationSharingScreen() {
   const watchRef = useRef<Location.LocationSubscription | null>(null);
   const socketRef = useRef<any>(null);
   const untilRef = useRef<number | undefined>(undefined);
+  const fixAtRef = useRef(0);
+  const busyRef = useRef(false);
 
   const chatIdRef = useRef(chatId);
   chatIdRef.current = chatId;
@@ -80,10 +81,13 @@ export default function LocationSharingScreen() {
       const { status } = await Location.requestForegroundPermissionsAsync();
       if (!mountedRef.current) return;
       if (status !== 'granted') { setLocError('denied'); return; }
-      const loc = await currentPosition(Location.Accuracy.High);
+      const fix = await getPosition({ accuracy: Location.Accuracy.High });
       if (!mountedRef.current) return;
-      if (!loc) { setLocError('gps'); return; }
+      if (!fix) { setLocError('gps'); return; }
+      const loc = fix.location;
       setCoords({ lat: loc.coords.latitude, lng: loc.coords.longitude });
+      setStaleAgeMs(fix.stale ? fix.ageMs : null);
+      fixAtRef.current = loc.timestamp || Date.now() - fix.ageMs;
       // Coordinates first, so a slow address lookup never reads as "still locating".
       setAddress(`${loc.coords.latitude.toFixed(5)}, ${loc.coords.longitude.toFixed(5)}`);
       try {
@@ -98,6 +102,14 @@ export default function LocationSharingScreen() {
     }
   }, []);
 
+  // Stop relaying and tell the peer, so their chat stops showing "sharing live".
+  const endShare = useCallback(() => {
+    if (!watchRef.current) return;
+    watchRef.current.remove();
+    watchRef.current = null;
+    if (chatIdRef.current) { try { socketRef.current?.emit('live_location_stop', { chatId: chatIdRef.current }); } catch {} }
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     locate();
@@ -105,91 +117,124 @@ export default function LocationSharingScreen() {
       mountedRef.current = false;
       // Leaving the screen ends this share. Tell the peer too — the watcher was
       // removed silently and their chat kept showing "sharing live" for good.
-      if (watchRef.current) {
-        watchRef.current.remove();
-        watchRef.current = null;
-        if (chatIdRef.current) { try { socketRef.current?.emit('live_location_stop', { chatId: chatIdRef.current }); } catch {} }
-      }
+      endShare();
     };
-  }, [locate]);
+  }, [locate, endShare]);
 
-  const cleanup = useCallback(() => {
-    watchRef.current?.remove();
-    watchRef.current = null;
-    if (socketRef.current && chatId) socketRef.current.emit('live_location_stop', { chatId });
-  }, [chatId]);
-
-  // Countdown
+  // Countdown, taken from the end time rather than counted in ticks: timers
+  // pause while the app is in the background, and a share must not run past
+  // the time the other person was told it would end.
   useEffect(() => {
-    if (screen !== 'active' || mode === 'manual' || timeLeft <= 0) return;
-    const t = setInterval(() => setTimeLeft(v => {
-      if (v <= 1) { cleanup(); router.back(); return 0; }
-      return v - 1;
-    }), 1000);
-    return () => clearInterval(t);
-  }, [screen, timeLeft, mode, cleanup, router]);
+    if (screen !== 'active' || mode !== 'live') return;
+    let done = false;
+    const tick = () => {
+      if (done) return;
+      const left = Math.max(0, Math.round(((untilRef.current ?? 0) - Date.now()) / 1000));
+      setTimeLeft(left);
+      if (left <= 0) { done = true; clearInterval(t); endShare(); router.back(); }
+    };
+    const t = setInterval(tick, 1000);
+    tick();
+    return () => { done = true; clearInterval(t); };
+  }, [screen, mode, endShare, router]);
 
-  const fmt = (s: number) => s >= 99999 ? '∞' : `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  const fmt = (sec: number) => `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
 
-  const startSharing = async (m: Mode, durMin: number | null) => {
+  const startSharing = async (m: Mode, durMin: number | null, sendStale = false) => {
+    if (busyRef.current) return;
     if (!chatId) { Alert.alert('No chat', 'Open from a chat to share location.'); return; }
     if (!coords) {
       if (locError) Alert.alert('Location unavailable', locError === 'denied' ? 'Location permission is off for VaultChat.' : "We couldn't get your location. Tap Try again.");
       else Alert.alert('Waiting', 'Getting your location, please wait…');
       return;
     }
+    const isLive = m !== 'current';
+    if (staleAgeMs != null && isLive) {
+      // Live means "where I am now"; an old position would be shown as that.
+      Alert.alert('No current location', `We only have where your phone was ${describeAge(staleAgeMs)}. Check that GPS / Location is turned on, tap Try again, then start live location.`);
+      return;
+    }
+    if (staleAgeMs != null && !sendStale) {
+      Alert.alert(
+        'Not your current location',
+        `We couldn't get a GPS fix. This is where your phone last knew it was, ${describeAge(staleAgeMs)}. Send it anyway?`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Try again', onPress: () => { locate(); } },
+          { text: 'Send last known', onPress: () => { startSharing(m, durMin, true); } },
+        ],
+      );
+      return;
+    }
+    busyRef.current = true;
     setLoading(true);
+    let announced = false;   // the peer has been sent a "live" message
     try {
-      const isLive = m !== 'current';
       // Per-session key for live mode, delivered to the peer E2E inside this
       // message's content (so the server never sees it or the coordinates).
       const liveKey = isLive ? newLiveKey() : null;
-      untilRef.current = isLive && durMin ? Date.now() + durMin * 60000 : undefined;
+      const until = isLive && durMin ? Date.now() + durMin * 60000 : undefined;
+      untilRef.current = until;
+      // An old position carries the time it was taken in the text the other
+      // person sees on the pin, so it cannot read as "I am here now".
+      const taken = new Date(fixAtRef.current || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const label = staleAgeMs != null ? `Last known location at ${taken} · ${address}` : address;
 
       // Coordinates ride in the message CONTENT (end-to-end encrypted in direct
       // chats), NOT in plaintext meta. The render bubble parses content JSON.
       await sendMessage(chatId, JSON.stringify({
-        lat: coords.lat, lng: coords.lng, address, live: isLive,
-        ...(liveKey ? { lk: liveKey, until: untilRef.current } : {}),
+        lat: coords.lat, lng: coords.lng, address: label, live: isLive,
+        ...(liveKey ? { lk: liveKey, until } : {}),
       }), 'location');
+      announced = isLive;
 
       if (isLive) {
         socketRef.current = await getSocket();
-        await Location.requestBackgroundPermissionsAsync().catch(() => {});
-        watchRef.current = await Location.watchPositionAsync(
+        const sub = await Location.watchPositionAsync(
           { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 8000, distanceInterval: 8 },
           (loc) => {
-            setCoords({ lat: loc.coords.latitude, lng: loc.coords.longitude });
+            // The time limit holds even when the countdown timer was paused.
+            if (until && Date.now() >= until) { endShare(); return; }
+            if (mountedRef.current) setCoords({ lat: loc.coords.latitude, lng: loc.coords.longitude });
             // Encrypt each position with the session key → relay opaque blob.
             const blob = liveKey && encryptPosition(liveKey, { lat: loc.coords.latitude, lng: loc.coords.longitude, address });
-            if (blob) socketRef.current?.emit('live_location_update', { chatId, blob, until: untilRef.current });
+            if (blob) socketRef.current?.emit('live_location_update', { chatId, blob, until });
           },
         );
+        watchRef.current = sub;
+        // The screen was closed while this was starting: nothing is left to stop it later.
+        if (!mountedRef.current) { endShare(); return; }
       }
 
       setMode(m);
-      setTimeLeft(durMin ? durMin * 60 : 99999);
+      setTimeLeft(durMin ? durMin * 60 : 0);
       setScreen('active');
     } catch (e: any) {
+      // The message that announced a live share went out, but the share never
+      // started: clear the "sharing live" card it put in the other chat.
+      if (announced) {
+        try { (socketRef.current ?? await getSocket())?.emit('live_location_stop', { chatId }); } catch {}
+      }
       Alert.alert('Could not share', friendlyError(e, "Couldn't start sharing your location."));
     } finally {
-      setLoading(false);
+      busyRef.current = false;
+      if (mountedRef.current) setLoading(false);
     }
   };
 
-  const stop = () => { cleanup(); router.back(); };
+  const stop = () => { endShare(); router.back(); };
 
   if (loading) return (
-    <SafeAreaView style={[s.root, s.center]}>
+    <View style={[s.root, s.center, frame]}>
       <ActivityIndicator color={C.current} size="large" />
       <Text style={[s.sub, { marginTop: 12 }]}>Starting…</Text>
-    </SafeAreaView>
+    </View>
   );
 
   if (screen === 'active') {
     const col = C[mode];
     return (
-      <SafeAreaView style={s.root}>
+      <View style={[s.root, frame]}>
         <View style={[s.center, { flex: 1, padding: 20 }]}>
           <View style={[s.pulseOuter, { borderColor: `${col}40` }]}>
             <View style={[s.pulseInner, { backgroundColor: `${col}15`, borderColor: `${col}55` }]}>
@@ -202,32 +247,33 @@ export default function LocationSharingScreen() {
           </View>
           <Text style={[s.heading, { textAlign: 'center', marginBottom: 4 }]}>{address}</Text>
           <Text style={[s.sub, { marginBottom: 20, textAlign: 'center' }]}>
-            {mode === 'current' ? 'Snapshot sent to the chat.' : mode === 'manual' ? 'Sharing until you stop.' : `Live · ${fmt(timeLeft)} remaining`}
+            {mode === 'current'
+              ? 'Snapshot sent to the chat.'
+              : `${mode === 'manual' ? 'Sharing until you stop.' : `Live · ${fmt(timeLeft)} remaining.`} Sharing ends if you leave this screen.`}
           </Text>
           <TouchableOpacity style={[s.btn, { backgroundColor: `${col}15`, borderColor: `${col}33`, borderWidth: 1, width: '100%' }]} onPress={stop}>
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
-              <Ionicons name="stop" size={16} color={col} />
-              <Text style={[s.btnTxt, { color: col }]}>Stop sharing</Text>
+              <Ionicons name={mode === 'current' ? 'checkmark' : 'stop'} size={16} color={col} />
+              <Text style={[s.btnTxt, { color: col }]}>{mode === 'current' ? 'Done' : 'Stop sharing'}</Text>
             </View>
           </TouchableOpacity>
         </View>
-      </SafeAreaView>
+      </View>
     );
   }
 
-  if (screen === 'dur-current' || screen === 'dur-live') {
-    const live = screen === 'dur-live';
-    const col = live ? C.live : C.current;
+  if (screen === 'dur-live') {
+    const col = C.live;
     return (
-      <SafeAreaView style={s.root}>
+      <View style={[s.root, frame]}>
         <ScrollView contentContainerStyle={{ padding: 20 }}>
           <TouchableOpacity onPress={() => { setScreen('picker'); setSelDur(null); }} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 16 }}>
             <Ionicons name="chevron-back" size={18} color={C.link} />
             <Text style={{ color: C.link, fontSize: 15 }}>Back</Text>
           </TouchableOpacity>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 6 }}>
-            <Ionicons name={live ? 'navigate' : 'location'} size={20} color={col} />
-            <Text style={[s.heading, { color: col, marginBottom: 0 }]}>{live ? 'Live Location' : 'Current Location'}</Text>
+            <Ionicons name="navigate" size={20} color={col} />
+            <Text style={[s.heading, { color: col, marginBottom: 0 }]}>Live Location</Text>
           </View>
           <Text style={[s.sub, { marginBottom: 20 }]}>How long to share for?</Text>
           <View style={s.durGrid}>
@@ -237,26 +283,24 @@ export default function LocationSharingScreen() {
               </TouchableOpacity>
             ))}
           </View>
-          {live && (
-            <TouchableOpacity style={[s.durCard, { width: '100%', marginBottom: 16 }, selDur === -1 && { backgroundColor: `${col}18`, borderColor: `${col}55` }]} onPress={() => setSelDur(-1)}>
-              <Text style={[s.durLabel, { color: selDur === -1 ? col : colors.textDim }]}>Until I stop</Text>
-            </TouchableOpacity>
-          )}
+          <TouchableOpacity style={[s.durCard, { width: '100%', marginBottom: 16 }, selDur === -1 && { backgroundColor: `${col}18`, borderColor: `${col}55` }]} onPress={() => setSelDur(-1)}>
+            <Text style={[s.durLabel, { color: selDur === -1 ? col : colors.textDim }]}>Until I stop</Text>
+          </TouchableOpacity>
           <TouchableOpacity
             style={[s.btn, { backgroundColor: selDur !== null ? col : colors.surface }]}
             disabled={selDur === null}
-            onPress={() => { if (selDur !== null) startSharing(live ? 'live' : 'current', selDur === -1 ? null : selDur); }}
+            onPress={() => { if (selDur !== null) startSharing(selDur === -1 ? 'manual' : 'live', selDur === -1 ? null : selDur); }}
           >
-            <Text style={[s.btnTxt, { color: selDur !== null ? '#fff' : colors.textDim }]}>{live ? 'Start live location' : 'Share location'}</Text>
+            <Text style={[s.btnTxt, { color: selDur !== null ? '#fff' : colors.textDim }]}>Start live location</Text>
           </TouchableOpacity>
         </ScrollView>
-      </SafeAreaView>
+      </View>
     );
   }
 
   // Mode picker
   return (
-    <SafeAreaView style={s.root}>
+    <View style={[s.root, frame]}>
       <ScrollView contentContainerStyle={{ padding: 20 }}>
         <TouchableOpacity onPress={() => router.back()} style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 16 }}>
           <Ionicons name="chevron-back" size={18} color={C.link} />
@@ -285,15 +329,25 @@ export default function LocationSharingScreen() {
         ) : (
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 16 }}>
             <Ionicons name="location-outline" size={13} color={colors.textDim} />
-            <Text style={s.sub}>{address}</Text>
+            <Text style={[s.sub, { flex: 1 }]}>{address}</Text>
+          </View>
+        )}
+        {!locError && staleAgeMs != null && (
+          <View style={s.locErr}>
+            <Text style={[s.sub, { color: colors.text }]}>
+              Not a current fix: this is where your phone last knew it was, {describeAge(staleAgeMs)}.
+            </Text>
+            <TouchableOpacity onPress={locate} hitSlop={8} style={{ marginTop: 10 }}>
+              <Text style={{ color: C.link, fontSize: 14, fontWeight: '700' }}>Try again</Text>
+            </TouchableOpacity>
           </View>
         )}
         {!chatId && <Text style={[s.sub, { color: C.live, marginBottom: 12 }]}>Open this from a chat to share.</Text>}
 
         {([
-          { mode: 'current' as Mode, icon: 'location' as const, title: 'Current Location', desc: 'One-time snapshot, not tracking', onPress: () => setScreen('dur-current') },
+          { mode: 'current' as Mode, icon: 'location' as const, title: 'Current Location', desc: 'One-time snapshot, not tracking', onPress: () => { startSharing('current', null); } },
           { mode: 'live' as Mode, icon: 'navigate' as const, title: 'Live Location', desc: 'Updates as you move · time-limited', onPress: () => setScreen('dur-live') },
-          { mode: 'manual' as Mode, icon: 'infinite' as const, title: 'Until I Stop', desc: 'Live with no time limit', onPress: () => startSharing('manual', null) },
+          { mode: 'manual' as Mode, icon: 'infinite' as const, title: 'Until I Stop', desc: 'Live with no time limit', onPress: () => { startSharing('manual', null); } },
         ]).map(opt => (
           <TouchableOpacity key={opt.mode} style={s.modeCard} onPress={opt.onPress} disabled={!chatId}>
             <View style={s.modeIcon}><Ionicons name={opt.icon} size={24} color={colors.text} /></View>
@@ -305,7 +359,7 @@ export default function LocationSharingScreen() {
           </TouchableOpacity>
         ))}
       </ScrollView>
-    </SafeAreaView>
+    </View>
   );
 }
 

@@ -5,11 +5,11 @@
 
 import { Stack, useRouter } from 'expo-router';
 import { useMemo, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Animated, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { ActivityIndicator, Alert, Animated, StyleSheet, Text, View } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { MpinInput } from '../components/auth/MpinInput';
-import { initProfile, lookupUser, onboarding, saveSecurityQuestions, setMpinRemote } from '../lib/onboarding';
+import { initProfile, lookupUser, onboarding, saveSecurityQuestions, sendEmailOtp, setMpinRemote } from '../lib/onboarding';
 import { friendlyError } from '../lib/friendlyError';
 
 // Same rule as the server (authIsWeakMpin / authWeakMpins in routes/auth.go) —
@@ -26,15 +26,16 @@ function isWeak(m: string, dobYear?: string): boolean {
 }
 
 // How far this app session has got with creating the account, per identity.
-// /auth/profile/init is not repeatable — once the account exists it answers 409
-// "already exists" — so a retry after a later step failed has to carry on from
-// the first step that has not succeeded, not start again. Module-level so it
-// also survives leaving this screen and coming back.
+// A retry after a later step failed carries on from the first step that has not
+// succeeded (an older server answers a second /auth/profile/init with 409
+// "already exists"). Module-level so it also survives leaving this screen and
+// coming back.
 let progress: {
   key: string;
   userId: string | null;
   ticket: string | null;           // server's proof that this session created userId
   createUnconfirmed: boolean;      // a create request went out and its outcome is unknown
+  profile: string | null;          // the name / birthday / status the account was created with
   savedAnswers: unknown;           // the answers array already saved for userId
 } | null = null;
 
@@ -63,56 +64,114 @@ export default function OnboardMpin() {
     setMsg(null); setPhase('confirm');
   };
 
-  const onConfirm = async (v: string) => {
-    if (v !== first) { setMsg('PINs don’t match. Start again.'); setConfirm(''); setFirst(''); setPhase('set'); doShake(); return; }
-    setBusy(true); setMsg(null);
-    try {
-      const st = onboarding.get();
-      const key = `${st.email}|${st.phone}`;
-      if (progress?.key !== key) progress = { key, userId: null, ticket: null, createUnconfirmed: false, savedAnswers: null };
-      const p = progress;
+  // The three server steps, from the first one that has not succeeded yet.
+  const commit = async (v: string): Promise<string> => {
+    const st = onboarding.get();
+    const key = `${st.email}|${st.phone}`;
+    if (progress?.key !== key) progress = { key, userId: null, ticket: null, createUnconfirmed: false, profile: null, savedAnswers: null };
+    const p = progress;
 
-      // 1. Create the account — once.
-      if (!p.userId) {
-        try {
-          // Also resumes an account this person created earlier but never
-          // finished (app closed before the MPIN was saved).
-          const made = await initProfile({
-            email: st.email, phone: st.phone, emailTicket: st.emailTicket,
-            firstName: st.firstName, lastName: st.lastName, dob: st.dob, status: st.status,
-            profilePicUrl: st.profilePicUrl,
-          });
-          p.userId = made.userId; p.ticket = made.onboardTicket;
-        } catch (e: any) {
-          const refused = typeof e?.status === 'number' && e.status >= 400 && e.status < 500;
-          // "Already exists" right after a create of ours whose reply never
-          // arrived: that account is the one this session made, so pick up its id.
-          if (e?.status === 409 && p.createUnconfirmed) {
-            const r = await lookupUser(st.email, st.phone);
-            if (r.exists && r.userId) p.userId = r.userId;
-          }
-          if (!p.userId) {
-            if (!refused) p.createUnconfirmed = true;
-            throw e;
-          }
+    // Went back and changed the name, birthday or status after the account was
+    // created: send them again (the server updates an unfinished account).
+    // Only a server that issues tickets can do that; an older one answers 409.
+    const profile = [st.firstName, st.lastName, st.dob, st.status].join('\u0001');
+    if (p.userId && p.ticket && p.profile !== profile) p.userId = null;
+
+    // 1. Create the account — once.
+    if (!p.userId) {
+      try {
+        // Also resumes an account this person created earlier but never
+        // finished (app closed before the MPIN was saved).
+        const made = await initProfile({
+          email: st.email, phone: st.phone, emailTicket: st.emailTicket,
+          firstName: st.firstName, lastName: st.lastName, dob: st.dob, status: st.status,
+          profilePicUrl: st.profilePicUrl,
+        });
+        p.userId = made.userId; p.ticket = made.onboardTicket; p.profile = profile;
+      } catch (e: any) {
+        const refused = typeof e?.status === 'number' && e.status >= 400 && e.status < 500;
+        // "Already exists" right after a create of ours whose reply never
+        // arrived: that account is the one this session made, so pick up its id.
+        // Never a FINISHED account — that one belongs to whoever set its MPIN.
+        if (e?.status === 409 && p.createUnconfirmed) {
+          const r = await lookupUser(st.email, st.phone);
+          if (r.exists && r.userId && r.onboardingComplete !== true) p.userId = r.userId;
+        }
+        if (!p.userId) {
+          if (!refused) p.createUnconfirmed = true;
+          throw e;
         }
       }
-      const userId = p.userId;
+    }
+    const userId = p.userId;
 
-      // 2. Security answers (the server upserts, so a repeat is harmless).
-      if (p.savedAnswers !== st.securityAnswers) {
-        await saveSecurityQuestions(userId, st.securityAnswers, p.ticket);
-        p.savedAnswers = st.securityAnswers;
+    // 2. Security answers (the server replaces the set, so a repeat is harmless).
+    if (p.savedAnswers !== st.securityAnswers) {
+      await saveSecurityQuestions(userId, st.securityAnswers, p.ticket);
+      p.savedAnswers = st.securityAnswers;
+    }
+
+    // 3. MPIN — this is what marks onboarding complete.
+    await setMpinRemote(userId, v, p.ticket);
+    progress = null;
+    return userId;
+  };
+
+  // The server gives a confirmed email 15 minutes and a started sign-up an hour.
+  // Past that every retry here failed with the same message and no way on.
+  const signupSessionExpired = (e: any) =>
+    e?.code === 'onboard_ticket_invalid' || e?.code === 'onboard_ticket_required';
+
+  const askToReverify = () => {
+    const email = onboarding.get().email;
+    Alert.alert(
+      'Confirm your email again',
+      `It has been a while since you confirmed ${email}. We’ll send a new code — after that you can finish here.`,
+      [
+        { text: 'Not now', style: 'cancel' },
+        {
+          text: 'Send code',
+          onPress: async () => {
+            try {
+              await sendEmailOtp(email);
+              router.push({ pathname: '/email-verify', params: { resume: '1' } } as any);
+            } catch (e: any) {
+              Alert.alert('Could not send the code', friendlyError(e, 'Please try again.'));
+            }
+          },
+        },
+      ],
+    );
+  };
+
+  const onConfirm = async (v: string) => {
+    if (busy) return;
+    if (v !== first) { setMsg('PINs don’t match. Start again.'); setConfirm(''); setFirst(''); setPhase('set'); doShake(); return; }
+    const st = onboarding.get();
+    if (!st.email || !st.phone || st.securityAnswers.length === 0) {
+      // Opened without the earlier steps (the in-memory sign-up data is gone).
+      Alert.alert('Session expired', 'Please start again.');
+      router.replace('/onboard' as any);
+      return;
+    }
+    setBusy(true); setMsg(null);
+    try {
+      let userId: string;
+      try {
+        userId = await commit(v);
+      } catch (e: any) {
+        if (!signupSessionExpired(e)) throw e;
+        // Start again from the account step; with an email confirmation that is
+        // still good, the server picks the same account up and this just works.
+        progress = null;
+        userId = await commit(v);
       }
-
-      // 3. MPIN — this is what marks onboarding complete.
-      await setMpinRemote(userId, v, p.ticket);
-      progress = null;
       onboarding.set({ userId, mpin: v });                  // mpin kept (RAM) for the success login
       router.replace({ pathname: '/onboard-success', params: { userId } } as any);
     } catch (e: any) {
       setBusy(false);
       setPhase('set'); setFirst(''); setConfirm('');
+      if (e?.code === 'email_unverified' || signupSessionExpired(e)) { askToReverify(); return; }
       Alert.alert('Could not finish setup', friendlyError(e, 'Please try again.'));
     }
   };
