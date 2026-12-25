@@ -215,6 +215,13 @@ func syncVerify(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, "6-digit code required")
 		return
 	}
+	// The answer holds the other person's name, email and phone number, and
+	// there are only a million codes: guessing must not be free.
+	if g := redisx.ConsumeSecure(ctx, "sync-verify:"+user.ID, 10, 600); !g.Allowed {
+		httpx.Err(w, http.StatusTooManyRequests, "Too many attempts. Please wait a few minutes and try again.",
+			map[string]any{"retryAfter": g.ResetInSec})
+		return
+	}
 
 	var initiatorID string
 	var expiresAt time.Time
@@ -239,10 +246,16 @@ func syncVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := db.Pool.Exec(ctx,
-		`UPDATE sync_codes SET verified_by = $1, verified_at = NOW() WHERE code = $2`,
-		user.ID, code); err != nil {
+	tag, err := db.Pool.Exec(ctx,
+		`UPDATE sync_codes SET verified_by = $1, verified_at = NOW()
+		  WHERE code = $2 AND initiator_id = $3 AND verified_at IS NULL`,
+		user.ID, code, initiatorID)
+	if err != nil {
 		httpx.Err(w, 500, "Verification failed")
+		return
+	}
+	if tag.RowsAffected() == 0 { // someone else entered it in the meantime
+		httpx.Err(w, http.StatusConflict, "Code already used")
 		return
 	}
 	var id string

@@ -27,6 +27,7 @@ import { listChats, chatTitle, type ChatSummary } from '../lib/chatService';
 import DocumentScanner from 'react-native-document-scanner-plugin';
 import { docFilename, DEFAULT_STYLE } from '../lib/docs/docStyle';
 import { permissionDenied } from '../lib/permissionDenied';
+import { friendlyError } from '../lib/friendlyError';
 
 const RECENT_KEY = 'vc_docscanner_recent';
 
@@ -98,7 +99,9 @@ function DocScannerContent() {
         setStep('type');
       }
     } catch (e: any) {
-      Alert.alert('Scanner unavailable', e?.message ?? 'The document scanner needs Google Play Services.');
+      Alert.alert('Scanner unavailable', friendlyError(e, Platform.OS === 'android'
+        ? 'The document scanner needs Google Play Services. You can still pick photos from the gallery.'
+        : 'The document scanner is not available on this device. You can still pick photos from the gallery.'));
     }
   };
 
@@ -188,12 +191,24 @@ function DocScannerContent() {
       setProcessingProgress(100);
       setStep('preview');
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not build the PDF.');
+      Alert.alert('Error', friendlyError(e, 'Could not build the PDF.'));
       setStep('type');
     }
   };
 
+  // Scans saved before they were moved out of the cache can be gone by now.
+  // shareAsync then throws, which reads as "dismissed" below, and the row did
+  // nothing at all when tapped.
+  const stillThere = async (doc: ScannedDoc): Promise<boolean> => {
+    const info = await FileSystem.getInfoAsync(doc.pdfUri).catch(() => null);
+    if (info?.exists) return true;
+    Alert.alert('File no longer available', `${doc.title} has been cleared from this device. Scan it again to send it.`);
+    await persistRecent(recentDocs.filter(d => d.id !== doc.id));
+    return false;
+  };
+
   const sharePdf = async (doc: ScannedDoc) => {
+    if (!(await stillThere(doc))) return;
     if (!(await Sharing.isAvailableAsync())) { Alert.alert('Unavailable', 'Sharing is not available on this device.'); return; }
     try { await Sharing.shareAsync(doc.pdfUri, { mimeType: 'application/pdf', dialogTitle: doc.title }); }
     catch { /* user dismissed */ }
@@ -210,7 +225,8 @@ function DocScannerContent() {
   // Mini apps → ask which chat. Before this, the second case silently fell back
   // to the share sheet, so a scan could never reach a conversation at all and
   // the button just read "Save".
-  const sendOrPick = (doc: ScannedDoc) => {
+  const sendOrPick = async (doc: ScannedDoc) => {
+    if (!(await stillThere(doc))) return;
     if (chatId) { sendToChat(doc, chatId); return; }
     openChatPicker(doc);
   };
@@ -245,7 +261,7 @@ function DocScannerContent() {
       // on focus, so the bubble is already there with its upload progress.
       router.push({ pathname: '/chat' as any, params: { id: targetChatId } });
     } catch (e: any) {
-      Alert.alert('Could not send', e?.message ?? 'Try again');
+      Alert.alert('Could not send', friendlyError(e, 'Try again'));
     } finally { setBusy(false); }
   };
 

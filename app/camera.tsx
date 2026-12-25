@@ -24,7 +24,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AccessibilityInfo, ActivityIndicator, Animated, AppState, Image,
-  KeyboardAvoidingView, Platform, Pressable, StatusBar, StyleSheet, TextInput, View,
+  KeyboardAvoidingView, Linking, Platform, Pressable, StatusBar, StyleSheet, TextInput, View,
 } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { CameraView, useCameraPermissions, useMicrophonePermissions } from 'expo-camera';
@@ -43,6 +43,7 @@ import {
   DEFAULT_STYLE, DOC_STYLES, type DocStyleId, defaultDocName, docFilename,
 } from '../lib/docs/docStyle';
 import { pagesToPdf } from '../lib/docs/pdf';
+import { friendlyError } from '../lib/friendlyError';
 
 const MAX_VIDEO_SECONDS = 60;
 const MAX_SCAN_PAGES = 15;
@@ -97,6 +98,12 @@ export default function CameraScreen() {
   const recTimer = useRef<ReturnType<typeof setInterval> | null>(null);
   const holdRef = useRef(false);   // recording was started by press-and-hold
   const scanningRef = useRef(false);  // ML Kit's activity is up; don't launch a second
+  const recordingRef = useRef(false);  // `recording`, readable by the gesture handlers mid-await
+  const aliveRef = useRef(true);       // false once the screen has been left
+  // Read when the capture is handed back, not when it started: the flame can be
+  // switched on while the video is still recording.
+  const viewOnceRef = useRef(viewOnce);
+  viewOnceRef.current = viewOnce;
 
   // ── Reduce motion ────────────────────────────────────────────────────
   const [reduceMotion, setReduceMotion] = useState(false);
@@ -129,6 +136,7 @@ export default function CameraScreen() {
   // on open would put a storage prompt in front of someone who just wants to
   // take one photo; the ask happens when they tap the thumbnail.
   useEffect(() => {
+    aliveRef.current = true;
     (async () => {
       try {
         const p = await MediaLibrary.getPermissionsAsync();
@@ -139,12 +147,19 @@ export default function CameraScreen() {
         setLastAsset(a.assets[0]?.uri ?? null);
       } catch {}
     })();
-    return () => { if (recTimer.current) clearInterval(recTimer.current); };
+    return () => {
+      aliveRef.current = false;
+      if (recTimer.current) clearInterval(recTimer.current);
+    };
   }, []);
 
   // ── Leaving: always by chat id, never by popping the stack ────────────
   const leave = useCallback((capture?: Parameters<typeof returnParams>[1]) => {
-    if (!chatId) { router.back(); return; }   // opened outside a chat — nothing to address
+    // Closing mid-recording tears the camera down, which RESOLVES recordAsync
+    // with the clip. Delivering it then would stage a video the user cancelled.
+    if (capture && !aliveRef.current) return;
+    // Opened outside a chat — nothing to address.
+    if (!chatId) { if (router.canGoBack()) router.back(); else router.replace('/(tabs)/chats' as any); return; }
     // dismissTo = POP_TO: pops back to the chat already in the stack (no second
     // copy of it), and pushes it if the stack is shallow — which is exactly the
     // notification-deep-link case where a plain back() would land on the list.
@@ -175,31 +190,36 @@ export default function CameraScreen() {
     setBusy(true);
     try {
       const photo = await cameraRef.current.takePictureAsync({ quality: 0.85 });
-      if (photo?.uri) leave({ uri: photo.uri, type: 'image', viewOnce });
+      if (photo?.uri) leave({ uri: photo.uri, type: 'image', viewOnce: viewOnceRef.current });
     } catch { setNotice('Could not take the photo. Try again.'); }
     finally { setBusy(false); }
-  }, [busy, recording, leave, viewOnce]);
+  }, [busy, recording, leave]);
 
-  const startRecording = useCallback(async () => {
-    if (recording || busy || !cameraRef.current) return;
-    if (!(await ensureMic())) { holdRef.current = false; return; }
-    // Hold-to-record from PHOTO: flip the preview to video, then back after.
+  const startRecording = useCallback(async (fromHold = false) => {
+    if (recordingRef.current || busy || !cameraRef.current) return;
+    recordingRef.current = true;   // taken before the awaits, so a second press cannot start another
     const revert = mode !== 'VIDEO';
-    if (revert) { setMode('VIDEO'); await new Promise(r => setTimeout(r, 250)); }
-    setRecording(true);
-    setRecSecs(0);
-    recTimer.current = setInterval(() => setRecSecs(s => s + 1), 1000);
     try {
+      if (!(await ensureMic())) { holdRef.current = false; return; }
+      // Hold-to-record from PHOTO: flip the preview to video, then back after.
+      if (revert) { setMode('VIDEO'); await new Promise(r => setTimeout(r, 250)); }
+      // The finger came up during the prompt or the mode switch: no press is
+      // left to end the recording, so do not start one.
+      if (!aliveRef.current || !cameraRef.current || (fromHold && !holdRef.current)) return;
+      setRecording(true);
+      setRecSecs(0);
+      recTimer.current = setInterval(() => setRecSecs(s => s + 1), 1000);
       const video = await cameraRef.current.recordAsync({ maxDuration: MAX_VIDEO_SECONDS });
-      if (video?.uri) leave({ uri: video.uri, type: isNote ? 'video-note' : 'video', viewOnce });
+      if (video?.uri) leave({ uri: video.uri, type: isNote ? 'video-note' : 'video', viewOnce: viewOnceRef.current });
     } catch { /* cancelled */ }
     finally {
+      recordingRef.current = false;
       setRecording(false);
       if (recTimer.current) { clearInterval(recTimer.current); recTimer.current = null; }
       setRecSecs(0);
       if (revert) setMode('PHOTO');
     }
-  }, [recording, busy, ensureMic, mode, isNote, leave, viewOnce]);
+  }, [busy, ensureMic, mode, isNote, leave]);
 
   const stopRecording = useCallback(() => {
     try { cameraRef.current?.stopRecording(); } catch {}
@@ -218,7 +238,7 @@ export default function CameraScreen() {
         setScanPages(prev => [...prev, ...scannedImages.map(fileUri)].slice(0, MAX_SCAN_PAGES));
       }
     } catch (e: any) {
-      setNotice(e?.message ?? 'The document scanner needs Google Play Services.');
+      setNotice(friendlyError(e, 'The document scanner needs Google Play Services.'));
     } finally { scanningRef.current = false; }
   }, [busy]);
 
@@ -243,7 +263,7 @@ export default function CameraScreen() {
       const uri = await pagesToPdf(scanPages, style);
       leave({ uri, type: 'file', filename: docFilename(docName, style, new Date()) });
     } catch (e: any) {
-      setNotice(e?.message ?? 'Could not build the PDF.');
+      setNotice(friendlyError(e, 'Could not build the PDF.'));
     } finally { setBusy(false); }
   }, [busy, scanPages, style, docName, leave]);
 
@@ -294,8 +314,10 @@ export default function CameraScreen() {
           crazzychat needs the camera to take photos, record video and scan documents.
           Nothing leaves your device until you send it.
         </Text>
-        <Pressable onPress={requestCam} style={s.gateBtn} accessibilityRole="button">
-          <Text variant="bodyStrong" color={BRAND_ACCENT}>Allow camera</Text>
+        {/* Once the OS will not ask again, Settings is the only way to grant it. */}
+        <Pressable onPress={() => { if (camPerm.canAskAgain) requestCam(); else Linking.openSettings().catch(() => {}); }}
+          style={s.gateBtn} accessibilityRole="button">
+          <Text variant="bodyStrong" color={BRAND_ACCENT}>{camPerm.canAskAgain ? 'Allow camera' : 'Open settings'}</Text>
         </Pressable>
         <Pressable onPress={() => leave()} style={s.gateSkip} accessibilityRole="button">
           <Text variant="callout" color={AuroraDark.textDim}>Not now</Text>
@@ -423,10 +445,12 @@ export default function CameraScreen() {
             onPressIn={() => pressShutter(true)}
             onPressOut={() => {
               pressShutter(false);
-              if (holdRef.current && recording) { holdRef.current = false; stopRecording(); }
+              if (!holdRef.current) return;
+              holdRef.current = false;
+              if (recordingRef.current) stopRecording();
             }}
             onLongPress={() => {
-              if (mode !== 'SCAN' && !recording) { holdRef.current = true; startRecording(); }
+              if (mode !== 'SCAN' && !recordingRef.current) { holdRef.current = true; startRecording(true); }
             }}
             delayLongPress={350}
             accessibilityRole="button"

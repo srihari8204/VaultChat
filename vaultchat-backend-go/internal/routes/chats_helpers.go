@@ -597,7 +597,9 @@ func chatsMessagePost(w http.ResponseWriter, r *http.Request) {
 			httpx.Err(w, 400, "content (sticker id) required")
 			return
 		}
-		if len([]rune(contentRaw)) > 64 {
+		// An encrypted ENVELOPE, like a reaction — not the bare sticker id. The
+		// old 64-rune cap on the id refused every encrypted sticker.
+		if len([]rune(contentRaw)) > 4096 {
 			httpx.Err(w, 400, "sticker id too long")
 			return
 		}
@@ -1388,6 +1390,10 @@ func chatsDelivered(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		emitx.ChatEvent(chatID, "message_delivered", map[string]any{
+			// Clients filter on this. The event reaches every socket of every member
+			// and ids are global, so without it a receipt in one chat also ticked
+			// (and released outbox copies in) any other chat with the same person.
+			"chatId":                 chatID,
 			"userId":                 user.ID,
 			"lastDeliveredMessageId": fmt.Sprintf("%d", updated),
 		})
@@ -1509,6 +1515,7 @@ func chatsRead(w http.ResponseWriter, r *http.Request) {
 			receiptsMutual != nil && !*receiptsMutual
 		if !suppressReceipt {
 			emitx.ChatEvent(chatID, "message_read", map[string]any{
+				"chatId":            chatID,
 				"userId":            user.ID,
 				"lastReadMessageId": fmt.Sprintf("%d", lastRead),
 			})

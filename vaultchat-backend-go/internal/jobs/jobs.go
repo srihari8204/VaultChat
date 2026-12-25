@@ -954,7 +954,14 @@ func sweepScheduledMessages(ctx context.Context) {
 	var emits []pending
 	delivered := 0
 	for _, c := range claims {
-		payload, err := deliverScheduled(ctx, tx, c.id, c.userID, c.chatID, c.msgType, c.content, c.meta, c.replyToID)
+		// Each message gets its own savepoint. Without one, a single row that
+		// Postgres refuses aborts the transaction, and with it every other
+		// message in the batch — on this pass and on every pass after it.
+		var payload map[string]any
+		err := pgx.BeginFunc(ctx, tx, func(sp pgx.Tx) (err error) {
+			payload, err = deliverScheduled(ctx, sp, c.id, c.userID, c.chatID, c.msgType, c.content, c.meta, c.replyToID)
+			return err
+		})
 		if err != nil {
 			log.Printf("[sched %d] %v", c.id, err)
 			continue
@@ -1002,6 +1009,18 @@ func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, cha
 		return nil, err
 	}
 
+	// SECOND WRITER OF messages.meta. Scheduled sends bypass
+	// routes.chatsMessagePost entirely, so the allow-list has to be applied
+	// here too — otherwise scheduling a photo was a way to put its base64
+	// preview on the durable spine that the live send path no longer allows.
+	//
+	// As text: in the default exec mode a []byte is sent as bytea and jsonb
+	// refuses it ("invalid input syntax for type json").
+	var metaParam any
+	if pub := SplitMetaJSON(meta); pub != nil {
+		metaParam = string(pub)
+	}
+
 	var (
 		msgID                             int64
 		mChatID, mSenderID, mType         string
@@ -1020,11 +1039,7 @@ func deliverScheduled(ctx context.Context, tx pgx.Tx, schedID int64, userID, cha
 		   FROM chats c WHERE c.id = $1
 		 RETURNING id, chat_id, sender_id, type, content, meta, reply_to_id,
 		           edited_at, deleted_at, created_at, expires_at`,
-		// SECOND WRITER OF messages.meta. Scheduled sends bypass
-		// routes.chatsMessagePost entirely, so the allow-list has to be applied
-		// here too — otherwise scheduling a photo was a way to put its base64
-		// preview on the durable spine that the live send path no longer allows.
-		chatID, userID, msgType, content, SplitMetaJSON(meta), replyToID).
+		chatID, userID, msgType, content, metaParam, replyToID).
 		Scan(&msgID, &mChatID, &mSenderID, &mType, &mContent, &mMeta, &mReplyToID,
 			&mEditedAt, &mDeletedAt, &mCreatedAt, &mExpiresAt); err != nil {
 		return nil, err

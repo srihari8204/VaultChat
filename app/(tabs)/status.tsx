@@ -64,6 +64,8 @@ import { putMediaKey } from '../../lib/mediaKeyStore';
 import { AuroraBackground } from '../../components/ui';
 import { permissionDenied } from '../../lib/permissionDenied';
 import { KeyboardSafe } from '../../components/ui/KeyboardSafe';
+import { LoadError } from '../../components/ui/LoadError';
+import { friendlyError } from '../../lib/friendlyError';
 
 const TEXT_BGS = ['#0B0B10', '#7E57C2', '#26A69A', '#EF5350', '#42A5F5', '#FFA726', '#5C6BC0'];
 const QUICK_EMOJIS = ['😀','😂','🥰','😍','😎','🤔','😅','😭','😡','👍','🙏','👏','🔥','✨','🎉','❤️','💔','💯','🙌','😴','🥳','😇','🤩','😱','😬','🤗','😉','😏','🤨','😌','💪','👀','🌟','⚡','🌈','☀️','🌙','⭐','💜','💙'];
@@ -159,7 +161,13 @@ export default function StatusScreen() {
   useEffect(() => {
     let off: (() => void) | null = null; let cancel = false;
     (async () => {
-      try { const s = await getSocket(); const onPosted = () => load(); s.on('story_posted', onPosted); if (!cancel) off = () => s.off('story_posted', onPosted); } catch {}
+      try {
+        const s = await getSocket();
+        if (cancel) return;   // unmounted while connecting: attach nothing
+        const onPosted = () => load();
+        s.on('story_posted', onPosted);
+        off = () => s.off('story_posted', onPosted);
+      } catch {}
     })();
     return () => { cancel = true; if (off) off(); };
   }, [load]);
@@ -237,6 +245,7 @@ export default function StatusScreen() {
       }
     }
     setPosting(true);
+    let posted = 0;
     try {
       for (const a of previewAssets) {
         const cap = a.caption.trim() || undefined;
@@ -291,11 +300,18 @@ export default function StatusScreen() {
           const up = await uploadAttachment(uri, a.filename, a.mime, { purpose: 'story' });
           await addStory(up.id, a.type, cap, plainGate(gate));
         }
+        posted++;
       }
       setPreviewAssets([]); setPreviewIdx(0);
       await load();
     } catch (e: any) {
-      Alert.alert('Could not post story', e?.message ?? 'Try again');
+      // Keep only what was not posted, so sending again cannot post the first
+      // ones a second time.
+      if (posted > 0) { setPreviewAssets(prev => prev.slice(posted)); setPreviewIdx(0); load(); }
+      Alert.alert(
+        posted > 0 ? `Posted ${posted} of ${previewAssets.length}` : 'Could not post story',
+        friendlyError(e, posted > 0 ? 'Could not post the rest.' : 'Try again'),
+      );
     } finally {
       setPosting(false);
     }
@@ -491,7 +507,7 @@ export default function StatusScreen() {
         </KeyboardSafe>
       </Modal>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {error && feed.length > 0 && <Text style={S.errorTxt}>{error}</Text>}
 
       <FlatList
         data={others}
@@ -533,7 +549,10 @@ export default function StatusScreen() {
             )}
           </View>
         }
-        ListEmptyComponent={others.length === 0 && mutedOthers.length === 0 ? (
+        ListEmptyComponent={error && feed.length === 0 ? (
+          // Nothing saved and the load failed: that is not "No updates yet".
+          <LoadError error={error} onRetry={onRefresh} retrying={refreshing} />
+        ) : others.length === 0 && mutedOthers.length === 0 ? (
           <View style={[S.center, { paddingHorizontal: 32, paddingTop: 48 }]}>
             <Text style={S.emptyTitle}>No updates yet</Text>
             <Text style={S.emptySub}>

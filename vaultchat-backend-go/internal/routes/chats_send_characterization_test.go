@@ -444,9 +444,9 @@ func TestSendValidationLadderRefusals(t *testing.T) {
 			code: 400, msg: "content (sticker id) required", pin: "chats_helpers.go:597",
 		},
 		{
-			name: "sticker id over 64 runes", // :600-603
-			body: fmt.Sprintf(`{"type":"sticker","content":%q}`, strings.Repeat("s", 65)),
-			code: 400, msg: "sticker id too long", pin: "chats_helpers.go:602",
+			name: "sticker envelope over 4096 runes", // :602-605
+			body: fmt.Sprintf(`{"type":"sticker","content":%q}`, strings.Repeat("s", 4097)),
+			code: 400, msg: "sticker id too long", pin: "chats_helpers.go:604",
 		},
 		{
 			name: "media with no attachmentId", // :689-692
