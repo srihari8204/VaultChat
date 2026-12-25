@@ -5,7 +5,7 @@
 // Saved per chatId in AsyncStorage (falls back to a global default). Theme-aware
 // in both light and dark. Consumed by app/chat.tsx via getWallpaper().
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, Image,
   ScrollView, Dimensions, Alert,
@@ -14,6 +14,7 @@ import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
@@ -48,13 +49,25 @@ export interface WallpaperConfig {
   colors?: string[];     // gradient colors
 }
 
+// A chosen photo is copied into this folder of the app's documents. The picker
+// hands back a file in the cache folder, which the OS, the cache cleanup and
+// sign-out all empty — the wallpaper then silently went blank. It is saved as a
+// path relative to the documents folder, whose absolute path changes when iOS
+// updates the app.
+const WALLPAPER_DIR = 'wallpapers/';
+const docDir = () => ((FileSystem as any).documentDirectory as string | null) ?? '';
+const isStored = (value: string) => value.startsWith(WALLPAPER_DIR);
+function resolved(cfg: WallpaperConfig | null): WallpaperConfig | null {
+  return cfg && cfg.type === 'image' && isStored(cfg.value) ? { ...cfg, value: docDir() + cfg.value } : cfg;
+}
+
 // Read the saved wallpaper for a chat (falls back to the global default).
 // Returns null = "default", so app/chat.tsx paints the theme's chat background.
 export async function getWallpaper(chatId: string): Promise<WallpaperConfig | null> {
   try {
     const raw = (await AsyncStorage.getItem(`vc_wallpaper_${chatId}`))
       || (await AsyncStorage.getItem('vc_wallpaper_default'));
-    return raw ? JSON.parse(raw) as WallpaperConfig : null;
+    return raw ? resolved(JSON.parse(raw) as WallpaperConfig) : null;
   } catch { return null; }
 }
 
@@ -80,38 +93,60 @@ export default function ChatWallpaperScreen() {
     })();
   }, [storageKey]);
 
+  const saving = useRef(false);
   const save = async () => {
+    if (saving.current) return;
+    saving.current = true;
     try {
-      if (selected) await AsyncStorage.setItem(storageKey, JSON.stringify(selected));
+      let previous: WallpaperConfig | null = null;
+      try { const raw = await AsyncStorage.getItem(storageKey); previous = raw ? JSON.parse(raw) : null; } catch {}
+
+      let next = selected;
+      if (next?.type === 'image' && !isStored(next.value) && docDir()) {
+        await FileSystem.makeDirectoryAsync(docDir() + WALLPAPER_DIR, { intermediates: true }).catch(() => {});
+        const ext = next.value.split('?')[0].match(/\.(\w{3,4})$/)?.[1] ?? 'jpg';
+        const name = `${WALLPAPER_DIR}${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+        await FileSystem.copyAsync({ from: next.value, to: docDir() + name });
+        next = { type: 'image', value: name };
+      }
+      if (next) await AsyncStorage.setItem(storageKey, JSON.stringify(next));
       else await AsyncStorage.removeItem(storageKey);
+      // The photo this one replaces is no longer shown anywhere.
+      if (previous?.type === 'image' && isStored(previous.value) && previous.value !== next?.value) {
+        FileSystem.deleteAsync(docDir() + previous.value, { idempotent: true }).catch(() => {});
+      }
       router.back();
     } catch { Alert.alert('Error', 'Failed to save wallpaper.'); }
+    finally { saving.current = false; }
   };
 
   const reset = () => setSelected(null);
 
   const pickImage = async () => {
-    const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (status !== 'granted') {
-      Alert.alert('Permission required', 'Allow access to your photos to set a custom wallpaper.');
-      return;
-    }
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ImagePicker.MediaTypeOptions.Images,
-      allowsEditing: true, aspect: [9, 16], quality: 0.8,
-    });
-    if (!result.canceled && result.assets[0]) {
-      setSelected({ type: 'image', value: result.assets[0].uri });
-    }
+    try {
+      const { status } = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (status !== 'granted') {
+        Alert.alert('Permission required', 'Allow access to your photos to set a custom wallpaper.');
+        return;
+      }
+      const result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ImagePicker.MediaTypeOptions.Images,
+        allowsEditing: true, aspect: [9, 16], quality: 0.8,
+      });
+      if (!result.canceled && result.assets[0]) {
+        setSelected({ type: 'image', value: result.assets[0].uri });
+      }
+    } catch { Alert.alert('Error', 'Could not open your photos.'); }
   };
 
   const isDefault = !selected;
+  const imageUri = selected?.type === 'image' ? resolved(selected)!.value : '';
 
   const PreviewBg = ({ children }: { children: React.ReactNode }) => {
     if (selected?.type === 'image') {
       return (
         <View style={s.previewBox}>
-          <Image source={{ uri: selected.value }} style={StyleSheet.absoluteFillObject} resizeMode="cover" />
+          <Image source={{ uri: imageUri }} style={StyleSheet.absoluteFillObject} resizeMode="cover" />
           {children}
         </View>
       );
@@ -213,7 +248,7 @@ export default function ChatWallpaperScreen() {
             </TouchableOpacity>
             {selected?.type === 'image' && (
               <View style={{ marginTop: 12 }}>
-                <Image source={{ uri: selected.value }} style={s.customImage} resizeMode="cover" />
+                <Image source={{ uri: imageUri }} style={s.customImage} resizeMode="cover" />
                 <View style={s.customCheckRow}>
                   <Ionicons name="checkmark-circle" size={18} color={colors.success} />
                   <Text style={[s.customCheckText, { color: colors.success }]}>Photo selected</Text>

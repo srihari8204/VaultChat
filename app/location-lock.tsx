@@ -9,12 +9,13 @@
 //             Navigate back / Unlock, and the kill-safe upgrade banner.
 
 import { geocodeSearch } from '../lib/nav/geocode';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet,
-  Alert, ActivityIndicator, Platform,
+  Alert, ActivityIndicator, Platform, Linking,
 } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import notifee from '@notifee/react-native';
@@ -28,6 +29,9 @@ import {
   useLockView, armLock, unlockLock, restoreLock, stopLockAlarm,
   navigateBackToLock, enableKillSafe, testAlarm,
 } from '../lib/lock/lockService';
+import { getPosition } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 
 const RADII = [10, 20, 30, 50, 100, 200, 500, 1000];
 
@@ -44,6 +48,7 @@ const STATE_LABEL: Record<string, string> = {
 export default function LocationLockScreen() {
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const lock = useLockView();
   const settings = useLockSettings();
 
@@ -57,7 +62,10 @@ export default function LocationLockScreen() {
   const [accuracy, setAccuracy] = useState<number | null>(null);
   const [myPos, setMyPos] = useState<LatLng | null>(null);
   const [arming, setArming] = useState(false);
+  const [locating, setLocating] = useState(false);
   const [, tick] = useState(0);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   // Resume an armed lock after relaunch + take a first fix for the setup map.
   useEffect(() => {
@@ -66,12 +74,27 @@ export default function LocationLockScreen() {
       try {
         const p = await Location.requestForegroundPermissionsAsync();
         if (p.status !== 'granted') return;
-        const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-        setMyPos({ lat: cur.coords.latitude, lng: cur.coords.longitude });
-        setAccuracy(cur.coords.accuracy ?? null);
+        // Only a current fix: the dot on the map reads as "you are here".
+        const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 15000 });
+        if (!fix || fix.stale || !mounted.current) return;
+        setMyPos({ lat: fix.location.coords.latitude, lng: fix.location.coords.longitude });
+        setAccuracy(fix.location.coords.accuracy ?? null);
       } catch {}
     })();
   }, []);
+
+  // While armed, keep the "you" dot on the map moving. The lock service does
+  // its own monitoring; this only feeds the picture, which otherwise kept
+  // showing wherever the phone was when the screen was opened.
+  useEffect(() => {
+    if (!lock.active) return;
+    let sub: Location.LocationSubscription | null = null, gone = false;
+    Location.watchPositionAsync(
+      { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 5 },
+      (p) => { if (!gone) setMyPos({ lat: p.coords.latitude, lng: p.coords.longitude }); },
+    ).then((s) => { if (gone) s.remove(); else sub = s; }).catch(() => {});
+    return () => { gone = true; sub?.remove(); };
+  }, [lock.active]);
 
   // Time-locked ticker while armed.
   useEffect(() => {
@@ -80,9 +103,31 @@ export default function LocationLockScreen() {
     return () => clearInterval(h);
   }, [lock.active]);
 
+  const openSettings = { text: 'Open settings', onPress: () => { Linking.openSettings(); } };
+
+  /** A current GPS fix, or null after telling the user why there is none. */
+  const currentFix = async () => {
+    const p = await Location.requestForegroundPermissionsAsync().catch(() => null);
+    if (p?.status !== 'granted') {
+      Alert.alert('Location is off', 'Allow location access for VaultChat to use your current position.', [{ text: 'Not now', style: 'cancel' }, openSettings]);
+      return null;
+    }
+    // A lock around an old position would guard the wrong place, so the last
+    // known position is not accepted here — and the wait has an end.
+    const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 15000 });
+    if (!fix || fix.stale) {
+      Alert.alert('No GPS fix', 'Could not read where you are right now. Check that Location is turned on and that you have a clear view of the sky, then try again.');
+      return null;
+    }
+    return fix.location;
+  };
+
   const useCurrent = async () => {
+    if (locating) return;
+    setLocating(true);
     try {
-      const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const cur = await currentFix();
+      if (!cur || !mounted.current) return;
       const c = { lat: cur.coords.latitude, lng: cur.coords.longitude };
       setMyPos(c);
       setAccuracy(cur.coords.accuracy ?? null);
@@ -90,14 +135,22 @@ export default function LocationLockScreen() {
       setPinMode(false);
     } catch {
       Alert.alert('No fix', 'Could not read your position. Check location permission and GPS.');
+    } finally {
+      if (mounted.current) setLocating(false);
     }
   };
 
   const search = async () => {
     const q = query.trim();
     if (!q) return;
-    const m = q.match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
-    if (m) { setPoint({ name: q, coords: { lat: +m[1], lng: +m[2] } }); setPinMode(false); return; }
+    const m = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/);
+    if (m) {
+      if (Math.abs(+m[1]) > 90 || Math.abs(+m[2]) > 180) {
+        Alert.alert('Not a valid position', 'Latitude is between -90 and 90, longitude between -180 and 180.');
+        return;
+      }
+      setPoint({ name: q, coords: { lat: +m[1], lng: +m[2] } }); setPinMode(false); return;
+    }
     setSearching(true);
     try {
       // Server-proxied geocoder first (works on no-GMS), platform fallback second.
@@ -112,17 +165,17 @@ export default function LocationLockScreen() {
   };
 
   const arm = async () => {
-    if (!point) return;
+    if (!point || arming) return;
     setArming(true);
     try {
       const r = await armLock(point.coords, clampRadius(radius));
-      if (!r.ok) { Alert.alert('Could not lock', r.reason ?? 'Unknown error'); return; }
+      if (!r.ok) { Alert.alert('Could not lock', r.reason ?? 'The lock could not be started. Please try again.'); return; }
       setLockSettings({ lastRadius: clampRadius(radius) }).catch(() => {});
       if (!r.killSafe) {
         Alert.alert(
           'Background protection off',
           'The lock works while the app is open. Allow location "all the time" to keep protecting after the app is closed.',
-          [{ text: 'Not now' }, { text: 'Allow', onPress: () => { enableKillSafe(); } }],
+          [{ text: 'Not now' }, { text: 'Allow', onPress: () => { upgradeKillSafe(); } }],
         );
       } else if (Platform.OS === 'android') {
         // OEM battery killers are the #1 cause of silently dropped geofences
@@ -137,13 +190,31 @@ export default function LocationLockScreen() {
           }
         } catch {}
       }
-    } finally { setArming(false); }
+    } catch (e) {
+      Alert.alert('Could not lock', friendlyError(e, 'The lock could not be started. Check that Location is turned on and try again.'));
+    } finally { if (mounted.current) setArming(false); }
+  };
+
+  /** Ask for "all the time" location; say so if the lock stays foreground-only. */
+  const upgradeKillSafe = async () => {
+    const ok = await enableKillSafe().catch(() => false);
+    if (!ok) {
+      Alert.alert(
+        'Background protection is still off',
+        'The lock only works while VaultChat is open. To keep it working after the app is closed, set location access to "Allow all the time" in settings.',
+        [{ text: 'Not now', style: 'cancel' }, openSettings],
+      );
+    }
   };
 
   const unlock = () => {
     Alert.alert('Unlock location?', 'Monitoring stops and this session is saved to history.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Unlock', style: 'destructive', onPress: () => { unlockLock().catch(() => {}); } },
+      { text: 'Unlock', style: 'destructive', onPress: () => {
+        unlockLock().catch((e) => {
+          Alert.alert('Could not finish unlocking', friendlyError(e, 'Something went wrong while unlocking. Tap Unlock again.'));
+        });
+      } },
     ]);
   };
 
@@ -168,7 +239,7 @@ export default function LocationLockScreen() {
     const alarming = lock.alarmPhase === 'alarming';
     return (
       <View style={[st.screen, { backgroundColor: colors.bg }]}>
-        <Stack.Screen options={{ title: 'Location Locked', headerTitleAlign: 'center' }} />
+        <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Location Locked', headerTitleAlign: 'center' }} />
 
         {(alarming || lock.alarmPhase === 'grace') && (
           <TouchableOpacity
@@ -191,7 +262,7 @@ export default function LocationLockScreen() {
           style={{ flex: 1 }}
         />
 
-        <View style={[st.card, { backgroundColor: colors.card, borderColor: zc }]}>
+        <View style={[st.card, { backgroundColor: colors.card, borderColor: zc, paddingBottom: 22 + insets.bottom }]}>
           <View style={st.row}>
             <View style={[st.stateDot, { backgroundColor: zc }]} />
             <Text style={[st.stateTxt, { color: zc }]}>{STATE_LABEL[lock.state ?? 'safe']}</Text>
@@ -207,7 +278,7 @@ export default function LocationLockScreen() {
           </View>
 
           {!lock.killSafe && (
-            <TouchableOpacity onPress={() => enableKillSafe()} style={[st.bgBanner, { borderColor: colors.border }]}>
+            <TouchableOpacity onPress={upgradeKillSafe} style={[st.bgBanner, { borderColor: colors.border }]}>
               <Ionicons name="shield-half" size={15} color={colors.primary} />
               <Text style={{ color: colors.text, fontSize: 12.5, flex: 1 }}>
                 Enable background protection (location “all the time”)
@@ -251,14 +322,14 @@ export default function LocationLockScreen() {
 
   // ═══ SETUP ═══
   return (
-    <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Location Lock', headerTitleAlign: 'center' }} />
-      <ScrollView contentContainerStyle={st.setup} keyboardShouldPersistTaps="handled">
+    <KeyboardAvoid style={[st.screen, { backgroundColor: colors.bg }]}>
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Location Lock', headerTitleAlign: 'center' }} />
+      <ScrollView contentContainerStyle={[st.setup, { paddingBottom: 48 + insets.bottom }]} keyboardShouldPersistTaps="handled">
         <Text style={[st.h, { color: colors.text }]}>Lock point</Text>
         <View style={[st.row, { gap: 8 }]}>
-          <TouchableOpacity onPress={useCurrent} style={[st.srcBtn, { borderColor: colors.border }]}>
-            <Ionicons name="locate" size={16} color={colors.primary} />
-            <Text style={{ color: colors.text, fontSize: 13 }}>Current location</Text>
+          <TouchableOpacity onPress={useCurrent} disabled={locating} style={[st.srcBtn, { borderColor: colors.border }]}>
+            {locating ? <ActivityIndicator size="small" color={colors.primary} /> : <Ionicons name="locate" size={16} color={colors.primary} />}
+            <Text style={{ color: colors.text, fontSize: 13 }}>{locating ? 'Locating…' : 'Current location'}</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={() => setPinMode((v) => !v)}
             style={[st.srcBtn, { borderColor: pinMode ? colors.primary : colors.border, backgroundColor: pinMode ? colors.primary + '14' : 'transparent' }]}>
@@ -334,9 +405,9 @@ export default function LocationLockScreen() {
 
         <Text style={[st.h, { color: colors.text, marginTop: 22 }]}>Alerts</Text>
         <View style={[st.row, { gap: 8 }]}>
-          <TouchableOpacity onPress={() => router.push('/lock-settings')} style={[st.srcBtn, { borderColor: colors.border }]}>
+          <TouchableOpacity onPress={() => router.push('/lock-settings')} style={[st.srcBtn, { borderColor: colors.border, flexShrink: 1 }]}>
             <Ionicons name="options" size={16} color={colors.primary} />
-            <Text style={{ color: colors.text, fontSize: 13 }}>
+            <Text style={{ color: colors.text, fontSize: 13, flexShrink: 1 }} numberOfLines={1}>
               {[settings.alerts.siren && 'Siren', settings.alerts.vibration && 'Vibration',
                 settings.alerts.voice && 'Voice', settings.alerts.flash && 'Flash']
                 .filter(Boolean).join(' · ') || 'All off'} · {settings.alerts.graceS}s grace
@@ -351,14 +422,14 @@ export default function LocationLockScreen() {
         <TouchableOpacity disabled={!point || arming} onPress={arm}
           style={[st.lockBtn, { backgroundColor: point ? colors.primary : colors.border }]}>
           {arming ? <ActivityIndicator color="#fff" />
-            : <><Ionicons name="lock-closed" size={18} color="#fff" /><Text style={st.lockTxt}>Lock Location</Text></>}
+            : <><Ionicons name="lock-closed" size={18} color={point ? '#fff' : colors.textDim} /><Text style={[st.lockTxt, !point && { color: colors.textDim }]}>Lock Location</Text></>}
         </TouchableOpacity>
 
         <TouchableOpacity onPress={() => router.push('/lock-history')} style={{ alignSelf: 'center', marginTop: 16 }}>
           <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13.5 }}>History & statistics</Text>
         </TouchableOpacity>
       </ScrollView>
-    </View>
+    </KeyboardAvoid>
   );
 }
 

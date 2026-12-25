@@ -4,23 +4,23 @@
 // holds ciphertext and never sees the query or the content. Covers the chat
 // history cached on this device. Debounced, highlighted, Obsidian colors.
 //
-// NOTE: tapping a result returns to the chat. Scroll-to-message requires
-// pagination-aware loading in app/chat.tsx (the history is keyset-paginated,
-// so an old match may not be in memory) — tracked as a follow-up rather than
-// faked here.
+// Tapping a result goes back to the chat, which scrolls to that message
+// (lib/chatJump).
 
 import { brandAlpha } from '../constants/theme';
 import React, { useState, useEffect, useRef, useCallback , useMemo} from 'react';
 import {
   View, Text, TextInput, TouchableOpacity, StyleSheet,
-  FlatList, StatusBar, ActivityIndicator,
+  FlatList, ActivityIndicator,
 } from 'react-native';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { searchInChat, type InChatMessageHit } from '../lib/chatService';
 import { setPendingJump } from '../lib/chatJump';
+import { friendlyError } from '../lib/friendlyError';
 
 function useS() {
   const { colors } = useTheme();
@@ -51,10 +51,12 @@ export default function InChatSearchScreen() {
     debounce.current = setTimeout(async () => {
       const seq = ++reqSeq.current;
       try {
+        // searchInChat leaves out expired messages and ones this device
+        // could not decrypt.
         const hits = await searchInChat(chatId, term, 80);
         if (seq === reqSeq.current) { setResults(hits); setError(null); }
       } catch (e: any) {
-        if (seq === reqSeq.current) { setError(e?.message ?? 'Search failed'); setResults([]); }
+        if (seq === reqSeq.current) { setError(friendlyError(e, 'Couldn’t search this chat.')); setResults([]); }
       } finally {
         if (seq === reqSeq.current) setLoading(false);
       }
@@ -101,8 +103,11 @@ export default function InChatSearchScreen() {
 
   const onTapResult = (messageId: number) => {
     // Hand the target to the chat screen, then return to it; it scrolls there.
-    if (chatId) setPendingJump(chatId, messageId);
-    router.back();
+    // This screen is opened from contact info, so a plain back() landed there
+    // and the jump stayed pending until the chat was next opened.
+    if (!chatId) { router.back(); return; }
+    setPendingJump(chatId, messageId);
+    router.dismissTo({ pathname: '/chat', params: { id: chatId } } as any);
   };
 
   const renderItem = ({ item }: { item: InChatMessageHit }) => (
@@ -117,9 +122,12 @@ export default function InChatSearchScreen() {
 
   const hasQuery = query.trim().length > 0;
 
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(chatId);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
+
   return (
     <View style={s.root}>
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
       <Stack.Screen options={{ headerShown: false }} />
 
       <View style={s.header}>

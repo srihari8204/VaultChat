@@ -4,7 +4,7 @@ import { formatINR, round2 } from './interest';
 
 export { formatINR, round2 };
 
-/** Parse a user-entered numeric string; NaN when blank/invalid. */
+/** Parse a user-entered numeric string; 0 when blank, NaN when invalid. */
 export const num = (s: string): number => {
   const n = Number((s ?? '').toString().replace(/,/g, ''));
   return Number.isFinite(n) ? n : NaN;

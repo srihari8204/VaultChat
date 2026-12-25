@@ -33,7 +33,7 @@ export const androidAdapter: NativeCallAdapter = {
 
   consumeLaunchIntent: () => getInitialCallIntent() as Promise<IncomingCallIntent | null>,
 
-  consumeDeclinedCall: () => drainDeclinedCall(),
+  consumeDeclinedCall: async () => (await drainDeclinedCall())?.chatId ?? null,
 };
 
 export default androidAdapter;

@@ -29,8 +29,22 @@ export function MpinInput({
     if (digits.length === length) onComplete?.(digits);
   };
 
+  // Android: pressing Back hides the keyboard but leaves the hidden field
+  // focused, so a plain focus() did nothing and the PIN could not be typed
+  // again. Drop focus first, then take it back.
+  const openKeyboard = () => {
+    const el = inputRef.current;
+    if (!el) return;
+    if (el.isFocused()) {
+      el.blur();
+      setTimeout(() => inputRef.current?.focus(), 60);
+    } else {
+      el.focus();
+    }
+  };
+
   return (
-    <Pressable onPress={() => inputRef.current?.focus()}>
+    <Pressable onPress={openKeyboard} accessibilityRole="button" accessibilityLabel="Enter PIN">
       <Animated.View style={[s.row, shakeAnim ? { transform: [{ translateX: shakeAnim }] } : null]}>
         {Array.from({ length }).map((_, i) => {
           const filled = i < value.length;

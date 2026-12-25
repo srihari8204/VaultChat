@@ -23,20 +23,41 @@ export interface ShieldStatus {
 const SHIELD_KEY = 'vaultchat_shield_status';
 const DESTRUCTION_LOG_KEY = 'vaultchat_destruction_log';
 const SECURE_STORE_KEYS = ['vaultchat_private_key','vaultchat_face_key','vaultchat_session','vaultchat_master_key'];
-const ASYNC_STORAGE_KEYS = ['vaultchat_vault_id','vaultchat_enrolled_faces','vaultchat_messages','vaultchat_contacts','vaultchat_settings','vaultchat_chats'];
 
+/**
+ * Erase this account from the phone.
+ *
+ * This used to delete four SecureStore keys the app never writes and clear
+ * AsyncStorage — the user stayed signed in, and the message database, vault,
+ * notes, ledgers and encryption keys were all still there behind a screen that
+ * said they had been destroyed. It now does what it claims:
+ *   1. signs out (revokes the session with the server when online, removes the
+ *      tokens and this device's push registration);
+ *   2. erases everything stored for the account — see lib/accountData.
+ * The account itself, and messages already delivered to other people, are not
+ * affected: this is about what is on THIS phone.
+ */
 export const executeMemoryShield = async (reason: 'manual' | 'panic' | 'breach' | 'timeout' | 'failedlogin'): Promise<DestructionLog> => {
-  let itemsDestroyed = 0;
-  for (const key of SECURE_STORE_KEYS) { try { await SecureStore.deleteItemAsync(key); itemsDestroyed++; } catch (e) {} }
-  for (const key of ASYNC_STORAGE_KEYS) { try { await AsyncStorage.removeItem(key); itemsDestroyed++; } catch (e) {} }
-  try { await AsyncStorage.clear(); itemsDestroyed += 5; } catch (e) {}
+  let before = 0;
+  try { before = (await AsyncStorage.getAllKeys()).length; } catch (e) {}
+  for (const key of SECURE_STORE_KEYS) { try { await SecureStore.deleteItemAsync(key); } catch (e) {} }
+
+  // Purge first, then sign out: if the app is killed half-way, the data is
+  // already gone and the next launch simply finds a signed-out phone.
+  let purged = false;
+  try { await require('../lib/accountData').purgeAccountData(); purged = true; } catch (e) {}
+  try { await require('../app/(constants)/authService').logoutUser(); } catch (e) {}
+  if (!purged) { try { await require('../lib/accountData').purgeAccountData(); purged = true; } catch (e) {} }
+  if (!purged) throw new Error('Memory Shield could not erase this phone');
+
+  let after = 0;
+  try { after = (await AsyncStorage.getAllKeys()).length; } catch (e) {}
+  const itemsDestroyed = Math.max(0, before - after);
   const hash = await Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, reason + Date.now().toString());
   const log: DestructionLog = { timestamp: Date.now(), itemsDestroyed, certificate: hash, reason };
+  // Written AFTER the purge, so the record of the wipe is the one thing left.
   try {
-    const existing = await AsyncStorage.getItem(DESTRUCTION_LOG_KEY);
-    const logs = existing ? JSON.parse(existing) : [];
-    logs.push(log);
-    await AsyncStorage.setItem(DESTRUCTION_LOG_KEY, JSON.stringify(logs.slice(-5)));
+    await AsyncStorage.setItem(DESTRUCTION_LOG_KEY, JSON.stringify([log]));
   } catch (e) {}
   return log;
 };

@@ -9,6 +9,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { api } from '../lib/api';
 import { useTheme } from '../lib/theme';
+import { useKeyboardInset } from '../lib/useKeyboardInset';
 import { type Palette } from '../constants/theme';
 
 interface GifResult {
@@ -28,6 +29,9 @@ interface Props {
 export default function GifPicker({ visible, onClose, onSelect }: Props) {
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
+  // The sheet is pinned to the bottom of the screen: lift it over the keyboard
+  // its own search box opens (and over the navigation bar when closed).
+  const { pad } = useKeyboardInset();
   const [query,   setQuery]   = useState('');
   const [results, setResults] = useState<GifResult[]>([]);
   const [loading, setLoading] = useState(false);
@@ -63,7 +67,7 @@ export default function GifPicker({ visible, onClose, onSelect }: Props) {
   if (!visible) return null;
 
   return (
-    <Pressable style={s.overlay} onPress={onClose}>
+    <Pressable style={[s.overlay, { paddingBottom: pad }]} onPress={onClose}>
       <Pressable style={s.sheet} onPress={() => {}}>
         <View style={s.handle} />
         <View style={s.searchRow}>

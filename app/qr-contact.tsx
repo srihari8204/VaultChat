@@ -2,12 +2,13 @@
 //
 // "My QR" renders your VaultID (GET /user/profile → vaultId) as a QR.
 // "Scan" reads a VaultChat QR, resolves the handle (GET /user/by-vault/:id),
-// and opens/creates a direct chat (POST /chats). No Firestore.
+// and opens/creates a direct chat (POST /chats). A group-invite QR (…/join/CODE)
+// is handed to the join screen, which asks before joining. No Firestore.
 
 import { brandAlpha } from '../constants/theme';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, Alert, StatusBar, ActivityIndicator, Share,
+  View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, Share,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -15,6 +16,8 @@ import QRCode from 'react-native-qrcode-svg';
 import { CameraView, useCameraPermissions } from 'expo-camera';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { getMyProfile, resolveVaultId, createDirectChat } from '../lib/chatService';
 
 function useS() {
@@ -30,22 +33,32 @@ export default function QRContactScreen() {
   const [myVaultId, setMyVaultId] = useState('');
   const [myName, setMyName] = useState('VaultChat User');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [permission, requestPermission] = useCameraPermissions();
   const [scanned, setScanned] = useState(false);
   const [processing, setProcessing] = useState(false);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const p = await getMyProfile();
-        if (active) { setMyVaultId(p.vaultId || ''); setMyName(p.name || 'VaultChat User'); }
-      } catch { /* header still renders */ } finally {
-        if (active) setLoading(false);
-      }
-    })();
-    return () => { active = false; };
+  const active = useRef(true);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const p = await getMyProfile();
+      if (!active.current) return;
+      setMyVaultId(p.vaultId || ''); setMyName(p.name || 'VaultChat User');
+      setLoadError(null);
+    } catch (e) {
+      // Not "No VaultID yet" — the profile simply didn't load.
+      if (active.current) setLoadError(e);
+    } finally {
+      if (active.current) setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    active.current = true;
+    load();
+    return () => { active.current = false; };
+  }, [load]);
 
   const qrData = `vaultchat://add/${myVaultId}/${encodeURIComponent(myName)}`;
 
@@ -58,11 +71,13 @@ export default function QRContactScreen() {
     } catch { /* user cancelled */ }
   };
 
+  // Only a VaultChat code is looked up. Anything else used to be sent to the
+  // server as if it were a VaultID — the full text of whatever QR was scanned.
   const parseVaultId = (data: string): string => {
-    if (data.startsWith('vaultchat://add/')) return data.replace('vaultchat://add/', '').split('/')[0];
-    if (data.includes('/add/')) return data.split('/add/')[1].split('/')[0];
-    if (data.startsWith('@')) return data.slice(1);
-    return data.trim();
+    const d = data.trim();
+    const link = d.match(/\/add\/([^/?#\s]+)/);
+    const id = (link ? link[1] : d).replace(/^@/, '');
+    return /^[A-Za-z0-9._-]{1,64}$/.test(id) ? id : '';
   };
 
   const handleScan = useCallback(async ({ data }: { data: string }) => {
@@ -70,13 +85,18 @@ export default function QRContactScreen() {
     setScanned(true);
     setProcessing(true);
     try {
+      const invite = data.match(/\/join\/([A-Za-z0-9_-]{1,128})(?:[/?#]|$)/);
+      if (invite) { router.replace(`/join/${invite[1]}` as any); return; }
+      // `scanned` stays set after each alert below, so the camera does not fire
+      // again on the code it is still pointing at (it used to stack one alert
+      // per frame); "Scan Again" clears it.
       const vaultId = parseVaultId(data);
-      if (!vaultId) { Alert.alert('Invalid', 'Not a VaultChat QR code.'); setScanned(false); return; }
-      if (vaultId === myVaultId) { Alert.alert('That’s you', "That's your own QR code!"); setScanned(false); return; }
+      if (!vaultId) { Alert.alert('Invalid', 'Not a VaultChat QR code.'); return; }
+      if (vaultId.toLowerCase() === myVaultId.toLowerCase()) { Alert.alert('That’s you', "That's your own QR code!"); return; }
 
       const peer = await resolveVaultId(vaultId);
       Alert.alert('Contact found', `${peer.name || vaultId} (@${peer.vaultId})`, [
-        { text: 'Cancel', onPress: () => setScanned(false) },
+        { text: 'Cancel', style: 'cancel' },
         {
           text: 'Open chat',
           onPress: async () => {
@@ -84,15 +104,15 @@ export default function QRContactScreen() {
               const { id } = await createDirectChat({ userId: peer.userId });
               router.replace({ pathname: '/chat', params: { id, peerUid: peer.userId, peerName: peer.name || vaultId } } as any);
             } catch (e: any) {
-              Alert.alert('Error', e?.message ?? 'Could not start chat');
-              setScanned(false);
+              Alert.alert('Error', friendlyError(e, 'Could not start the chat.'));
             }
           },
         },
       ]);
     } catch (e: any) {
-      Alert.alert('Not found', e?.message ?? 'No VaultChat user with that ID.');
-      setScanned(false);
+      // Only a 404 means there is no such user; offline/timeout is not "Not found".
+      if (e?.status === 404) Alert.alert('Not found', 'No VaultChat user with that ID.');
+      else Alert.alert('Could not look up that code', friendlyError(e, 'Please try again.'));
     } finally {
       setProcessing(false);
     }
@@ -100,7 +120,6 @@ export default function QRContactScreen() {
 
   return (
     <View style={s.container}>
-      <StatusBar barStyle="light-content" />
 
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>
@@ -123,6 +142,8 @@ export default function QRContactScreen() {
         <View style={s.myQR}>
           {loading ? (
             <ActivityIndicator color={colors.primary} size="large" />
+          ) : loadError != null && !myVaultId ? (
+            <LoadError error={loadError} fallback="Couldn't load your QR code." onRetry={load} retrying={loading} />
           ) : (
             <>
               <View style={s.qrCard}>

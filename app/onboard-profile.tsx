@@ -4,17 +4,18 @@
 // the in-memory onboarding store until /auth/profile/init at the end of the chain.
 
 import { Ionicons } from '@expo/vector-icons';
-import DateTimePicker from '@react-native-community/datetimepicker';
 import * as ImagePicker from 'expo-image-picker';
 import { Stack, useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
-  Alert, Image, KeyboardAvoidingView, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
+  Alert, Image, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { onboarding } from '../lib/onboarding';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { useDatePicker } from '../components/ui/DatePicker';
 function ageOf(d: Date): number {
   const n = new Date();
   let a = n.getFullYear() - d.getFullYear();
@@ -22,7 +23,11 @@ function ageOf(d: Date): number {
   if (m < 0 || (m === 0 && n.getDate() < d.getDate())) a--;
   return a;
 }
-const iso = (d: Date) => d.toISOString().slice(0, 10);
+// yyyy-mm-dd from the LOCAL calendar date. toISOString() and new Date('yyyy-mm-dd')
+// both go through UTC, which moved the birthday a day for anyone not on UTC.
+const iso = (d: Date) =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+const fromIso = (v: string) => { const [y, m, d] = v.split('-').map(Number); return new Date(y, m - 1, d); };
 
 export default function OnboardProfile() {
   const { colors } = useTheme();
@@ -33,21 +38,26 @@ export default function OnboardProfile() {
   const [firstName, setFirstName] = useState(st.firstName);
   const [lastName, setLastName] = useState(st.lastName);
   const [status, setStatus] = useState(st.status);
-  const [dob, setDob] = useState<Date | null>(st.dob ? new Date(st.dob) : null);
-  const [showPicker, setShowPicker] = useState(false);
+  const [dob, setDob] = useState<Date | null>(st.dob ? fromIso(st.dob) : null);
+  const picker = useDatePicker();
   const [pic, setPic] = useState<string | null>(st.profilePicLocalUri);
 
   const pickFrom = async (source: 'camera' | 'gallery') => {
-    const perm = source === 'camera'
-      ? await ImagePicker.requestCameraPermissionsAsync()
-      : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { Alert.alert('Permission needed', `Allow ${source} access to set a photo.`); return; }
-    const fn = source === 'camera' ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;
-    const res = await fn({ allowsEditing: true, aspect: [1, 1], quality: 0.85 });   // square crop
-    if (res.canceled || !res.assets?.[0]) return;
-    const uri = res.assets[0].uri;
-    setPic(uri);
-    onboarding.set({ profilePicLocalUri: uri });
+    try {
+      const perm = source === 'camera'
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) { Alert.alert('Permission needed', `Allow ${source} access to set a photo.`); return; }
+      const fn = source === 'camera' ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;
+      const res = await fn({ allowsEditing: true, aspect: [1, 1], quality: 0.85 });   // square crop
+      if (res.canceled || !res.assets?.[0]) return;
+      const uri = res.assets[0].uri;
+      setPic(uri);
+      onboarding.set({ profilePicLocalUri: uri });
+    } catch {
+      // e.g. no camera on this device
+      Alert.alert('Could not get a photo', source === 'camera' ? 'The camera is not available. Choose a photo from your gallery instead.' : 'Please try again.');
+    }
   };
   const choosePhoto = () => Alert.alert('Profile photo', undefined, [
     { text: 'Take photo', onPress: () => pickFrom('camera') },
@@ -71,7 +81,7 @@ export default function OnboardProfile() {
   return (
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
           <TouchableOpacity onPress={() => router.back()} style={s.back}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
           <Text style={s.title}>Set up your profile</Text>
@@ -102,21 +112,16 @@ export default function OnboardProfile() {
           </View>
 
           <Text style={s.label}>DATE OF BIRTH</Text>
-          <TouchableOpacity style={s.input} onPress={() => setShowPicker(true)} activeOpacity={0.8}>
+          <TouchableOpacity
+            style={s.input}
+            onPress={() => picker.open({ value: dob ?? new Date(2000, 0, 1), mode: 'date', maximumDate: new Date(), title: 'Date of birth', onPick: setDob })}
+            activeOpacity={0.8}
+          >
             <Text style={{ color: dob ? colors.text : colors.textFaint, fontSize: 16, paddingTop: 2 }}>
               {dob ? dob.toLocaleDateString() : 'Select your date of birth'}
             </Text>
           </TouchableOpacity>
           {!!dob && !ageOk && <Text style={s.warn}>You must be at least 13.</Text>}
-          {showPicker && (
-            <DateTimePicker
-              value={dob ?? new Date(2000, 0, 1)}
-              mode="date"
-              maximumDate={new Date()}
-              display={Platform.OS === 'ios' ? 'spinner' : 'default'}
-              onChange={(_, d) => { setShowPicker(Platform.OS === 'ios'); if (d) setDob(d); }}
-            />
-          )}
 
           <Text style={s.label}>STATUS</Text>
           <TextInput
@@ -133,7 +138,8 @@ export default function OnboardProfile() {
             <Text style={s.ctaTxt}>Next</Text>
           </TouchableOpacity>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
+      {picker.element}
     </View>
   );
 }

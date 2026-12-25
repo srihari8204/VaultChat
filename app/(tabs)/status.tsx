@@ -37,9 +37,12 @@ import {
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import { StoryRing } from '../../components/StoryRing';
+import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
 import { getAccessToken } from '../../lib/api';
+import { friendlyError } from '../../lib/friendlyError';
+import { LoadError } from '../../components/ui/LoadError';
 import { getSocket } from '../../lib/socket';
 import {
   addStory,
@@ -118,7 +121,7 @@ export default function StatusScreen() {
       setError(null);
       AsyncStorage.setItem(FEED_CACHE, JSON.stringify(f)).catch(() => {}); // offline cache
     } catch (e: any) {
-      setError(e?.message ?? 'Failed to load stories');
+      setError(friendlyError(e, 'Couldn’t load status updates.'));
     }
   }, []);
 
@@ -129,7 +132,8 @@ export default function StatusScreen() {
     (async () => {
       try {
         const raw = await AsyncStorage.getItem(FEED_CACHE);
-        if (raw && !cancel) { setFeed(JSON.parse(raw)); setLoading(false); }
+        const cached = raw ? JSON.parse(raw) : null;
+        if (Array.isArray(cached) && !cancel) { setFeed(cached); setLoading(false); }
       } catch {}
       await load();
       if (!cancel) setLoading(false);
@@ -147,7 +151,14 @@ export default function StatusScreen() {
   useEffect(() => {
     let off: (() => void) | null = null; let cancel = false;
     (async () => {
-      try { const s = await getSocket(); const onPosted = () => load(); s.on('story_posted', onPosted); if (!cancel) off = () => s.off('story_posted', onPosted); } catch {}
+      try {
+        const s = await getSocket();
+        if (cancel) return;   // unmounted while connecting: attach nothing
+        const onPosted = () => load();
+        s.on('story_posted', onPosted);
+        off = () => s.off('story_posted', onPosted);
+        if (cancel) off();
+      } catch {}
     })();
     return () => { cancel = true; if (off) off(); };
   }, [load]);
@@ -163,7 +174,7 @@ export default function StatusScreen() {
       setTextOpen(false); setStoryText(''); setStoryBg(TEXT_BGS[0]);
       await load();
     } catch (e: any) {
-      Alert.alert('Could not post', e?.message ?? 'Try again');
+      Alert.alert('Could not post', friendlyError(e, 'Couldn’t post your status.'));
     } finally { setPosting(false); }
   }, [storyText, storyBg, posting, load]);
 
@@ -205,6 +216,7 @@ export default function StatusScreen() {
   const postPreview = useCallback(async () => {
     if (posting || !previewAssets.length) return;
     setPosting(true);
+    let posted = 0;
     try {
       for (const a of previewAssets) {
         const cap = a.caption.trim() || undefined;
@@ -221,11 +233,18 @@ export default function StatusScreen() {
           const up = await uploadAttachment(a.uri, a.filename, a.mime);
           await addStory(up.id, a.type, cap);
         }
+        posted++;
       }
       setPreviewAssets([]); setPreviewIdx(0);
       await load();
     } catch (e: any) {
-      Alert.alert('Could not post story', e?.message ?? 'Try again');
+      // Keep only what was not posted, so trying again can't post the first
+      // ones a second time.
+      if (posted > 0) { setPreviewAssets(prev => prev.slice(posted)); setPreviewIdx(0); load(); }
+      Alert.alert(
+        posted > 0 ? `Posted ${posted} of ${previewAssets.length}` : 'Could not post story',
+        friendlyError(e, posted > 0 ? 'Couldn’t post the rest.' : 'Couldn’t post your status.'),
+      );
     } finally {
       setPosting(false);
     }
@@ -254,10 +273,10 @@ export default function StatusScreen() {
       <StoryRing size={60} segments={item.stories.map(s => s.seen)} color={colors.primary} seenColor={colors.textDim}>
         {item.photoURL && authHeader
           ? <Image source={{ uri: attachmentUrl(item.photoURL), headers: { Authorization: authHeader } }} style={S.avatarImg} />
-          : <View style={S.avatarFallback}><Text style={S.avatarFallbackTxt}>{(item.name ?? item.email ?? '?').trim()[0].toUpperCase()}</Text></View>}
+          : <View style={S.avatarFallback}><Text style={S.avatarFallbackTxt}>{initialOf(item.name || item.email)}</Text></View>}
       </StoryRing>
       <View style={{ flex: 1 }}>
-        <Text style={S.rowName} numberOfLines={1}>{item.name ?? item.email ?? item.userId.slice(0, 8)}</Text>
+        <Text style={S.rowName} numberOfLines={1}>{item.name?.trim() || item.email || item.userId.slice(0, 8)}</Text>
         <Text style={S.rowSub}>{item.stories.length} {item.stories.length === 1 ? 'update' : 'updates'} · {formatRelative(item.latestAt)}</Text>
       </View>
     </TouchableOpacity>
@@ -289,69 +308,74 @@ export default function StatusScreen() {
 
       {/* Text status composer (WhatsApp) */}
       <Modal visible={textOpen} transparent={false} animationType="slide" onRequestClose={() => setTextOpen(false)}>
-        <View style={[S.textCompose, { backgroundColor: storyBg }]}>
-          <View style={S.textComposeBar}>
-            <TouchableOpacity onPress={() => setTextOpen(false)} hitSlop={10}><Ionicons name="close" size={26} color="#fff" /></TouchableOpacity>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-              <TouchableOpacity onPress={() => setEmojiOpen(o => !o)} hitSlop={8}>
-                <Ionicons name={emojiOpen ? 'happy' : 'happy-outline'} size={24} color="#fff" />
-              </TouchableOpacity>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                {TEXT_BGS.map(b => (
-                  <TouchableOpacity key={b} onPress={() => setStoryBg(b)} style={[S.bgSwatch, { backgroundColor: b }, storyBg === b && S.bgSwatchOn]} />
-                ))}
-              </View>
-            </View>
-          </View>
-          <TextInput
-            style={S.textComposeInput}
-            value={storyText}
-            onChangeText={setStoryText}
-            placeholder="Type a status"
-            placeholderTextColor="rgba(255,255,255,0.6)"
-            multiline
-            autoFocus={!emojiOpen}
-            maxLength={700}
-            textAlign="center"
-          />
-
-          {/* Emoji picker — recently-used first (WhatsApp), then the full set. */}
-          {emojiOpen && (
-            <View style={S.emojiPanel}>
-              <ScrollView contentContainerStyle={{ paddingBottom: 8 }} keyboardShouldPersistTaps="handled">
-                {recentEmojis.length > 0 && (
-                  <>
-                    <Text style={S.emojiSection}>RECENTLY USED</Text>
-                    <View style={S.emojiGrid}>
-                      {recentEmojis.map(e => (
-                        <TouchableOpacity key={`r-${e}`} onPress={() => addEmoji(e)} style={S.emojiBtn}>
-                          <Text style={S.emojiTxt}>{e}</Text>
-                        </TouchableOpacity>
-                      ))}
-                    </View>
-                    <Text style={S.emojiSection}>ALL</Text>
-                  </>
-                )}
-                <View style={S.emojiGrid}>
-                  {QUICK_EMOJIS.map(e => (
-                    <TouchableOpacity key={e} onPress={() => addEmoji(e)} style={S.emojiBtn}>
-                      <Text style={S.emojiTxt}>{e}</Text>
-                    </TouchableOpacity>
+        {/* The coloured background fills the screen; the inner view ends at the
+            keyboard, so the text stays centred in what is visible and Send
+            (absolutely positioned inside it) sits above the keys. */}
+        <KeyboardAvoid style={[S.textCompose, { backgroundColor: storyBg }]}>
+          <View style={{ flex: 1 }}>
+            <View style={S.textComposeBar}>
+              <TouchableOpacity onPress={() => setTextOpen(false)} hitSlop={10}><Ionicons name="close" size={26} color="#fff" /></TouchableOpacity>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                <TouchableOpacity onPress={() => setEmojiOpen(o => !o)} hitSlop={8}>
+                  <Ionicons name={emojiOpen ? 'happy' : 'happy-outline'} size={24} color="#fff" />
+                </TouchableOpacity>
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  {TEXT_BGS.map(b => (
+                    <TouchableOpacity key={b} onPress={() => setStoryBg(b)} style={[S.bgSwatch, { backgroundColor: b }, storyBg === b && S.bgSwatchOn]} />
                   ))}
                 </View>
-              </ScrollView>
+              </View>
             </View>
-          )}
+            <TextInput
+              style={S.textComposeInput}
+              value={storyText}
+              onChangeText={setStoryText}
+              placeholder="Type a status"
+              placeholderTextColor="rgba(255,255,255,0.6)"
+              multiline
+              autoFocus={!emojiOpen}
+              maxLength={700}
+              textAlign="center"
+            />
 
-          <TouchableOpacity style={[S.textPostBtn, (!storyText.trim() || posting) && { opacity: 0.5 }]} onPress={onPostText} disabled={!storyText.trim() || posting}>
-            {posting ? <ActivityIndicator color="#fff" /> : <Ionicons name="send" size={24} color="#fff" />}
-          </TouchableOpacity>
-        </View>
+            {/* Emoji picker — recently-used first (WhatsApp), then the full set. */}
+            {emojiOpen && (
+              <View style={S.emojiPanel}>
+                <ScrollView contentContainerStyle={{ paddingBottom: 8 }} keyboardShouldPersistTaps="handled">
+                  {recentEmojis.length > 0 && (
+                    <>
+                      <Text style={S.emojiSection}>RECENTLY USED</Text>
+                      <View style={S.emojiGrid}>
+                        {recentEmojis.map(e => (
+                          <TouchableOpacity key={`r-${e}`} onPress={() => addEmoji(e)} style={S.emojiBtn}>
+                            <Text style={S.emojiTxt}>{e}</Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                      <Text style={S.emojiSection}>ALL</Text>
+                    </>
+                  )}
+                  <View style={S.emojiGrid}>
+                    {QUICK_EMOJIS.map(e => (
+                      <TouchableOpacity key={e} onPress={() => addEmoji(e)} style={S.emojiBtn}>
+                        <Text style={S.emojiTxt}>{e}</Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                </ScrollView>
+              </View>
+            )}
+
+            <TouchableOpacity style={[S.textPostBtn, (!storyText.trim() || posting) && { opacity: 0.5 }]} onPress={onPostText} disabled={!storyText.trim() || posting}>
+              {posting ? <ActivityIndicator color="#fff" /> : <Ionicons name="send" size={24} color="#fff" />}
+            </TouchableOpacity>
+          </View>
+        </KeyboardAvoid>
       </Modal>
 
       {/* Media status preview + caption editor (WhatsApp). Supports multiple. */}
       <Modal visible={previewAssets.length > 0} transparent={false} animationType="slide" onRequestClose={() => !posting && setPreviewAssets([])}>
-        <View style={S.previewScreen}>
+        <KeyboardAvoid style={S.previewScreen}>
           <View style={S.previewBar}>
             <TouchableOpacity onPress={() => !posting && setPreviewAssets([])} hitSlop={10}>
               <Ionicons name="close" size={26} color="#fff" />
@@ -394,10 +418,10 @@ export default function StatusScreen() {
               {posting ? <ActivityIndicator color="#fff" /> : <Ionicons name="send" size={22} color="#fff" />}
             </TouchableOpacity>
           </View>
-        </View>
+        </KeyboardAvoid>
       </Modal>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {error && feed.length > 0 && <Text style={S.errorTxt}>{error}</Text>}
 
       <FlatList
         data={others}
@@ -438,7 +462,10 @@ export default function StatusScreen() {
             )}
           </View>
         }
-        ListEmptyComponent={others.length === 0 && mutedOthers.length === 0 ? (
+        ListEmptyComponent={error && feed.length === 0 ? (
+          // Nothing saved and the load failed: that is not "No updates yet".
+          <LoadError error={error} fallback="Couldn't load status updates." onRetry={onRefresh} retrying={refreshing} />
+        ) : others.length === 0 && mutedOthers.length === 0 ? (
           <View style={[S.center, { paddingHorizontal: 32, paddingTop: 48 }]}>
             <Text style={S.emptyTitle}>No updates yet</Text>
             <Text style={S.emptySub}>
@@ -456,6 +483,12 @@ export default function StatusScreen() {
       />
     </View>
   );
+}
+
+// First visible character of a name for the avatar fallback. Names can be
+// empty or whitespace-only, where `name.trim()[0].toUpperCase()` throws.
+function initialOf(name: string | null | undefined): string {
+  return (Array.from((name ?? '').trim())[0] ?? '?').toUpperCase();
 }
 
 function formatRelative(iso: string): string {

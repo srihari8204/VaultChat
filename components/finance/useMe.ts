@@ -11,8 +11,19 @@ export function useMe(): Me | null {
   useEffect(() => {
     let alive = true;
     (async () => {
-      const u = await getCurrentUserAsync().catch(() => null);
-      if (alive) setMe({ id: u?.id ?? 'local', name: u?.name ?? u?.email ?? 'You' });
+      // A failed read (the keystore can be briefly unavailable) is not "signed
+      // out". Falling back to 'local' then would show an empty book and save new
+      // rows under an id that is hidden again once the real one can be read.
+      for (let attempt = 0; alive; attempt++) {
+        try {
+          const u = await getCurrentUserAsync();
+          if (alive) setMe({ id: u?.id ?? 'local', name: u?.name ?? u?.email ?? 'You' });
+          return;
+        } catch {
+          if (attempt >= 4) return;
+          await new Promise(r => setTimeout(r, 400 * (attempt + 1)));
+        }
+      }
     })();
     return () => { alive = false; };
   }, []);

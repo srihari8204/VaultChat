@@ -3,8 +3,11 @@
 // Walks every root the app writes to (lib/storageRoots.measuredRoots) and sums
 // real file sizes, bucketed by type. Free space comes from the OS. "Clear cache"
 // really deletes cached files; "Delete old media" deletes cache files older than
-// N days by their real modification time. No fabricated sizes, no hardcoded chat
-// list, and no auto-download/quality toggles that nothing enforced.
+// N days by their real modification time. Both go through
+// services/cache/cacheManager, which knows which parts of the cache folder are
+// ours: this screen used to delete everything in it, including the folders of
+// libraries that were running. No fabricated sizes, no hardcoded chat list, and
+// no auto-download/quality toggles that nothing enforced.
 //
 // The roots come from the shared authority rather than being listed here. This
 // screen used to hardcode document+cache, which silently excluded the media tree
@@ -12,9 +15,9 @@
 // delete the files that actually took up the space (audit F-6).
 
 import React, { useState, useEffect, useMemo } from 'react';
-import {
+import { StatusBar,
   View, Text, TouchableOpacity, StyleSheet, ScrollView,
-  StatusBar, Platform, Alert, ActivityIndicator,
+  Platform, Alert, ActivityIndicator,
 } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -26,6 +29,15 @@ import { Ionicons } from '@expo/vector-icons';
 import { getAttachmentChatMap } from '../lib/localDb';
 import { listChats } from '../lib/chatService';
 import { measuredRoots, purgeMedia, toUri } from '../lib/storageRoots';
+import { planCleanup } from '../services/cache/cachePlan';
+import { executeCleanup, measureCacheSizes } from '../services/cache/cacheManager';
+
+// The cache categories that are files (the rest are a database VACUUM or empty).
+const CACHE_FILE_CATEGORIES = ['image', 'video', 'audio', 'document', 'temp'];
+async function clearCacheFiles(keepNewerThanMs?: number): Promise<void> {
+  const plan = planCleanup(await measureCacheSizes(), { selected: CACHE_FILE_CATEGORIES });
+  await executeCleanup(plan, { keepNewerThanMs });
+}
 
 type ChatStore = { id: string; name: string; size: number };
 
@@ -48,14 +60,12 @@ const EXT = {
   file: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'zip', 'enc'],
 };
 
-// Recursively walk a directory, accumulating bytes per bucket. Optionally delete
-// files older than `olderThan` (epoch seconds) instead of measuring.
+// Recursively walk a directory, accumulating bytes per bucket.
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 async function walk(
   dir: string,
   acc: Record<string, number>,
-  olderThan?: number,
   perChat?: { map: Record<string, string>; sizes: Record<string, number> },
 ): Promise<void> {
   let names: string[] = [];
@@ -65,13 +75,7 @@ async function walk(
     let info: any;
     try { info = await FileSystem.getInfoAsync(uri); } catch { continue; }
     if (!info?.exists) continue;
-    if (info.isDirectory) { await walk(uri, acc, olderThan, perChat); continue; }
-    if (olderThan != null) {
-      if (info.modificationTime && info.modificationTime < olderThan) {
-        await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
-      }
-      continue;
-    }
+    if (info.isDirectory) { await walk(uri, acc, perChat); continue; }
     const size = info.size ?? 0;
     const ext = name.toLowerCase().split('.').pop() || '';
     if (EXT.img.includes(ext)) acc.img += size;
@@ -111,7 +115,7 @@ export default function StorageManagerScreen() {
       const acc: Record<string, number> = { img: 0, vid: 0, aud: 0, file: 0, other: 0 };
       const attMap = await getAttachmentChatMap().catch(() => ({} as Record<string, string>));
       const perChat = { map: attMap, sizes: {} as Record<string, number> };
-      for (const root of measuredRoots()) await walk(toUri(root), acc, undefined, perChat);
+      for (const root of measuredRoots()) await walk(toUri(root), acc, perChat);
 
       // Rank chats by how much media they hold (WhatsApp "Manage storage").
       try {
@@ -160,13 +164,7 @@ export default function StorageManagerScreen() {
           text: 'Clear', style: 'destructive', onPress: async () => {
             setClearing(true);
             try {
-              const dir = FileSystem.cacheDirectory;
-              if (dir) {
-                const names = await FileSystem.readDirectoryAsync(dir).catch(() => [] as string[]);
-                for (const n of names) {
-                  await FileSystem.deleteAsync(dir + n, { idempotent: true }).catch(() => {});
-                }
-              }
+              await clearCacheFiles();
               Alert.alert('Done', 'Cache cleared.');
               await loadStorageData();
             } catch {
@@ -217,8 +215,7 @@ export default function StorageManagerScreen() {
           text: 'Delete', style: 'destructive', onPress: async () => {
             setClearing(true);
             try {
-              const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
-              if (FileSystem.cacheDirectory) await walk(FileSystem.cacheDirectory, {}, cutoff);
+              await clearCacheFiles(days * 86_400_000);
               Alert.alert('Done', `Removed cached files older than ${days} days.`);
               await loadStorageData();
             } catch {
@@ -247,9 +244,8 @@ export default function StorageManagerScreen() {
   return (
     <View style={s.root}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
 
-      <LinearGradient colors={['#F9FAFB', colors.bg]} style={s.header}>
+      <LinearGradient colors={[colors.bg, colors.bg]} style={s.header}>
         <View style={[s.headerRow, { marginTop: TOP }]}>
           <TouchableOpacity onPress={() => router.back()} hitSlop={16}>
             <Ionicons name="arrow-back" size={24} color={colors.text} />
@@ -262,7 +258,7 @@ export default function StorageManagerScreen() {
       <ScrollView style={s.scroll} contentContainerStyle={s.scrollContent} showsVerticalScrollIndicator={false}>
 
         {/* Total */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+        <LinearGradient colors={[colors.card, colors.card]} style={s.card}>
           <View style={s.storageHeader}>
             <Ionicons name="pie-chart-outline" size={28} color={colors.accent} />
             <View style={{ marginLeft: 12, flex: 1 }}>
@@ -279,7 +275,7 @@ export default function StorageManagerScreen() {
         </LinearGradient>
 
         {/* Breakdown */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+        <LinearGradient colors={[colors.card, colors.card]} style={s.card}>
           <Text style={s.cardTitle}>Storage Breakdown</Text>
           {totalUsed === 0 ? (
             <Text style={{ color: colors.textDim, fontSize: 13 }}>No app files on disk yet.</Text>
@@ -299,7 +295,7 @@ export default function StorageManagerScreen() {
 
         {/* Per-chat (WhatsApp "Manage storage") */}
         {chatStores.length > 0 && (
-          <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+          <LinearGradient colors={[colors.card, colors.card]} style={s.card}>
             <Text style={s.cardTitle}>Storage by Chat</Text>
             {chatStores.map(c => (
               <TouchableOpacity key={c.id} style={s.catRow} activeOpacity={0.7}
@@ -318,7 +314,7 @@ export default function StorageManagerScreen() {
         )}
 
         {/* Media */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+        <LinearGradient colors={[colors.card, colors.card]} style={s.card}>
           <Text style={s.cardTitle}>Media on this device</Text>
           <Text style={s.cardNote}>
             Downloaded and sent media is stored privately in the app and is removed when
@@ -334,12 +330,12 @@ export default function StorageManagerScreen() {
         </LinearGradient>
 
         {/* Cache */}
-        <LinearGradient colors={['#0F2847', '#F9FAFB']} style={s.card}>
+        <LinearGradient colors={[colors.card, colors.card]} style={s.card}>
           <Text style={s.cardTitle}>Cache Management</Text>
 
           <TouchableOpacity style={s.actionBtn} onPress={() => router.push('/cache-cleanup' as any)} activeOpacity={0.7}>
             <Ionicons name="sparkles-outline" size={20} color={colors.primary} />
-            <Text style={[s.actionText, { color: colors.primary }]}>Cache cleanup — by category, Smart &amp; auto</Text>
+            <Text style={[s.actionText, { color: colors.primary }]}>Cache cleanup — by category</Text>
           </TouchableOpacity>
 
           <TouchableOpacity style={s.actionBtn} onPress={clearCache} disabled={clearing} activeOpacity={0.7}>
@@ -380,27 +376,27 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   scroll: { flex: 1 },
   scrollContent: { padding: 16, paddingBottom: 40 },
 
-  card: { borderRadius: 16, padding: 20, marginBottom: 16, borderWidth: 1, borderColor: '#112240' },
+  card: { borderRadius: 16, padding: 20, marginBottom: 16, borderWidth: 1, borderColor: c.border },
   cardTitle: { color: c.text, fontSize: 17, fontWeight: '700', marginBottom: 16 },
 
   storageHeader: { flexDirection: 'row', alignItems: 'center' },
   storageBig: { color: c.accent, fontSize: 28, fontWeight: '800', marginTop: 2 },
-  freeRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14, paddingTop: 14, borderTopWidth: 1, borderTopColor: '#112240' },
+  freeRow: { flexDirection: 'row', alignItems: 'center', marginTop: 14, paddingTop: 14, borderTopWidth: 1, borderTopColor: c.border },
   freeText: { color: c.primary, fontSize: 13, marginLeft: 8 },
 
   catRow: { marginBottom: 14 },
   catInfo: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
   catLabel: { color: c.text, fontSize: 14, marginLeft: 8, flex: 1 },
   catSize: { color: c.textDim, fontSize: 13 },
-  barBg: { height: 8, borderRadius: 4, backgroundColor: '#1A2A44', overflow: 'hidden' },
+  barBg: { height: 8, borderRadius: 4, backgroundColor: c.surfaceSolid, overflow: 'hidden' },
   barFill: { height: 8, borderRadius: 4 },
 
-  actionBtn: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: '#112240' },
+  actionBtn: { flexDirection: 'row', alignItems: 'center', paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: c.border },
   actionText: { fontSize: 15, fontWeight: '600', marginLeft: 10 },
 
   cardNote:     { color: c.textDim, fontSize: 12, lineHeight: 17, marginTop: 8 },
   sectionLabel: { color: c.textDim, fontSize: 12, fontWeight: '600', textTransform: 'uppercase', letterSpacing: 1, marginTop: 14, marginBottom: 10 },
   daysRow: { flexDirection: 'row', gap: 10 },
-  dayBtn: { flex: 1, paddingVertical: 10, borderRadius: 10, backgroundColor: '#1A2A44', alignItems: 'center' },
+  dayBtn: { flex: 1, paddingVertical: 10, borderRadius: 10, backgroundColor: c.surfaceSolid, alignItems: 'center' },
   dayBtnText: { color: c.textDim, fontSize: 13, fontWeight: '600' },
 });

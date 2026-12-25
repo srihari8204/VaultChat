@@ -2,6 +2,7 @@
 // fingerprint / face) via expo-local-authentication. "Continue to Chats" logs in
 // (mpin/verify → JWT), optionally enrolls MFA, clears the onboarding store.
 
+import { confirmAccountTakeover } from '../lib/accountData';
 import { brandAlpha } from '../constants/theme';
 import { Stack, useRouter } from 'expo-router';
 import { useEffect, useMemo, useState } from 'react';
@@ -28,6 +29,7 @@ export default function OnboardSuccess() {
     if (!userId || !mpin) { Alert.alert('Session expired', 'Please sign in again.'); router.replace('/onboard' as any); return; }
     setBusy(true);
     try {
+      if (!(await confirmAccountTakeover(userId))) { setBusy(false); return; }
       await verifyMpinRemote(userId, mpin);              // logs in → JWT stored
 
       // Upload the picked avatar now that we have a token (best-effort).
@@ -35,12 +37,23 @@ export default function OnboardSuccess() {
       if (localPic) { try { await uploadAndSetProfilePhoto(localPic); } catch { /* non-blocking */ } }
 
       if (mfaOn) {
-        const enabled = await enableMfa();
-        if (!enabled && !hasDeviceSecurity) {
-          Alert.alert('No device security found', 'You can enable this later in Settings.');
+        // enableMfa now throws when the server can't be told. The account is
+        // already created and signed in — a failed optional step must not
+        // strand the user on this screen.
+        let enabled = false;
+        try { enabled = await enableMfa(); }
+        catch { Alert.alert("Couldn't turn on device lock", 'You can enable this later in Settings.'); enabled = true; }
+        if (!enabled) {
+          Alert.alert(
+            hasDeviceSecurity ? 'Device lock is off' : 'No device security found',
+            hasDeviceSecurity ? "It wasn't confirmed, so it was not turned on. You can do that later in Settings." : 'You can enable this later in Settings.',
+          );
         }
       }
       onboarding.reset();                                // wipe plaintext MPIN/answers
+      // Drop the sign-up screens first: replace() swaps only this one and left
+      // the profile and security-question screens one Back press from Chats.
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
       router.replace('/(tabs)/chats' as any);
     } catch (e: any) {
       setBusy(false);
@@ -52,7 +65,7 @@ export default function OnboardSuccess() {
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
       <View style={s.body}>
-        <View style={s.tick}><Text style={{ fontSize: 48 }}>✓</Text></View>
+        <View style={s.tick}><Text style={{ fontSize: 48, color: colors.primary }}>✓</Text></View>
         <Text style={s.title}>Account secured</Text>
         <Text style={s.sub}>Your profile is encrypted and your MPIN is set.</Text>
 

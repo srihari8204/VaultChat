@@ -1,19 +1,27 @@
 // app/sync-contact.tsx — Mutual-consent contact sync (Postgres-backed).
 //
 // One person generates a 6-digit code (5-min, single-use); the other enters
-// it. On consent both learn each other's stub and can open a direct chat.
+// it. What that does, exactly: the person who ENTERS the code is given the code
+// owner's name, email and phone number and can open a direct chat. The code
+// owner is only told that the code was used — not by whom — and nothing is
+// stored as a "contact" on either side. The copy below says that and no more.
+// The server keeps the expiry and does not send it, so the countdown is this
+// device's own estimate; the 410 from the status poll is what really ends it.
 // Backed by /contacts/sync/{create,:code,verify}. No Firebase.
 
 import React, { useState, useEffect, useRef , useMemo} from 'react';
 import {
-  View, Text, StyleSheet, TouchableOpacity, TextInput, Alert, SafeAreaView,
+  View, Text, StyleSheet, TouchableOpacity, TextInput, Alert,
   ScrollView, Share, Platform, ActivityIndicator,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
 import {
   createSyncCode, getSyncStatus, verifySyncCode, createDirectChat,
   type SyncInitiator,
@@ -21,6 +29,7 @@ import {
 
 type Tab = 'my-code' | 'enter-code';
 type Phase = 'idle' | 'generating' | 'waiting' | 'verifying' | 'done' | 'error';
+const CODE_TTL_MS = 5 * 60 * 1000;   // what the server gives a new code
 
 function useS() {
   const { colors } = useTheme();
@@ -31,6 +40,7 @@ export default function SyncContactScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [tab, setTab] = useState<Tab>('my-code');
   const [phase, setPhase] = useState<Phase>('idle');
   const [myCode, setMyCode] = useState('');
@@ -40,17 +50,20 @@ export default function SyncContactScreen() {
   const [errMsg, setErrMsg] = useState('');
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Countdown
+  // Countdown, measured against the clock: counting ticks ran slow whenever the
+  // app was in the background and then showed more time than the code had left.
+  const deadline = useRef(0);
   useEffect(() => {
-    if (phase !== 'waiting' || timeLeft <= 0) return;
-    const t = setInterval(() => {
-      setTimeLeft(v => {
-        if (v <= 1) { clearInterval(t); setPhase('idle'); setMyCode(''); return 0; }
-        return v - 1;
-      });
-    }, 1000);
+    if (phase !== 'waiting') return;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((deadline.current - Date.now()) / 1000));
+      setTimeLeft(left);
+      if (left <= 0) { setPhase('idle'); setMyCode(''); }
+    };
+    tick();
+    const t = setInterval(tick, 1000);
     return () => clearInterval(t);
-  }, [phase, timeLeft]);
+  }, [phase]);
 
   // Poll for the other party's consent
   useEffect(() => {
@@ -61,10 +74,14 @@ export default function SyncContactScreen() {
         if (verified) {
           if (pollRef.current) clearInterval(pollRef.current);
           setPhase('done');
-          setSynced({ userId: '', displayName: 'Contact synced!', email: null, phoneNumber: null });
+          // The server says only that the code was used, not who used it.
+          setSynced({ userId: '', displayName: null, email: null, phoneNumber: null });
         }
-      } catch {
-        // 404/410 → code gone/expired
+      } catch (e: any) {
+        // Only 404/410 mean the code is gone/expired. Anything else (offline,
+        // timeout, 5xx) says nothing about the code, which is still valid on
+        // the server — keep showing it and try again on the next tick.
+        if (e?.status !== 404 && e?.status !== 410) return;
         if (pollRef.current) clearInterval(pollRef.current);
         setPhase('idle'); setMyCode('');
       }
@@ -78,8 +95,9 @@ export default function SyncContactScreen() {
     setPhase('generating');
     try {
       const { code } = await createSyncCode();
-      setMyCode(code); setTimeLeft(300); setPhase('waiting');
-    } catch (e: any) { setErrMsg(e?.message || 'Failed to generate code'); setPhase('error'); }
+      deadline.current = Date.now() + CODE_TTL_MS;
+      setMyCode(code); setTimeLeft(CODE_TTL_MS / 1000); setPhase('waiting');
+    } catch (e: any) { setErrMsg(friendlyError(e, "Couldn't generate a code. Please try again.")); setPhase('error'); }
   };
 
   const verify = async () => {
@@ -88,11 +106,18 @@ export default function SyncContactScreen() {
     try {
       const { initiator } = await verifySyncCode(enterCode);
       setSynced(initiator); setPhase('done');
-    } catch (e: any) { setErrMsg(e?.message || 'Verification failed'); setPhase('error'); }
+    } catch (e: any) { setErrMsg(friendlyError(e, "Couldn't verify that code. Please try again.")); setPhase('error'); }
   };
 
-  const copyCode = async () => { await copyAndAutoClear(myCode); Alert.alert('Copied', 'Code copied to clipboard'); };
-  const shareCode = () => Share.share({ message: `My VaultChat Sync Code: ${myCode} (valid 5 min)` });
+  const copyCode = async () => {
+    try {
+      await copyAndAutoClear(myCode);
+      Alert.alert('Copied', 'Code copied. It is cleared from the clipboard after 30 seconds.');
+    } catch { Alert.alert('Could not copy', 'Please type the code instead.'); }
+  };
+  const shareCode = () => {
+    Share.share({ message: `My VaultChat Sync Code: ${myCode} (expires 5 minutes after it was created)` }).catch(() => {});
+  };
 
   const reset = () => {
     setPhase('idle'); setMyCode(''); setEnterCode(''); setSynced(null); setErrMsg('');
@@ -104,20 +129,27 @@ export default function SyncContactScreen() {
     try {
       const { id } = await createDirectChat({ userId: synced.userId });
       router.replace({ pathname: '/chat', params: { id, peerName: synced.displayName ?? '' } } as any);
-    } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not start chat'); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not start the chat.')); }
   };
 
   // Done screen
   if (phase === 'done' && synced) {
+    // No userId = this device showed the code; the server did not say who used it.
+    const mine = !synced.userId;
     return (
-      <SafeAreaView style={s.root}>
+      <View style={[s.root, { paddingTop: insets.top, paddingBottom: insets.bottom }]}>
         <View style={{ flex: 1, padding: 24, alignItems: 'center', justifyContent: 'center' }}>
           <Text style={{ fontSize: 56, marginBottom: 16 }}>✅</Text>
-          <Text style={[s.heading, { color: colors.purple, textAlign: 'center', marginBottom: 8 }]}>Contact Synced!</Text>
-          <Text style={[s.sub, { textAlign: 'center', marginBottom: 24 }]}>Both users consented. Contact saved securely.</Text>
+          <Text style={[s.heading, { color: colors.purple, textAlign: 'center', marginBottom: 8 }]}>{mine ? 'Your code was used' : 'Contact found'}</Text>
+          <Text style={[s.sub, { textAlign: 'center', marginBottom: 24 }]}>
+            {mine
+              ? 'The person who entered it can now see your name, email and phone number, and can start a chat with you. Their chat appears in your Chats list when they message you.'
+              : 'You can now message this person. They were told their code was used, not who used it.'}
+          </Text>
 
+          {!mine && (
           <View style={[s.card, { width: '100%', marginBottom: 20 }]}>
-            <Text style={[s.label, { marginBottom: 10 }]}>SYNCED CONTACT</Text>
+            <Text style={[s.label, { marginBottom: 10 }]}>CONTACT</Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
               <View style={s.avatar}><Text style={{ fontSize: 22 }}>👤</Text></View>
               <View style={{ flex: 1 }}>
@@ -127,6 +159,7 @@ export default function SyncContactScreen() {
               </View>
             </View>
           </View>
+          )}
 
           {!!synced.userId && (
             <TouchableOpacity style={[s.btn, { backgroundColor: colors.primary, width: '100%', marginBottom: 10 }]} onPress={messageContact}>
@@ -140,13 +173,13 @@ export default function SyncContactScreen() {
             <Text style={[s.btnTxt, { color: colors.textDim }]}>Sync Another</Text>
           </TouchableOpacity>
         </View>
-      </SafeAreaView>
+      </View>
     );
   }
 
   return (
-    <SafeAreaView style={s.root}>
-      <ScrollView contentContainerStyle={{ padding: 20 }}>
+    <KeyboardAvoid style={s.root}>
+      <ScrollView contentContainerStyle={{ padding: 20, paddingTop: 20 + insets.top, paddingBottom: 20 + insets.bottom }} keyboardShouldPersistTaps="handled">
         <TouchableOpacity onPress={() => router.back()} style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginBottom: 16 }}>
           <Ionicons name="arrow-back" size={18} color={colors.purple} />
           <Text style={{ color: colors.purple, fontSize: 15 }}>Back</Text>
@@ -154,13 +187,13 @@ export default function SyncContactScreen() {
 
         <Text style={s.label}>SYNC CONTACT</Text>
         <Text style={s.heading}>Add Contact Securely</Text>
-        <Text style={[s.sub, { marginBottom: 24 }]}>Both people must agree. One generates a code, the other enters it.</Text>
+        <Text style={[s.sub, { marginBottom: 24 }]}>One person generates a code, the other enters it. Only give your code to someone you want to hear from.</Text>
 
         <View style={[s.card, { marginBottom: 20, borderColor: 'rgba(139,92,246,0.2)' }]}>
           {[
             ['1', 'Person A taps "Show My Code" and shares the 6-digit code'],
             ['2', 'Person B taps "Enter Their Code" and types it in'],
-            ['3', 'Both contacts are saved — mutual consent confirmed'],
+            ['3', 'Person B sees Person A’s name, email and phone number and can start a chat'],
           ].map(([n, text]) => (
             <View key={n} style={{ flexDirection: 'row', gap: 10, marginBottom: 8 }}>
               <Text style={s.stepNum}>{n}</Text>
@@ -182,7 +215,7 @@ export default function SyncContactScreen() {
           <View style={s.card}>
             {phase === 'idle' && (
               <>
-                <Text style={[s.sub, { marginBottom: 16, textAlign: 'center' }]}>Generate a 6-digit code valid for <Text style={{ color: colors.purple }}>5 minutes</Text>.</Text>
+                <Text style={[s.sub, { marginBottom: 16, textAlign: 'center' }]}>Generate a 6-digit code valid for <Text style={{ color: colors.purple }}>5 minutes</Text>. Whoever enters it will see your name, email and phone number.</Text>
                 <TouchableOpacity style={[s.btn, { backgroundColor: colors.purple }]} onPress={generateCode}><Text style={s.btnTxt}>Generate My Code</Text></TouchableOpacity>
               </>
             )}
@@ -197,7 +230,7 @@ export default function SyncContactScreen() {
               <>
                 <Text style={[s.label, { textAlign: 'center', marginBottom: 12 }]}>YOUR CODE — SHARE IT</Text>
                 <View style={s.codeBox}><Text style={s.codeText}>{myCode.slice(0, 3)}  {myCode.slice(3)}</Text></View>
-                <Text style={[s.sub, { textAlign: 'center', marginBottom: 16 }]}>Expires in <Text style={{ color: colors.purple, fontWeight: '700' }}>{fmt(timeLeft)}</Text></Text>
+                <Text style={[s.sub, { textAlign: 'center', marginBottom: 16 }]}>Expires in about <Text style={{ color: colors.purple, fontWeight: '700' }}>{fmt(timeLeft)}</Text></Text>
                 <View style={{ flexDirection: 'row', gap: 10, marginBottom: 14 }}>
                   <TouchableOpacity style={s.smallBtn} onPress={copyCode}><Text style={s.smallBtnTxt}>Copy</Text></TouchableOpacity>
                   <TouchableOpacity style={s.smallBtn} onPress={shareCode}><Text style={s.smallBtnTxt}>Share</Text></TouchableOpacity>
@@ -228,7 +261,7 @@ export default function SyncContactScreen() {
                 />
                 <View style={s.dotRow}>
                   {Array.from({ length: 6 }).map((_, i) => (
-                    <View key={i} style={[s.dotIndicator, { backgroundColor: i < enterCode.length ? colors.purple : 'rgba(255,255,255,0.15)' }]} />
+                    <View key={i} style={[s.dotIndicator, { backgroundColor: i < enterCode.length ? colors.purple : colors.border }]} />
                   ))}
                 </View>
                 {phase === 'error' && <Text style={[s.sub, { color: colors.danger, textAlign: 'center', marginBottom: 12 }]}>{errMsg}</Text>}
@@ -247,11 +280,11 @@ export default function SyncContactScreen() {
 
         <View style={[s.card, { marginTop: 8, borderColor: colors.separator }]}>
           <Text style={[s.sub, { lineHeight: 20 }]}>
-            <Text style={{ color: colors.textDim, fontWeight: '700' }}>Privacy-first:</Text> No contact is saved unless both users consent. Code expires in 5 min and is single-use.
+            <Text style={{ color: colors.textDim, fontWeight: '700' }}>How it works:</Text> A code expires 5 minutes after it is created and works once. It cannot be cancelled early, so only show it to the person you mean to add.
           </Text>
         </View>
       </ScrollView>
-    </SafeAreaView>
+    </KeyboardAvoid>
   );
 }
 

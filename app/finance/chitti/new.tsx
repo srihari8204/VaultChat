@@ -1,17 +1,19 @@
 // app/finance/chitti/new.tsx — Create a Chitti Paata group.
 
-import React, { useState } from 'react';
-import { View, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import React, { useRef, useState } from 'react';
+import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
-import { FIN } from '../../../constants/financeTheme';
-import { FinHeader, Label, Field, Btn, DateField, Segment } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Btn, DateField, Segment, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertGroup, type ChittiStatus } from '../../../db/chitti';
+import { useDatePicker } from '../../../components/ui/DatePicker';
+import { friendlyError } from '../../../lib/friendlyError';
 
+import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function NewChitti() {
   const router = useRouter();
+  const { s } = useFinStyles(makeStyles);
   const me = useMe();
   const [name, setName] = useState('');
   const [chitValue, setChitValue] = useState('');
@@ -21,29 +23,38 @@ export default function NewChitti() {
   const [foreman, setForeman] = useState('');
   const [start, setStart] = useState<number>(Date.now());
   const [status, setStatus] = useState<ChittiStatus>('active');
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
+  const picker = useDatePicker();
 
   const onSave = async () => {
-    if (!me) return;
+    if (!me || saving.current) return;
     if (!name.trim()) return Alert.alert('Name', 'Enter a group name.');
-    const cv = num(chitValue), inst = num(installment), mem = num(members), dur = num(duration);
+    // members and months are whole numbers; the detail screen draws one chip per month
+    const cv = num(chitValue), inst = num(installment), mem = Math.round(num(members)), dur = Math.round(num(duration));
     if (!(cv > 0)) return Alert.alert('Chit value', 'Enter a chit value greater than 0.');
     if (!(inst > 0)) return Alert.alert('Installment', 'Enter a monthly installment.');
-    if (!(mem > 0)) return Alert.alert('Members', 'Enter the number of members.');
-    if (!(dur > 0)) return Alert.alert('Duration', 'Enter the duration in months.');
+    if (!(mem >= 1 && mem <= 1000)) return Alert.alert('Members', 'Enter the number of members (1 to 1000).');
+    if (!(dur >= 1 && dur <= 600)) return Alert.alert('Duration', 'Enter the duration in months (1 to 600).');
+    saving.current = true; setBusy(true);
     try {
       const g = await insertGroup({
         user_id: me.id, name: name.trim(), chit_value: cv, installment: inst,
-        members: Math.round(mem), duration: Math.round(dur), start_date: start,
+        members: mem, duration: dur, start_date: start,
         foreman: foreman.trim() || null, status,
       });
+      // stays locked: the screen is being replaced, a late tap must not create a second group
       router.replace({ pathname: '/finance/chitti/[id]', params: { id: g.id } });
-    } catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
+    } catch (e) {
+      saving.current = false; setBusy(false);
+      Alert.alert('Could not save', friendlyError(e, "Couldn't create this group. Please try again."));
+    }
   };
 
   return (
     <View style={s.screen}>
       <FinHeader title="New Chitti Group" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <Label>Group Name</Label>
           <Field value={name} onChangeText={setName} placeholder="e.g. Sundar Group" />
@@ -69,22 +80,23 @@ export default function NewChitti() {
           <Field value={foreman} onChangeText={setForeman} placeholder="Organizer name" />
 
           <Label>Start Date</Label>
-          <DateField value={fmtDate(start)} onPress={() => DateTimePickerAndroid.open({ value: new Date(start), mode: 'date', onChange: (_e, d) => d && setStart(d.getTime()) })} />
+          <DateField value={fmtDate(start)} onPress={() => picker.open({ value: start, mode: 'date', title: 'Start Date', onPick: (d) => setStart(d.getTime()) })} />
 
           <Label>Status</Label>
           <Segment<ChittiStatus> options={[{ k: 'active', label: 'Active' }, { k: 'draft', label: 'Draft' }, { k: 'closed', label: 'Closed' }]} value={status} onChange={setStatus} small />
 
           <View style={{ marginTop: 20 }}>
-            <Btn label="Create Group" icon="checkmark" onPress={onSave} wide />
+            <Btn label="Create Group" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
+      {picker.element}
     </View>
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16, paddingBottom: 40 },
   row: { flexDirection: 'row', gap: 12 },

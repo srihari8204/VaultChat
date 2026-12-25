@@ -10,7 +10,8 @@ const KEY = 'vc_call_log_v1';
 const MAX = 300;
 
 export type CallKind = 'audio' | 'video';
-export type CallDirection = 'incoming' | 'outgoing' | 'missed';
+// 'declined' = you rejected it yourself; 'missed' = it rang out or the caller gave up.
+export type CallDirection = 'incoming' | 'outgoing' | 'missed' | 'declined';
 
 export interface CallLogEntry {
   id: string;
@@ -55,33 +56,105 @@ export const callLogKey = (e: Pick<CallLogEntry, 'peerUid' | 'chatId' | 'group'>
 export async function getCallLog(): Promise<CallLogEntry[]> {
   try {
     const raw = await AsyncStorage.getItem(KEY);
-    return raw ? (JSON.parse(raw) as CallLogEntry[]) : [];
+    const list = raw ? JSON.parse(raw) : [];
+    return Array.isArray(list) ? (list as CallLogEntry[]) : [];
   } catch { return []; }
 }
 
-export async function addCallLog(e: Omit<CallLogEntry, 'id'>): Promise<void> {
-  try {
-    const list = await getCallLog();
-    const key = callLogKey(e);
-    const entry: CallLogEntry = { ...e, id: `${e.at}-${Math.round(e.durationSec)}-${key}` };
-    // De-dupe a rapid double-log of the same call (same peer/group within 3s).
-    const dup = list[0] && callLogKey(list[0]) === key && Math.abs(list[0].at - e.at) < 3000;
-    const next = (dup ? list.slice(1) : list);
-    next.unshift(entry);
-    await AsyncStorage.setItem(KEY, JSON.stringify(next.slice(0, MAX)));
-  } catch {}
+// Every change below reads the whole log, edits it and writes it back. Two at
+// once (a held call and the call on top of it ending together, or an import
+// while a call is being logged) would each write their own copy and one entry
+// would be lost — so they take turns.
+let writes: Promise<unknown> = Promise.resolve();
+function inTurn<T>(fn: () => Promise<T>): Promise<T> {
+  const run = writes.then(fn, fn);
+  writes = run.catch(() => {});
+  return run;
 }
 
-export async function removeCallLog(ids: string[]): Promise<void> {
-  try {
-    const set = new Set(ids);
-    const list = await getCallLog();
-    await AsyncStorage.setItem(KEY, JSON.stringify(list.filter(e => !set.has(e.id))));
-  } catch {}
+export function addCallLog(e: Omit<CallLogEntry, 'id'>): Promise<void> {
+  return inTurn(async () => {
+    try {
+      const list = await getCallLog();
+      const key = callLogKey(e);
+      const entry: CallLogEntry = { ...e, id: `${e.at}-${Math.round(e.durationSec)}-${key}` };
+      // De-dupe a rapid double-log of the same call (same peer/group within 3s).
+      const dup = list[0] && callLogKey(list[0]) === key && Math.abs(list[0].at - e.at) < 3000;
+      const next = (dup ? list.slice(1) : list);
+      next.unshift(entry);
+      await AsyncStorage.setItem(KEY, JSON.stringify(next.slice(0, MAX)));
+    } catch {}
+  });
 }
 
-export async function clearCallLog(): Promise<void> {
-  try { await AsyncStorage.removeItem(KEY); } catch {}
+export function removeCallLog(ids: string[]): Promise<void> {
+  return inTurn(async () => {
+    try {
+      const set = new Set(ids);
+      const list = await getCallLog();
+      await AsyncStorage.setItem(KEY, JSON.stringify(list.filter(e => !set.has(e.id))));
+    } catch {}
+  });
+}
+
+export function clearCallLog(): Promise<void> {
+  return inTurn(async () => {
+    try { await AsyncStorage.removeItem(KEY); } catch {}
+  });
+}
+
+/** A ring the native push service saw end while the app was not running
+ *  (plugins/android: VaultCallMessagingService.appendPendingLog). */
+export type NativeCallRecord = {
+  callId?: string;
+  callerId?: string;
+  callerName?: string;
+  isVideo?: boolean;
+  direction?: string;   // 'missed' | 'declined'
+  at?: number;          // epoch ms
+};
+
+// The push and the socket both carry a ring, so the app and the native side can
+// each record the same unanswered call, a few seconds apart.
+const NATIVE_DUP_MS = 30000;
+
+/**
+ * Fold calls recorded by the native side into the log; resolves to how many
+ * were added. A record is dropped when the app already logged an unanswered
+ * call from that person at that moment, or when it does not say who called.
+ */
+export function importNativeCalls(records: NativeCallRecord[]): Promise<number> {
+  const usable = (Array.isArray(records) ? records : [])
+    .filter(r => r && typeof r.callerId === 'string' && r.callerId && typeof r.at === 'number' && isFinite(r.at));
+  if (!usable.length) return Promise.resolve(0);
+  return inTurn(async () => {
+    try {
+      const list = await getCallLog();
+      let added = 0;
+      for (const r of usable) {
+        const peerUid = r.callerId as string;
+        const at = r.at as number;
+        const seen = list.some(e => !e.group && e.peerUid === peerUid && e.direction !== 'outgoing'
+          && !e.durationSec && Math.abs(e.at - at) < NATIVE_DUP_MS);
+        if (seen) continue;
+        list.push({
+          id: `${at}-0-${peerUid}`,
+          chatId: typeof r.callId === 'string' ? r.callId : '',
+          peerUid,
+          peerName: (typeof r.callerName === 'string' && r.callerName) || 'VaultChat user',
+          kind: r.isVideo === true ? 'video' : 'audio',
+          direction: r.direction === 'declined' ? 'declined' : 'missed',
+          at,
+          durationSec: 0,
+        });
+        added++;
+      }
+      if (!added) return 0;
+      list.sort((a, b) => b.at - a.at);   // newest first, as the Calls tab shows it
+      await AsyncStorage.setItem(KEY, JSON.stringify(list.slice(0, MAX)));
+      return added;
+    } catch { return 0; }
+  });
 }
 
 // ── dismissed server calls ────────────────────────────────────────────

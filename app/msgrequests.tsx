@@ -1,14 +1,13 @@
 
 // app/msgrequests.tsx — Message Requests
 //
-// When someone NOT in your contacts messages you:
-//   → Their VaultChat photo + name IS shown here
-//   → So you can recognise them and decide Accept or Decline
-//   → Accept  → moves to normal chat, they appear in chat list
-//   → Decline → message deleted, sender not notified
-//
-// This uses 'request' context in getVisibleProfile()
-// which correctly shows photo + name for unsaved senders
+// NOT WIRED UP. The list is read from the local 'msgRequests' key, and nothing
+// in the app or on the server writes it: a message from someone new opens a
+// normal chat in the Chats list straight away, with no approval step. Until
+// requests exist end to end, this screen says exactly that instead of
+// promising a queue that never fills. The card / Accept / Decline code below
+// is what a request would look like; it is never reached today (and Accept's
+// `contactId` param is not one /chat reads).
 
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -16,7 +15,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Alert, Animated, FlatList, StatusBar, StyleSheet,
+  ActivityIndicator, Alert, Animated, FlatList, StyleSheet,
   Text, TouchableOpacity, View,
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
@@ -24,6 +23,7 @@ import { VaultContact } from '../lib/contactSync';
 import {
   getVisibleProfile, isSavedContact, formatLastSeen,
 } from '../lib/contactPrivacy';
+import { LoadError } from '../components/ui/LoadError';
 
 function useS() {
   const { colors } = useTheme();
@@ -121,21 +121,34 @@ export default function MsgRequests() {
   const router = useRouter();
   const [requests, setRequests] = useState<MessageRequest[]>([]);
   const [allContacts, setAllContacts] = useState<VaultContact[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   useEffect(()=>{
     loadRequests();
   },[]);
 
   const loadRequests = async () => {
-    // Load all contacts (to check saved status)
-    const raw = await AsyncStorage.getItem('vaultContacts');
-    const contacts: VaultContact[] = raw ? JSON.parse(raw) : [];
-    setAllContacts(contacts);
+    setLoading(true);
+    try {
+      // Load all contacts (to check saved status)
+      const raw = await AsyncStorage.getItem('vaultContacts');
+      const parsedContacts = raw ? JSON.parse(raw) : [];
+      const contacts: VaultContact[] = Array.isArray(parsedContacts) ? parsedContacts : [];
+      setAllContacts(contacts);
 
-    // Load pending requests
-    const reqRaw = await AsyncStorage.getItem('msgRequests');
-    const reqs: MessageRequest[] = reqRaw ? JSON.parse(reqRaw) : [];
-    setRequests(reqs);
+      // Load pending requests
+      const reqRaw = await AsyncStorage.getItem('msgRequests');
+      const parsedReqs = reqRaw ? JSON.parse(reqRaw) : [];
+      const reqs: MessageRequest[] = Array.isArray(parsedReqs) ? parsedReqs.filter(r => r?.contact?.vaultId) : [];
+      setRequests(reqs);
+      setLoadError(null);
+    } catch (e) {
+      // A read that failed (or a corrupt entry) is not "no pending requests".
+      setLoadError(e);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const onAccept = async (req: MessageRequest) => {
@@ -176,7 +189,6 @@ export default function MsgRequests() {
 
   return (
     <View style={s.screen}>
-      <StatusBar barStyle="light-content" backgroundColor={colors.bg} />
 
       {/* Header */}
       <View style={s.header}>
@@ -185,7 +197,7 @@ export default function MsgRequests() {
         </TouchableOpacity>
         <View style={{flex:1}}>
           <Text style={s.title}>Message Requests</Text>
-          <Text style={s.sub}>{requests.length} PENDING REQUEST{requests.length!==1?'S':''}</Text>
+          {!loading && loadError == null && requests.length > 0 && <Text style={s.sub}>{requests.length} PENDING REQUEST{requests.length!==1?'S':''}</Text>}
         </View>
       </View>
 
@@ -193,17 +205,21 @@ export default function MsgRequests() {
       <View style={s.banner}>
         <Ionicons name="information-circle-outline" size={18} color={colors.textDim} style={{marginTop:1}} />
         <Text style={s.bannerTxt}>
-          These people messaged you but are not in your contacts.
-          Their <Text style={s.bannerEm}>name and photo are shown</Text> so
-          you can recognise them before deciding to accept or decline.
+          VaultChat does not hold messages back for approval yet. A message from
+          someone new <Text style={s.bannerEm}>opens a chat in your Chats list straight away</Text>.
+          To stop someone, open the chat, tap their name and choose Block.
         </Text>
       </View>
 
-      {requests.length === 0
+      {loading
+        ? <View style={s.emptyWrap}><ActivityIndicator color={colors.primary} /></View>
+        : loadError != null && requests.length === 0
+        ? <LoadError style={{flex:1}} error={loadError} fallback="Couldn't load your message requests." onRetry={loadRequests} retrying={loading} />
+        : requests.length === 0
         ? <View style={s.emptyWrap}>
             <Ionicons name="mail-open-outline" size={48} color={colors.textFaint} />
-            <Text style={s.emptyTitle}>No pending requests</Text>
-            <Text style={s.emptySub}>New requests will appear here</Text>
+            <Text style={s.emptyTitle}>Nothing waiting for approval</Text>
+            <Text style={s.emptySub}>New conversations appear in your Chats list.</Text>
           </View>
         : <FlatList
             data={requests}
@@ -263,5 +279,5 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   emptyWrap:{ flex:1, justifyContent:'center', alignItems:'center', gap:12 },
   emptyTitle:{ color:c.text, fontSize:16, fontWeight:'900' },
-  emptySub: { color:c.textDim, fontSize:12 },
+  emptySub: { color:c.textDim, fontSize:12, textAlign:'center', paddingHorizontal:32 },
 });

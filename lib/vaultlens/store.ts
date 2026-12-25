@@ -149,6 +149,17 @@ export async function retryPending() {
   } finally { _retrying = false; }
 }
 
+/** A result found by asking the server, because the event that announces it was
+ *  missed (app in the background). Without this the finished picture was shown
+ *  once and never reached the History tab. */
+export function settleGeneration(id: string, status: 'done' | 'failed', url: string | null): void {
+  const g = gens.get(id);
+  if (!g || g.status === 'done') return;
+  put({ ...g, status, url: status === 'done' ? url : null, pending: false });
+  if (status === 'done') persist(gens.get(id)!);
+  refreshQuota();
+}
+
 // Recover a history item whose R2 URL expired (re-sign on demand).
 export async function freshUrl(id: string): Promise<string | null> {
   try { const r = await getResult(id); return r.status === 'done' ? r.url : null; } catch { return null; }

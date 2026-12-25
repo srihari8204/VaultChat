@@ -67,7 +67,7 @@ const en: VLStrings = {
   consentTitle: 'One quick thing',
   consentBody: 'To create your avatars, VaultLens needs to use your selfie. Your photo is stored securely and used only to generate the looks you pick.',
   consentBullets: [
-    'Your face is never shared or sold',
+    'Your photo goes only to the AI service that makes your picture, and is never sold',
     'Nothing is used to train AI models',
     'You can delete your photo data anytime, in one tap',
   ],
@@ -104,7 +104,7 @@ const te: VLStrings = {
   consentTitle: 'ఒక చిన్న విషయం',
   consentBody: 'మీ అవతార్‌లను సృష్టించడానికి, VaultLens మీ సెల్ఫీని ఉపయోగించాలి. మీ ఫోటో సురక్షితంగా నిల్వ చేయబడుతుంది మరియు మీరు ఎంచుకున్న లుక్‌లను రూపొందించడానికి మాత్రమే ఉపయోగించబడుతుంది.',
   consentBullets: [
-    'మీ ముఖం ఎప్పుడూ షేర్ చేయబడదు లేదా అమ్మబడదు',
+    'మీ ఫోటో మీ చిత్రాన్ని తయారు చేసే AI సేవకు మాత్రమే వెళ్తుంది, ఎప్పుడూ అమ్మబడదు',
     'AI మోడల్‌లకు శిక్షణ ఇవ్వడానికి ఏదీ ఉపయోగించబడదు',
     'మీ ఫోటో డేటాను ఎప్పుడైనా ఒక్క నొక్కుతో తొలగించవచ్చు',
   ],
@@ -141,7 +141,7 @@ const hi: VLStrings = {
   consentTitle: 'एक छोटी सी बात',
   consentBody: 'आपके अवतार बनाने के लिए, VaultLens को आपकी सेल्फ़ी चाहिए। आपकी फ़ोटो सुरक्षित रूप से रखी जाती है और सिर्फ़ आपके चुने लुक बनाने के लिए इस्तेमाल होती है।',
   consentBullets: [
-    'आपका चेहरा कभी शेयर या बेचा नहीं जाता',
+    'आपकी फ़ोटो सिर्फ़ तस्वीर बनाने वाली AI सेवा को जाती है, और कभी बेची नहीं जाती',
     'किसी AI मॉडल को ट्रेन करने में कुछ भी इस्तेमाल नहीं होता',
     'अपना फ़ोटो डेटा कभी भी एक टैप में हटाएँ',
   ],

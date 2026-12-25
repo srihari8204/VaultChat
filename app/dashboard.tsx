@@ -1,5 +1,5 @@
+import { friendlyError } from '../lib/friendlyError';
 import { Ionicons } from '@expo/vector-icons';
-import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import { ActivityIndicator, Animated, Easing, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -11,6 +11,7 @@ import { getSecurityOverview, type SecurityOverview } from '../lib/security';
 import { E2EE_ENABLED } from '../constants/flags';
 
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 const NAV = [
   {id:'chats',icon:'💬',label:'Chats',route:'/(tabs)/chats'},
   {id:'shield',icon:'🛡️',label:'Shield',route:'/dashboard'},
@@ -19,19 +20,21 @@ const NAV = [
   {id:'alerts',icon:'🔔',label:'Alerts',route:'/notifications'},
 ];
 
-type Check = { name: string; icon: string; ok: boolean; desc: string };
+// `info` rows only report a number. They are shown, but are not a pass/fail
+// check and so do not count towards the score.
+type Check = { name: string; icon: string; ok: boolean; desc: string; info?: boolean };
 
 function buildChecks(ov: SecurityOverview): Check[] {
   return [
     { name: 'End-to-End Encryption', icon: '🔐', ok: E2EE_ENABLED && ov.e2eeKeyPublished,
       desc: E2EE_ENABLED ? (ov.e2eeKeyPublished ? 'Keys published — direct chats are encrypted' : 'Open a chat to publish your keys') : 'Encrypted in transit (TLS)' },
     { name: 'Last Seen Hidden', icon: '👁️', ok: ov.settings.lastSeenVisible === false,
-      desc: ov.settings.lastSeenVisible === false ? 'Your last-seen is private' : 'Your last-seen is visible to contacts' },
+      desc: ov.settings.lastSeenVisible === false ? 'Your last-seen is private' : 'Your last-seen is visible to others' },
     { name: 'Read Receipts Off', icon: '✓', ok: ov.settings.readReceipts === false,
       desc: ov.settings.readReceipts === false ? 'Read receipts are off' : 'Read receipts are on' },
     { name: 'Undiscoverable', icon: '🕵️', ok: ov.settings.discoverable === false,
-      desc: ov.settings.discoverable === false ? "You're not discoverable by search" : "You're discoverable by phone/handle" },
-    { name: 'Blocked Contacts', icon: '🚫', ok: true,
+      desc: ov.settings.discoverable === false ? "People who have your number can't find you" : 'People who have your phone number can find you' },
+    { name: 'Blocked Contacts', icon: '🚫', ok: true, info: true,
       desc: `${ov.blockedContacts} contact${ov.blockedContacts === 1 ? '' : 's'} blocked` },
     { name: 'Active Sessions', icon: '📱', ok: ov.activeSessions <= 3,
       desc: `${ov.activeSessions} signed-in session${ov.activeSessions === 1 ? '' : 's'} · ${ov.linkedDevices} device${ov.linkedDevices === 1 ? '' : 's'}` },
@@ -48,10 +51,11 @@ function accountAge(iso: string | null): string {
 }
 
 function DashboardContent() {
+  const insets = useSafeAreaInsets();
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState('shield');
+  const activeTab = 'shield';   // this screen is the Shield tab of the bar below
   const [overview, setOverview] = useState<SecurityOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -59,22 +63,25 @@ function DashboardContent() {
   const radarAnim = useRef(new Animated.Value(0)).current;
   const pulseAnim = useRef(new Animated.Value(1)).current;
 
+  const alive = useRef(true);
   const load = useCallback(async () => {
     setError(null);
     // Local-first: paint last-known security overview instantly, then refresh.
     const cached = await readCache<SecurityOverview>('dashboard');
+    if (!alive.current) return;
     if (cached) { setOverview(cached); setLoading(false); }
     else setLoading(true);
     try {
       const fresh = await getSecurityOverview();
-      setOverview(fresh);
+      if (alive.current) setOverview(fresh);
       writeCache('dashboard', fresh);
     }
-    catch (e: any) { if (!cached) setError(e?.message ?? 'Failed to load'); }
-    finally { setLoading(false); }
+    catch (e: any) { if (alive.current && !cached) setError(friendlyError(e, "Couldn't load your security overview.")); }
+    finally { if (alive.current) setLoading(false); }
   }, []);
 
   useEffect(() => {
+    alive.current = true;
     load();
     Animated.timing(fadeAnim,{toValue:1,duration:500,useNativeDriver:true}).start();
     Animated.loop(Animated.timing(radarAnim,{toValue:1,duration:3500,easing:Easing.linear,useNativeDriver:true})).start();
@@ -82,31 +89,31 @@ function DashboardContent() {
       Animated.timing(pulseAnim,{toValue:1.04,duration:2500,easing:Easing.inOut(Easing.ease),useNativeDriver:true}),
       Animated.timing(pulseAnim,{toValue:1,duration:2500,easing:Easing.inOut(Easing.ease),useNativeDriver:true}),
     ])).start();
+    return () => { alive.current = false; };
   }, [load, fadeAnim, pulseAnim, radarAnim]);
 
   const handleNav = (item: typeof NAV[0]) => {
-    setActiveTab(item.id);
     if (item.id !== 'shield') router.push(item.route as any);
   };
 
   const checks = overview ? buildChecks(overview) : [];
-  const score = checks.length ? Math.round((checks.filter(c => c.ok).length / checks.length) * 100) : 0;
+  const scored = checks.filter(c => !c.info);
+  const score = scored.length ? Math.round((scored.filter(c => c.ok).length / scored.length) * 100) : 0;
   const scoreColor = score >= 80 ? colors.accent : score >= 50 ? colors.accent : colors.danger;
   const radarDeg = radarAnim.interpolate({inputRange:[0,1],outputRange:['0deg','360deg']});
 
   return (
     <View style={S.container}>
-      <LinearGradient colors={['#FFFFFF','#040F20','#060F24']} style={StyleSheet.absoluteFillObject}/>
       <View style={S.glowTop}/>
 
       <Animated.View style={[{flex:1},{ opacity:fadeAnim}]}>
-        <View style={S.header}>
+        <View style={[S.header,{paddingTop:insets.top+10}]}>
           <TouchableOpacity onPress={()=>router.back()} style={S.backBtn}><Ionicons name="arrow-back" size={24} color={colors.primary} /></TouchableOpacity>
           <View style={{flex:1}}>
             <Text style={S.title}>🛡️ Security Hub</Text>
             <Text style={{color:colors.textFaint,fontSize:9,letterSpacing:2}}>YOUR ACCOUNT SECURITY</Text>
           </View>
-          <TouchableOpacity onPress={load} style={[S.scanBtn,loading&&{opacity:0.65}]}>
+          <TouchableOpacity onPress={load} disabled={loading} style={[S.scanBtn,loading&&{opacity:0.65}]}>
             <Text style={{color:colors.primary,fontSize:10,fontWeight:'800',letterSpacing:1}}>{loading?'…':'REFRESH'}</Text>
           </TouchableOpacity>
         </View>
@@ -143,7 +150,7 @@ function DashboardContent() {
           ))}
         </View>
 
-        <ScrollView contentContainerStyle={{paddingHorizontal:18,paddingBottom:110,paddingTop:6}} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={{paddingHorizontal:18,paddingBottom:110+insets.bottom,paddingTop:6}} showsVerticalScrollIndicator={false}>
           {loading && <ActivityIndicator color={colors.primary} style={{marginTop:30}} />}
           {error && !loading && <Text style={{color:colors.danger,textAlign:'center',marginTop:24,fontSize:13}}>{error}</Text>}
           {!loading && !error && checks.map((c,i)=>{
@@ -157,7 +164,7 @@ function DashboardContent() {
                   <View style={{flexDirection:'row',alignItems:'center',gap:8,marginBottom:4}}>
                     <Text style={{color:colors.text,fontSize:12,fontWeight:'700'}}>{c.name}</Text>
                     <View style={{backgroundColor:col+'18',borderRadius:5,paddingHorizontal:5,paddingVertical:2,borderWidth:1,borderColor:col}}>
-                      <Text style={{color:col,fontSize:7,fontWeight:'800',letterSpacing:1}}>{c.ok?'OK':'REVIEW'}</Text>
+                      <Text style={{color:col,fontSize:7,fontWeight:'800',letterSpacing:1}}>{c.info?'INFO':c.ok?'OK':'REVIEW'}</Text>
                     </View>
                   </View>
                   <Text style={{color:colors.textFaint,fontSize:10}}>{c.desc}</Text>
@@ -168,7 +175,7 @@ function DashboardContent() {
         </ScrollView>
       </Animated.View>
 
-      <View style={S.navBar}>
+      <View style={[S.navBar, { bottom: 18 + insets.bottom }]}>
         {NAV.map(item=>(
           <TouchableOpacity key={item.id} onPress={()=>handleNav(item)} style={[S.navItem,activeTab===item.id&&S.navItemActive]}>
             <Text style={{fontSize:20,lineHeight:22}}>{item.icon}</Text>
@@ -186,8 +193,6 @@ function useS() {
 }
 
 export default function DashboardScreen() {
-  const { colors } = useTheme();
-  const S = useS();
   return (
     <ErrorBoundary fallbackTitle="Dashboard Error" fallbackMessage="Security dashboard had a problem.">
       <DashboardContent/>
@@ -196,11 +201,11 @@ export default function DashboardScreen() {
 }
 
 const makeStyles = (c: Palette) => StyleSheet.create({
-  container:{flex:1,backgroundColor:'#FFFFFF'},
+  container:{flex:1,backgroundColor:c.bg},
   glowTop:{position:'absolute',top:-40,alignSelf:'center',width:300,height:300,borderRadius:150,backgroundColor:'rgba(74,159,255,0.06)'},
-  header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingTop:50,paddingBottom:14,gap:10},
-  title:{color:'#fff',fontSize:20,fontWeight:'900'},
-  backBtn:{width:36,height:36,borderRadius:18,backgroundColor:'rgba(10,22,40,0.8)',justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:'rgba(255,255,255,0.06)'},
+  header:{flexDirection:'row',alignItems:'center',paddingHorizontal:18,paddingBottom:14,gap:10},
+  title:{color:c.text,fontSize:20,fontWeight:'900'},
+  backBtn:{width:36,height:36,borderRadius:18,backgroundColor:c.card,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:c.border},
   scanBtn:{backgroundColor:'rgba(74,159,255,0.1)',borderRadius:14,paddingHorizontal:14,paddingVertical:8,borderWidth:1,borderColor:'rgba(74,159,255,0.3)'},
   scoreArea:{alignItems:'center',paddingVertical:14},
   scoreRing:{width:148,height:148,borderRadius:74,borderWidth:2,borderColor:'rgba(74,159,255,0.2)',justifyContent:'center',alignItems:'center',overflow:'hidden',position:'relative'},
@@ -209,12 +214,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   radarRing:{position:'absolute',borderWidth:1,borderColor:'rgba(74,159,255,0.15)'},
   scoreCenter:{alignItems:'center',zIndex:2},
   scoreNum:{color:'#4A9FFF',fontSize:40,fontWeight:'900',lineHeight:42},
-  scoreLabel:{color:'rgba(255,255,255,0.3)',fontSize:8,letterSpacing:2,marginTop:2},
+  scoreLabel:{color:c.textFaint,fontSize:8,letterSpacing:2,marginTop:2},
   statsRow:{flexDirection:'row',paddingHorizontal:18,gap:8,marginBottom:14},
-  statCard:{flex:1,backgroundColor:'rgba(10,22,40,0.8)',borderRadius:14,padding:10,alignItems:'center',borderWidth:1,borderColor:'rgba(255,255,255,0.06)',gap:3},
-  moduleRow:{flexDirection:'row',alignItems:'center',backgroundColor:'rgba(10,22,40,0.8)',borderRadius:16,padding:12,marginBottom:8,borderWidth:1,borderColor:'rgba(255,255,255,0.06)',gap:12},
+  statCard:{flex:1,backgroundColor:c.card,borderRadius:14,padding:10,alignItems:'center',borderWidth:1,borderColor:c.border,gap:3},
+  moduleRow:{flexDirection:'row',alignItems:'center',backgroundColor:c.card,borderRadius:16,padding:12,marginBottom:8,borderWidth:1,borderColor:c.border,gap:12},
   modIcon:{width:44,height:44,borderRadius:22,justifyContent:'center',alignItems:'center',borderWidth:1},
-  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:'rgba(4,12,28,0.92)',borderRadius:28,borderWidth:1,borderColor:'rgba(74,159,255,0.12)',paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
+  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:c.card,borderRadius:28,borderWidth:1,borderColor:c.border,paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
   navItem:{alignItems:'center',gap:4,paddingVertical:6,paddingHorizontal:12,borderRadius:20,borderWidth:1,borderColor:'transparent'},
   navItemActive:{backgroundColor:'rgba(74,159,255,0.12)',borderColor:'rgba(74,159,255,0.25)'},
   navLabel:{fontSize:9,letterSpacing:0.5,fontWeight:'600'},

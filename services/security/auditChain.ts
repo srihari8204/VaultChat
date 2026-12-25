@@ -7,9 +7,10 @@
 // verifyAuditChain() detects and reports. This log is the single source of
 // truth the Alerts tab renders.
 //
-// Privacy: events never leave the device. Tamper-evidence comes from the hash
-// chain itself (not at-rest encryption); the DB lives in the app's private
-// sandbox. Nothing here calls the network.
+// Privacy: tamper-evidence comes from the hash chain itself (not at-rest
+// encryption); the DB lives in the app's private sandbox. Events are mirrored to
+// the server only as ciphertext under a key that stays on this device (see
+// "cloud backup" below) — readable content never leaves the device.
 
 import * as Crypto from 'expo-crypto';
 import * as SecureStore from 'expo-secure-store';
@@ -88,6 +89,8 @@ async function ensureTables(): Promise<void> {
         );
       `);
     })();
+    // A failure (the database could not be opened) must not stay cached.
+    _ensured.catch(() => { _ensured = null; });
   }
   return _ensured;
 }
@@ -227,9 +230,14 @@ export async function markAllSeen(): Promise<void> {
 
 /** Wipe the audit log (e.g. on logout / account switch). */
 export async function clearAuditChain(): Promise<void> {
-  await ensureTables();
-  const db = await getLocalDb();
-  await db.execAsync(`DELETE FROM security_events; DELETE FROM audit_meta;`);
+  // Queued behind any append in flight: one that had already read the old head
+  // would land after the wipe and start the next log on a link that fails
+  // verification.
+  return serialize(async () => {
+    await ensureTables();
+    const db = await getLocalDb();
+    await db.execAsync(`DELETE FROM security_events; DELETE FROM audit_meta;`);
+  });
 }
 
 // ─── Typed convenience recorders for the real event sources ──────────────────

@@ -1,14 +1,15 @@
 // app/hidden-chats.tsx — PIN-gated list of hidden chats (Postgres).
 //
 // Two-stage screen:
-//   1. PIN gate — POST /user/pin/verify. 5 wrong attempts → kicked back.
-//      If the user has no PIN set yet, we tell them to set one in Profile.
+//   1. PIN gate — POST /user/pin/verify (accepts the profile PIN or the MPIN).
+//      5 wrong attempts → kicked back and held off for a few minutes.
 //   2. List — fetches GET /chats?includeHidden=1 (server returns hidden
 //      rows ONLY when the flag is set). Tap a row to open the chat.
 //      Long-press → unhide back into the regular list.
 //
 // PIN session is screen-scoped: leaving the screen requires re-entering.
 
+import { grantChatAccess } from '../lib/sessionLock';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
@@ -18,7 +19,6 @@ import {
   FlatList,
   Image,
   RefreshControl,
-  StatusBar,
   StyleSheet,
   Text,
   TextInput,
@@ -28,6 +28,9 @@ import {
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import {
   attachmentUrl,
   listChats,
@@ -37,6 +40,15 @@ import {
 } from '../lib/chatService';
 
 const MAX_ATTEMPTS = 5;
+const LOCK_MS = 5 * 60 * 1000;
+// Kept outside the component: the count used to live in screen state, so
+// leaving and reopening the screen handed out five fresh tries every time and
+// "Try again later" meant nothing. (Held in memory only — the server is the
+// place for a limit that survives a restart.)
+let failedAttempts = 0;
+let lockedUntil = 0;
+const lockedMsg = () =>
+  `Too many attempts. Try again in ${Math.max(1, Math.ceil((lockedUntil - Date.now()) / 60000))} min.`;
 
 function useS() {
   const { colors } = useTheme();
@@ -62,8 +74,7 @@ function PinGate({
   const { colors } = useTheme();
   const [pin,       setPin]       = useState('');
   const [busy,      setBusy]      = useState(false);
-  const [attempts,  setAttempts]  = useState(0);
-  const [error,     setError]     = useState<string | null>(null);
+  const [error,     setError]     = useState<string | null>(() => (Date.now() < lockedUntil ? lockedMsg() : null));
   const inputRef = useRef<TextInput | null>(null);
 
   useEffect(() => {
@@ -73,6 +84,7 @@ function PinGate({
 
   const submit = useCallback(async () => {
     if (busy) return;
+    if (Date.now() < lockedUntil) { setPin(''); setError(lockedMsg()); return; }
     if (!/^\d{4,8}$/.test(pin)) {
       setError('PIN must be 4–8 digits');
       return;
@@ -82,31 +94,33 @@ function PinGate({
     try {
       const ok = await verifyPin(pin);
       if (ok) {
+        failedAttempts = 0;
         onPass();
         return;
       }
-      const next = attempts + 1;
-      setAttempts(next);
+      const next = ++failedAttempts;
       setPin('');
       if (next >= MAX_ATTEMPTS) {
+        failedAttempts = 0;
+        lockedUntil = Date.now() + LOCK_MS;
+        setError(lockedMsg());
         Alert.alert(
           'Too many attempts',
-          'Returning to chats. Try again later.',
+          'Returning to chats. Try again in a few minutes.',
           [{ text: 'OK', onPress: () => router.back() }],
         );
       } else {
         setError(`Incorrect PIN. ${MAX_ATTEMPTS - next} attempts left.`);
       }
     } catch (e: any) {
-      setError(e?.message ?? 'Verification failed');
+      setError(friendlyError(e, "Couldn't verify your PIN. Please try again."));
     } finally {
       setBusy(false);
     }
-  }, [busy, pin, attempts, onPass, router]);
+  }, [busy, pin, onPass, router]);
 
   return (
-    <View style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
-      <StatusBar barStyle="light-content" />
+    <KeyboardAvoid style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
       <Text style={S.gateIcon}>🔒</Text>
       <Text style={S.gateTitle}>Enter your PIN</Text>
       <Text style={S.gateSub}>Hidden chats are protected by your app PIN (the same MPIN you use to sign in).</Text>
@@ -140,7 +154,7 @@ function PinGate({
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={S.gateUnlockTxt}>Unlock</Text>}
         </TouchableOpacity>
       </View>
-    </View>
+    </KeyboardAvoid>
   );
 }
 
@@ -151,7 +165,7 @@ function HiddenList({ router }: { router: any }) {
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
-  const [error,      setError]      = useState<string | null>(null);
+  const [loadError,  setLoadError]  = useState<unknown>(null);
 
   const load = useCallback(async () => {
     try {
@@ -161,9 +175,10 @@ function HiddenList({ router }: { router: any }) {
       ]);
       setRows(list);
       setAuthHeader(tok ? `Bearer ${tok}` : null);
-      setError(null);
-    } catch (e: any) {
-      setError(e?.message ?? 'Failed to load');
+      setLoadError(null);
+    } catch (e) {
+      // Rows from an earlier load stay on screen; only the error is recorded.
+      setLoadError(e);
     }
   }, []);
 
@@ -178,6 +193,7 @@ function HiddenList({ router }: { router: any }) {
   }, [load]);
 
   const onOpen = useCallback((id: string) => {
+    grantChatAccess(id);   // PIN already passed on this screen — don't ask again in the chat
     router.push({ pathname: '/chat', params: { id } } as any);
   }, [router]);
 
@@ -192,7 +208,7 @@ function HiddenList({ router }: { router: any }) {
               await setHidden(c.id, false);
               setRows(prev => prev.filter(r => r.id !== c.id));
             } catch (e: any) {
-              Alert.alert('Failed', e?.message ?? 'Try again');
+              Alert.alert('Failed', friendlyError(e, "Couldn't unhide this chat. Please try again."));
             }
           }
         },
@@ -206,7 +222,6 @@ function HiddenList({ router }: { router: any }) {
 
   return (
     <View style={S.screen}>
-      <StatusBar barStyle="light-content" />
       <View style={S.header}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
@@ -214,9 +229,13 @@ function HiddenList({ router }: { router: any }) {
         <Text style={S.title}>Hidden chats</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {loadError != null && rows.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your hidden chats." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && loadError != null ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your hidden chats." onRetry={onRefresh} retrying={refreshing} />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>Nothing hidden</Text>
           <Text style={S.emptySub}>

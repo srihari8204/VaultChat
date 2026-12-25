@@ -17,7 +17,8 @@
 // Read receipts:
 //   POST /chats/:id/read with the latest visible message id, debounced.
 
-import { BRAND_ACCENT, brandAlpha } from '../constants/theme';
+import { reconcileScheduledCopies } from '../lib/scheduledLocalCopy';
+import { AuroraLight, BRAND_ACCENT, brandAlpha } from '../constants/theme';
 import { Audio, ResizeMode, Video } from 'expo-av';
 import { copyAndAutoClear } from '../lib/clipboardSafe';
 import * as DocumentPicker from 'expo-document-picker';
@@ -43,7 +44,6 @@ import {
   FlatList,
   Image,
   Keyboard,
-  KeyboardAvoidingView,
   Linking,
   Modal,
   PanResponder,
@@ -68,8 +68,8 @@ import GifPicker from '../components/GifPicker';
 import { LinearGradient } from 'expo-linear-gradient';
 import { getWallpaper, type WallpaperConfig } from './chat-wallpaper';
 import { getBubbleColors } from './chat-themes';
-import { getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
-import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, markViewedOnce } from '../lib/viewOnceStore';
+import { getLock, verifyBiometric, tryChatPin, type LockedChat } from '../lib/chatLock';
+import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, onViewedOnce } from '../lib/viewOnceStore';
 import { preloadRevoked, isRevokedSync, wipeRevokedMedia } from '../lib/protectedMedia';
 
 // Pick black or white text for legibility on an arbitrary bubble color.
@@ -125,6 +125,7 @@ import {
   type ChatSummary,
   type Message,
   type ReactionSummary,
+  verifyPin as verifyAccountPin,
 } from '../lib/chatService';
 import { markReadDurable, markDeliveredDurable } from '../lib/receipts';
 import { type MediaType } from '../lib/sendMedia';
@@ -138,6 +139,8 @@ import { shouldAutoDownloadNow } from '../lib/mediaPrefs';
 import { ProgressRing } from '../components/ProgressRing';
 import { getMedia, copyToCache } from '../lib/mediaStore';
 import { thumbDataUri } from '../lib/thumbnails';
+import { getHiddenMessageIds, hideMessageLocally } from '../lib/hiddenMessages';
+import { grantChatAccess, hasChatAccess, revokeChatAccess } from '../lib/sessionLock';
 import {
   cancel as queueCancel,
   enqueueText,
@@ -165,6 +168,9 @@ import {
   stop as recStop,
 } from '../lib/voiceRecorder';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
+import { friendlyError } from '../lib/friendlyError';
+import { useKeyboardInset } from '../lib/useKeyboardInset';
 // Optimistic bubbles carry a few extra fields beyond a server Message.
 type DisplayMessage = Message & {
   _tempId?: string;
@@ -184,11 +190,21 @@ function useS() {
   return useMemo(() => makeStyles(colors), [colors]);
 }
 
-// Fixed accent styles (theme-agnostic) used by the plain renderWithHighlight helper.
+// What a non-text message is called where its content cannot be shown.
+// What decryptFromChat returns for a message it could not open.
+const UNDECRYPTED = '🔒 unable to decrypt';
+const MEDIA_LABEL: Record<string, string> = {
+  image: 'Photo', video: 'Video', audio: 'Voice message', file: 'File', vaultbeam: 'File',
+  location: 'Location', poll: 'Poll', sticker: 'Sticker',
+};
+
+// Styles for the plain renderWithHighlight helper. Links and mentions take the
+// bubble's own text colour: the fixed pale blue / green they used were
+// unreadable on a white incoming bubble and on the accent-coloured own bubble.
 const HL = StyleSheet.create({
   highlight: { backgroundColor: 'rgba(252, 211, 77, 0.45)', color: '#111' },
-  link:      { color: '#7DD3FC', textDecorationLine: 'underline' },
-  mention:   { color: '#34D399', fontWeight: '700' },
+  link:      { textDecorationLine: 'underline', fontWeight: '600' },
+  mention:   { fontWeight: '800' },
 });
 
 export default function ChatScreen() {
@@ -204,24 +220,31 @@ export default function ChatScreen() {
   const S = useS();
   const chatId = ((params.id ?? params.chatId) ?? '') as string;
 
-  // Keyboard avoidance, driven manually. edge-to-edge breaks adjustResize, and
-  // KeyboardAvoidingView's "padding" left residual space after the keyboard
-  // closed. Tracking the height ourselves resets cleanly to 0 on hide.
-  const [kbHeight, setKbHeight] = useState(0);
-  useEffect(() => {
-    const showEvt = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
-    const hideEvt = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
-    const s = Keyboard.addListener(showEvt, (e) => setKbHeight(e.endCoordinates?.height ?? 0));
-    const h = Keyboard.addListener(hideEvt, () => setKbHeight(0));
-    return () => { s.remove(); h.remove(); };
-  }, []);
+  // Keyboard avoidance, driven manually. Edge-to-edge breaks adjustResize, and
+  // the stock avoiding view's "padding" left residual space after the keyboard
+  // closed. `bottomPad` clears the keyboard while it is open and the system
+  // navigation bar otherwise — without it the composer sat under the bar.
+  const { pad: bottomPad, keyboard: kbOpenHeight, bottom: navInset } = useKeyboardInset();
 
   // Warm the "already viewed" set so view-once bubbles render as consumed
   // immediately (no flash of the shield) on first paint.
   useEffect(() => { preloadViewedOnce(); preloadRevoked(); }, []);
 
   const [meId,      setMeId]      = useState<string | null>(null);
+  // Long-lived socket/queue handlers are created once per chat, before meId has
+  // loaded — they read the current value through this ref, never the closure.
+  const meIdRef = useRef<string | null>(null);
+  meIdRef.current = meId;
+  // "Delete for me" ids for this chat (local-only hide list).
+  const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set());
+  useEffect(() => {
+    let alive = true;
+    setHiddenIds(new Set());
+    if (chatId) getHiddenMessageIds(chatId).then(s => { if (alive) setHiddenIds(s); });
+    return () => { alive = false; };
+  }, [chatId]);
   const [chat,      setChat]      = useState<ChatDetail | null>(null);
+  const [chatLoadFailed, setChatLoadFailed] = useState(false);
   const [messages,  setMessages]  = useState<DisplayMessage[]>([]);
   // Guaranteed-unique render list: dedupe by the SAME key the FlatList uses
   // (_tempId for optimistic rows, else id). No merge path — initial load, socket,
@@ -232,13 +255,14 @@ export default function ChatScreen() {
     const out: DisplayMessage[] = [];
     for (const m of messages) {
       if (m.type === 'reaction') continue;   // F4: reference messages, never timeline bubbles
+      if (m.id > 0 && hiddenIds.has(m.id)) continue;   // "Delete for me"
       const k = m._tempId ?? String(m.id);
       if (seen.has(k)) continue;
       seen.add(k);
       out.push(m);
     }
     return out;
-  }, [messages]);
+  }, [messages, hiddenIds]);
   const [loading,   setLoading]   = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const [hasMore,   setHasMore]   = useState(true);
@@ -351,6 +375,8 @@ export default function ChatScreen() {
 
   const listRef = useRef<FlatList>(null);
   const messagesRef = useRef<DisplayMessage[]>([]);
+  const hiddenIdsRef = useRef<Set<number>>(new Set());
+  hiddenIdsRef.current = hiddenIds;
   const [flashId, setFlashId] = useState<number | null>(null);
   // Scroll-to-bottom FAB (WhatsApp "↓ N new"): shown when scrolled up.
   const [showScrollDown, setShowScrollDown] = useState(false);
@@ -441,9 +467,14 @@ export default function ChatScreen() {
     try { require('react-native').NativeModules?.VaultCalls?.clearMessageNotifs?.(chatId); } catch {}
   }, [chatId]);
 
+  // Queue items that finished while the first load was still reading — so the
+  // load never paints a "sending" bubble for something that has already gone.
+  const settledTemps = useRef<Set<string>>(new Set());
+
   // ── Initial load ──────────────────────────────────────────
   useEffect(() => {
     if (!chatId) return;
+    let alive = true;
     (async () => {
       try {
         setLoading(true);
@@ -465,14 +496,16 @@ export default function ChatScreen() {
         // 1. Who am I — from the local session (never gated on the network), so
         //    bubble alignment (isMine) is right even fully offline.
         const me = await getCurrentUserAsync().catch(() => null);
+        if (!alive) return;
         const myId = me?.id ?? null;
         setMeId(myId);
+        meIdRef.current = myId;
 
         // 2. Chat header (name / peer / members) from the local cache → the
         //    header renders offline instead of blank.
         try {
           const cc = await getCachedChat(chatId);
-          if (cc) { setChat({ ...cc, members: cc.members ?? [] }); setPinnedId(cc.pinnedMessageId ?? null); }
+          if (cc && alive) { setChat({ ...cc, members: cc.members ?? [] }); setPinnedId(cc.pinnedMessageId ?? null); }
         } catch {}
 
         // 3. Cached messages + still-in-flight outbox bubbles, painted instantly.
@@ -483,12 +516,16 @@ export default function ChatScreen() {
           pendingForChat(chatId).catch(() => []),
           mediaPendingForChat(chatId).catch(() => []),
         ]);
+        if (!alive) return;
         for (const m of cachedMsgs) if (!looksEncrypted(m.content)) knownPlain.set(m.id, m.content as string);
 
+        // A message the server refused is still in the queue (state FAILED) so
+        // it can be retried or deleted from its bubble.
         const pendingBubbles = (pendingQ as any[]).map(q => ({
           id: 0, chatId: q.chatId, senderId: myId ?? '', type: q.type, content: q.plaintext,
-          meta: null, replyToId: q.replyToId, editedAt: null, deletedAt: null,
-          createdAt: new Date(q.createdAt).toISOString(), _tempId: q.tempId, _state: 'pending',
+          meta: q.meta ?? null, replyToId: q.replyToId, editedAt: null, deletedAt: null,
+          createdAt: new Date(q.createdAt).toISOString(), _tempId: q.tempId,
+          ...(q.state === 'FAILED' ? { _state: 'failed', _error: q.lastError || undefined } : { _state: 'pending' }),
         })) as DisplayMessage[];
         const mediaBubbles = (mediaQ as any[]).map(m => ({
           id: 0, chatId: m.chatId, senderId: myId ?? '', type: m.type as any, content: m.caption || '',
@@ -498,6 +535,7 @@ export default function ChatScreen() {
         })) as DisplayMessage[];
         // Inverted list = newest first. Reversed ONCE, reused for the reconcile.
         const pendingNewestFirst = [...pendingBubbles, ...mediaBubbles]
+          .filter(b => !settledTemps.current.has(b._tempId!))
           .sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt)).reverse();
         if (cachedMsgs.length || pendingNewestFirst.length) {
           setMessages([...pendingNewestFirst, ...cachedMsgs]);
@@ -507,13 +545,28 @@ export default function ChatScreen() {
         // 4. Reconcile from the server — RESILIENT. Each call is isolated; a
         //    failure (offline) leaves the painted cache untouched. getChat also
         //    re-caches the detail (see getChat) for the next offline open.
+        setChatLoadFailed(false);
         getChat(chatId)
-          .then(c => { setChat(c); setPinnedId(c.pinnedMessageId ?? null); })
-          .catch(() => {});
+          .then(c => { if (alive) { setChat(c); setPinnedId(c.pinnedMessageId ?? null); } })
+          .catch(() => { if (alive) setChatLoadFailed(true); });
         try {
           const msgsRaw = await getMessages(chatId, { limit: PAGE_SIZE });
+          // A scheduled message the server delivered while we were away: file
+          // our saved copy first, or our own message shows as undecryptable.
+          await reconcileScheduledCopies();
           const msgs = await hydrateMessages(chatId, msgsRaw, knownPlain);
-          setMessages([...pendingNewestFirst, ...msgs]);
+          if (!alive) return;
+          // Merge, never overwrite: while this request was in flight the user
+          // may have sent something, a queued message may have gone (its bubble
+          // is already swapped for the real row) and the socket may have
+          // delivered. Replacing the list lost the new bubble and brought back a
+          // "sending" one for a message that had already been sent.
+          const fromServer = new Set(msgs.map(m => m.id));
+          const fromCache = new Set(cachedMsgs.map(m => m.id));
+          setMessages(prev => [
+            ...prev.filter(x => x._tempId || (x.id > 0 && !fromServer.has(x.id) && !fromCache.has(x.id))),
+            ...msgs,
+          ]);
           setHasMore(msgs.length === PAGE_SIZE);
           setError(null);
           cacheMessages(chatId, msgs).catch(() => {});   // persist for next instant open
@@ -522,43 +575,88 @@ export default function ChatScreen() {
           // banner already tells the user. A failed background refresh is not an error.
         }
       } catch (e: any) {
-        setError(e?.message ?? 'Failed to load chat');
+        if (alive) setError(friendlyError(e, 'Failed to load chat'));
       } finally {
-        setLoading(false);
+        if (alive) setLoading(false);
       }
     })();
+    return () => { alive = false; };
   }, [chatId]);
 
   // ── Queue events: replace pending bubble with real, or mark failed ──
   useEffect(() => {
     if (!chatId) return;
-    const offSent = onQueue('sent', ({ tempId, chatId: cid, real }) => {
+    const toPlainRow = async (cid: string, m: Message): Promise<Message> => {
+      if (m.id != null) (m as any).id = Number(m.id);
+      if (!looksEncrypted(m.content)) return m;
+      try { return (await hydrateMessages(cid, [m]))[0] ?? m; } catch { return m; }
+    };
+    // The socket echo of our own message can land before the HTTP ack, while its
+    // plaintext is not cached yet — that row holds the envelope. Give it the
+    // readable content now, or the bubble stays "unable to decrypt" until reload.
+    const healEcho = (list: DisplayMessage[], real: Message): DisplayMessage[] =>
+      looksEncrypted(real.content) ? list : list.map(x =>
+        x.id === real.id && looksEncrypted(x.content)
+          ? { ...x, content: real.content, meta: { ...(x.meta || {}), ...(real.meta || {}) } } : x);
+    const offSent = onQueue('sent', async ({ tempId, chatId: cid, real: rawReal }) => {
       if (cid !== chatId) return;
+      settledTemps.current.add(tempId);
       // delete/edit ops apply optimistically by id and carry no pending bubble —
       // a delete resolves with real=null; nothing to swap or cache here.
-      if (!real) return;
+      if (!rawReal) return;
+      // The server row holds CIPHERTEXT. Swap in the plaintext (from the own-send
+      // plaintext cache) so state and the local cache never hold an envelope —
+      // otherwise our own reaction stops parsing, and Forward / Reply / Copy on a
+      // just-sent message use the raw envelope.
+      const real = await toPlainRow(cid, rawReal);
       setMessages(prev => {
-        // If real already arrived via Socket.IO, just drop the temp.
-        if (prev.some(x => x.id === real.id)) {
-          return prev.filter(x => x._tempId !== tempId);
+        // Already here (the socket echo, or an edit of a loaded row): drop the temp.
+        if (prev.some(x => x.id === real.id)) return healEcho(prev.filter(x => x._tempId !== tempId), real);
+        if (prev.some(x => x._tempId === tempId)) {
+          return prev.map(x => x._tempId === tempId
+            ? ({ ...real, _tempId: undefined, _state: undefined, _error: undefined } as DisplayMessage)
+            : x);
         }
-        return prev.map(x => x._tempId === tempId
-          ? ({ ...real, _tempId: undefined, _state: undefined, _error: undefined } as DisplayMessage)
-          : x);
+        // No bubble to swap (the first load had not painted it yet). A new
+        // message goes on top; an edit of a row that is not loaded has no place.
+        return real.editedAt ? prev : [real as DisplayMessage, ...prev];
       });
       cacheMessages(cid, [real]).catch(() => {}); // persist own sent message
     });
-    const offFailed = onQueue('failed', ({ tempId, chatId: cid, error }) => {
+    const offFailed = onQueue('failed', ({ tempId, chatId: cid, error, op, targetId }) => {
       if (cid !== chatId) return;
-      setMessages(prev => prev.map(x => x._tempId === tempId
-        ? { ...x, _state: 'failed', _error: error } : x));
+      // An edit or delete-for-everyone was applied on screen the moment it was
+      // asked for. The server said no (too late, or not allowed): say so and
+      // put the real message back, instead of leaving it looking edited/deleted.
+      if (op !== 'send') {
+        Alert.alert(
+          op === 'edit' ? "Edit wasn't saved" : "Couldn't delete for everyone",
+          friendlyError({ message: error }, 'The server refused this change.'),
+        );
+        getMessages(chatId, { limit: PAGE_SIZE })
+          .then(raw => hydrateMessages(chatId, raw))
+          .then(fresh => {
+            const row = fresh.find(x => x.id === targetId);
+            if (row) setMessages(prev => prev.map(x => x.id === row.id ? (row as DisplayMessage) : x));
+          })
+          .catch(() => {});
+        return;
+      }
+      // A refused reaction is dropped by the queue. Its optimistic row has to go
+      // too, or the reaction keeps showing on the message as if it had been sent.
+      setMessages(prev => prev.flatMap(x => x._tempId !== tempId ? [x]
+        : x.type === 'reaction' ? []
+        : [{ ...x, _state: 'failed', _error: error } as DisplayMessage]));
     });
     // Media outbox: same swap/fail, but keep localUri so the sender's own bubble
     // keeps rendering their local file (no re-download) after the swap.
-    const offMSent = onMediaOutbox('sent', ({ tempId, chatId: cid, real }) => {
+    const offMSent = onMediaOutbox('sent', async ({ tempId, chatId: cid, real: rawReal }) => {
       if (cid !== chatId) return;
+      settledTemps.current.add(tempId);
+      const real = await toPlainRow(cid, rawReal);
       setMessages(prev => {
-        if (prev.some(x => x.id === real.id)) return prev.filter(x => x._tempId !== tempId);
+        if (prev.some(x => x.id === real.id)) return healEcho(prev.filter(x => x._tempId !== tempId), real);
+        if (!prev.some(x => x._tempId === tempId)) return [real as DisplayMessage, ...prev];
         const localUri = prev.find(x => x._tempId === tempId)?.meta?.localUri;
         return prev.map(x => x._tempId === tempId
           ? ({ ...real, meta: { ...(real as any).meta, ...(localUri ? { localUri } : {}) }, _tempId: undefined, _state: undefined } as DisplayMessage)
@@ -594,43 +692,96 @@ export default function ChatScreen() {
           // row and both collide on the same React key.
           if (m.id != null) (m as any).id = Number(m.id);
           // Auto-acknowledge delivery + tone immediately (don't wait on decrypt).
-          if (m.senderId !== meId) {
+          if (m.senderId !== meIdRef.current) {
             markDeliveredDurable(chatId, m.id).catch(() => {});
             playReceived();   // in-app "received" tone (respects sound prefs)
           }
           // Decrypt-on-arrival (WhatsApp-style): decrypt ONCE, then show + cache
           // the PLAINTEXT so re-opens never decrypt it again.
           (async () => {
+            // Our own message arriving from the server (not sent from this
+            // screen) is a scheduled one being delivered — see above.
+            const mine = m.senderId === meIdRef.current;
+            if (mine && looksEncrypted(m.content)) await reconcileScheduledCopies();
             const fin = looksEncrypted(m.content) ? (await hydrateMessages(chatId, [m]))[0] ?? m : m;
+            if (cancelled) return;
             setMessages(prev => prev.some(x => x.id === fin.id) ? prev : [fin, ...prev]);
             applyMessage(chatId, fin).catch(() => {}); // persist plaintext to local cache
             // Bump the "↓ N new" counter when a message lands while scrolled up.
-            if (!atBottomRef.current && fin.senderId !== meId) setNewSinceUp(n => n + 1);
+            if (!atBottomRef.current && fin.senderId !== meIdRef.current) setNewSinceUp(n => n + 1);
+            // Ours and still unreadable. A send from this screen is fixed by its
+            // ack (see the queue's 'sent' handler). Otherwise it is a scheduled
+            // message — and the server announces those just before the delivery
+            // is committed, so the lookup above can be too early. Look once more.
+            if (mine && looksEncrypted(fin.content)) {
+              setTimeout(async () => {
+                if (cancelled) return;
+                const row = messagesRef.current.find(x => x.id === fin.id);
+                if (!row || !looksEncrypted(row.content)) return;
+                await reconcileScheduledCopies(true);
+                const again = (await hydrateMessages(chatId, [fin]))[0] ?? fin;
+                if (cancelled || looksEncrypted(again.content)) return;
+                setMessages(prev => prev.map(x => x.id === again.id
+                  ? { ...x, content: again.content, meta: again.meta ?? x.meta } : x));
+                applyMessage(chatId, again).catch(() => {});
+              }, 2500);
+            }
           })();
         };
-        const onMemberDelivered = (e: { userId: string; lastDeliveredMessageId: number }) => {
-          if (!e?.userId) return;
+        // Receipts reach every chat a member shares with us (they are delivered to
+        // the user's own room too), so filter by chat: a read in chat A must not
+        // tick messages in chat B. Ids arrive as strings — rows hold numbers.
+        // Pointers only ever move forward.
+        const onMemberDelivered = (e: { chatId?: string; userId: string; lastDeliveredMessageId: number }) => {
+          if (!e?.userId || (e.chatId && e.chatId !== chatId)) return;
+          const v = Number(e.lastDeliveredMessageId);
+          if (!Number.isFinite(v)) return;
           setChat(prev => prev ? {
             ...prev,
             members: prev.members.map(mem => mem.userId === e.userId
-              ? { ...mem, lastDeliveredMessageId: e.lastDeliveredMessageId }
+              ? { ...mem, lastDeliveredMessageId: Math.max(v, Number(mem.lastDeliveredMessageId) || 0) }
               : mem),
           } : prev);
         };
-        const onMemberRead = (e: { userId: string; lastReadMessageId: number }) => {
-          if (!e?.userId) return;
+        const onMemberRead = (e: { chatId?: string; userId: string; lastReadMessageId: number }) => {
+          if (!e?.userId || (e.chatId && e.chatId !== chatId)) return;
+          const v = Number(e.lastReadMessageId);
+          if (!Number.isFinite(v)) return;
           setChat(prev => prev ? {
             ...prev,
             members: prev.members.map(mem => mem.userId === e.userId
-              ? { ...mem, lastReadMessageId: e.lastReadMessageId }
+              ? { ...mem, lastReadMessageId: Math.max(v, Number(mem.lastReadMessageId) || 0) }
               : mem),
           } : prev);
         };
         const onEdit = (e: { id: number; content: string; editedAt: string }) => {
           const eid = Number(e.id); // socket delivers id as string; rows hold numbers
-          setMessages(prev => prev.map(x =>
-            x.id === eid ? { ...x, content: e.content, editedAt: e.editedAt } : x
-          ));
+          const row = messagesRef.current.find(x => x.id === eid);
+          // Our own edit: the optimistic row already holds the new plaintext and
+          // we can't decrypt our own ciphertext — only stamp it as edited.
+          if (row && row.senderId === meIdRef.current) {
+            setMessages(prev => prev.map(x => x.id === eid ? { ...x, editedAt: e.editedAt } : x));
+            return;
+          }
+          if (!looksEncrypted(e.content)) {
+            setMessages(prev => prev.map(x =>
+              x.id === eid ? { ...x, content: e.content, editedAt: e.editedAt } : x));
+            return;
+          }
+          // The event carries the NEW ciphertext. Decrypt it (edit-aware: this
+          // bypasses the by-id plaintext cache that still holds the old text),
+          // then show + persist the plaintext.
+          (async () => {
+            const stub = { ...(row ?? {}), id: eid, chatId, senderId: row?.senderId ?? '', content: e.content, editedAt: e.editedAt } as Message;
+            const fin = (await hydrateMessages(chatId, [stub]))[0] ?? stub;
+            if (looksEncrypted(fin.content)) {      // undecryptable — keep old text, mark edited
+              setMessages(prev => prev.map(x => x.id === eid ? { ...x, editedAt: e.editedAt } : x));
+              return;
+            }
+            setMessages(prev => prev.map(x =>
+              x.id === eid ? { ...x, content: fin.content, meta: fin.meta ?? x.meta, editedAt: e.editedAt } : x));
+            if (row) cacheMessages(chatId, [{ ...row, content: fin.content, meta: fin.meta ?? row.meta, editedAt: e.editedAt } as Message]).catch(() => {});
+          })();
         };
         const onDelete = (e: { id: number; deletedAt: string }) => {
           const eid = Number(e.id); // socket delivers id as string; rows hold numbers
@@ -639,7 +790,7 @@ export default function ChatScreen() {
           ));
         };
         const onTypingStart = (e: { uid: string; chatId?: string }) => {
-          if (!e?.uid || e.uid === meId || (e.chatId && e.chatId !== chatId)) return;
+          if (!e?.uid || e.uid === meIdRef.current || (e.chatId && e.chatId !== chatId)) return;
           setTypingUids(prev => {
             if (prev.has(e.uid)) return prev;
             const next = new Set(prev); next.add(e.uid); return next;
@@ -668,7 +819,7 @@ export default function ChatScreen() {
         const onScreenshotCaptured = (e: { chatId: string; capturedBy: string; capturedAt: string }) => {
           // Server already filters to chat members — but ignore the
           // echo of our own capture and any cross-chat noise.
-          if (!e || e.chatId !== chatId || e.capturedBy === meId) return;
+          if (!e || e.chatId !== chatId || e.capturedBy === meIdRef.current) return;
           setScreenshotBanner({ by: e.capturedBy, at: e.capturedAt });
         };
         // Poll-vote live updates. Server emits one event per (user, option)
@@ -676,13 +827,26 @@ export default function ChatScreen() {
         // poll_unvoted (old option) immediately followed by one poll_voted
         // (new option). Each handler patches counts + the caller's `mine`
         // set in place — no refetch needed.
+        // Our own votes are applied optimistically by the poll bubble, so the
+        // echo must not count again. The server may also deliver one event twice
+        // (chat room + user room) — drop an identical event seen moments ago.
+        const pollSeen = new Map<string, number>();
+        const pollEventIsNew = (kind: 'v' | 'u', e: { chatId?: string; messageId: number; userId: string; optionIndex: number }) => {
+          if (e.chatId && e.chatId !== chatId) return false;
+          if (e.userId === meIdRef.current) return false;
+          const k = `${kind}:${e.messageId}:${e.userId}:${e.optionIndex}`;
+          const now = Date.now();
+          const last = pollSeen.get(k) ?? 0;
+          pollSeen.set(k, now);
+          return now - last > 1500;
+        };
         const onPollVoted = (e: { messageId: number; userId: string; optionIndex: number }) => {
-          if (!e?.messageId) return;
-          setPollVotes(prev => bumpPollVote(prev, e.messageId, e.optionIndex, +1, e.userId === meId));
+          if (!e?.messageId || !pollEventIsNew('v', e)) return;
+          setPollVotes(prev => bumpPollVote(prev, Number(e.messageId), e.optionIndex, +1, false));
         };
         const onPollUnvoted = (e: { messageId: number; userId: string; optionIndex: number }) => {
-          if (!e?.messageId) return;
-          setPollVotes(prev => bumpPollVote(prev, e.messageId, e.optionIndex, -1, e.userId === meId));
+          if (!e?.messageId || !pollEventIsNew('u', e)) return;
+          setPollVotes(prev => bumpPollVote(prev, Number(e.messageId), e.optionIndex, -1, false));
         };
 
         // VaultView remote revoke. The sender destroyed the media server-side;
@@ -699,7 +863,7 @@ export default function ChatScreen() {
         };
 
         const onLiveLocation = (e: any) => {
-          if (!e?.userId || e.userId === meId) return;
+          if (!e?.userId || e.userId === meIdRef.current) return;
           if (e.blob) {
             // E2E path: decrypt the relayed blob with the per-session key the peer
             // delivered in the initial 'location' message. No key yet → ignore
@@ -787,22 +951,6 @@ export default function ChatScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chatId, messageIdKey]);
 
-  // ── Mark-as-read (debounced) ──────────────────────────────
-  useEffect(() => {
-    if (!chatId || messages.length === 0) return;
-    const latestId = messages[0]?.id; // inverted list — index 0 is newest
-    if (!latestId || latestId <= lastReadSent.current) return;
-    if (readDebounce.current) clearTimeout(readDebounce.current);
-    readDebounce.current = setTimeout(() => {
-      lastReadSent.current = latestId;
-      markReadDurable(chatId, latestId).catch(() => {});
-      // Reading here means we've seen up to latestId — don't let a later
-      // background sweep re-notify for these (Phase 4 no-GMS notifications).
-      import('../lib/messageNotifications').then(m => m.markSeen(chatId, latestId)).catch(() => {});
-    }, 800);
-    return () => { if (readDebounce.current) clearTimeout(readDebounce.current); };
-  }, [chatId, messages]);
-
   // ── Unread divider (WhatsApp "N unread messages") ─────────
   // Capture the read boundary ONCE when the chat opens — before mark-as-read
   // advances it — so the divider stays put above the first message we hadn't read.
@@ -856,7 +1004,7 @@ export default function ChatScreen() {
     }
     if (typingIdleTimer.current) clearTimeout(typingIdleTimer.current);
     typingIdleTimer.current = setTimeout(stopTypingIfActive, TYPING_IDLE_MS);
-  }, [chatId, meId, stopTypingIfActive]);
+  }, [chatId, meId, stopTypingIfActive, chat?.type]);
 
   // Insert a picked @mention: replace the trailing "@query" with "@Name ".
   const pickMention = useCallback((mem: ChatMember) => {
@@ -928,11 +1076,11 @@ export default function ChatScreen() {
         // The 'sent' / 'failed' queue events update this bubble's state.
       }
     } catch (e: any) {
-      Alert.alert(editingId != null ? 'Edit failed' : 'Send failed', e?.message ?? 'Try again');
+      Alert.alert(editingId != null ? 'Edit failed' : 'Send failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
-  }, [input, sending, chatId, editingId, meId, replyTo, nextInvisibleInk, stopTypingIfActive]);
+  }, [input, sending, chatId, editingId, meId, replyTo, nextInvisibleInk, composerLp, stopTypingIfActive]);
 
   // ── Long-press menu on a message bubble ───────────────────
   const onLongPressMessage = useCallback((msg: DisplayMessage, plain: string) => {
@@ -943,7 +1091,14 @@ export default function ChatScreen() {
         'Message failed',
         msg._error || 'Could not send',
         [
-          { text: 'Retry', onPress: () => { retryMedia(msg._tempId!).catch(() => {}); queueRetry(msg._tempId!); } },
+          { text: 'Retry', onPress: () => {
+              // Back to "sending" at once: the bubble otherwise stayed red (and
+              // could be retried again and again) until the send came back.
+              setMessages(prev => prev.map(x => x._tempId === msg._tempId
+                ? { ...x, _state: 'pending', _error: undefined } as DisplayMessage : x));
+              retryMedia(msg._tempId!).catch(() => {});
+              queueRetry(msg._tempId!).catch(() => {});
+          } },
           { text: 'Delete', style: 'destructive', onPress: async () => {
               await cancelMedia(msg._tempId!).catch(() => {});
               await queueCancel(msg._tempId!);
@@ -987,28 +1142,44 @@ export default function ChatScreen() {
       { key: 'pin',     label: isPinned ? 'Unpin' : 'Pin', icon: 'pin', onPress: async () => {
           const next = isPinned ? null : msg.id;
           setPinnedId(next == null ? null : String(msg.id)); // optimistic
-          try { await pinMessage(chatId, next); } catch (e: any) { Alert.alert('Could not pin', e?.message ?? 'Try again'); }
+          try { await pinMessage(chatId, next); } catch (e: any) { Alert.alert('Could not pin', friendlyError(e, 'Try again')); }
         } },
-      { key: 'forward', label: 'Forward', icon: 'arrow-redo', onPress: () => openForward(msg) },
-      { key: 'copy',    label: 'Copy',    icon: 'copy-outline', onPress: () => copyAndAutoClear(plain) },
-      { key: 'star',    label: 'Star',    icon: 'star-outline', onPress: async () => {
-          try { await addBookmark(msg.id, null); } catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
-        } },
-      { key: 'remind',  label: 'Remind',  icon: 'alarm-outline', onPress: () => router.push({
-          pathname: '/message-reminder' as any,
-          params: { chatId, messageId: String(msg.id), preview: (plain || msg.type).slice(0, 200) },
-        }) },
     ];
+    // View-once media must not leave its bubble: no Forward (a second copy) and
+    // no Star (a permanent shortcut to it).
+    const isViewOnce = !!msg.meta?.viewOnce;
+    // Only text has text to copy. On media `plain` is the attachment's key
+    // envelope, which must never reach the clipboard or a reminder.
+    const hasText = msg.type === 'text' && !isViewOnce && !!plain && !looksEncrypted(plain);
+    // Nor can a message be forwarded when all this device holds of it is the
+    // envelope (it never decrypted), or its media has been revoked.
+    const mediaGone = !!msg.meta?.revoked || (!!msg.meta?.attachmentId && isRevokedSync(String(msg.meta.attachmentId)));
+    if (!isViewOnce && !mediaGone && !msg.deletedAt && !looksEncrypted(msg.content)) {
+      acts.push({ key: 'forward', label: 'Forward', icon: 'arrow-redo', onPress: () => openForward(msg) });
+    }
+    if (hasText) {
+      acts.push({ key: 'copy', label: 'Copy', icon: 'copy-outline', onPress: () => copyAndAutoClear(plain) });
+    }
+    if (!isViewOnce) {
+      acts.push({ key: 'star', label: 'Star', icon: 'star-outline', onPress: async () => {
+          try { await addBookmark(msg.id, null); } catch (e: any) { Alert.alert('Could not save', friendlyError(e, 'Please try again.')); }
+        } });
+      acts.push({ key: 'remind', label: 'Remind', icon: 'alarm-outline', onPress: () => router.push({
+          pathname: '/message-reminder' as any,
+          params: { chatId, messageId: String(msg.id), preview: hasText ? plain.slice(0, 200) : MEDIA_LABEL[msg.type] || 'Message' },
+        }) });
+    }
     if (isMine && msg.id > 0 && !msg.deletedAt) {
       acts.push({ key: 'info', label: 'Info', icon: 'information-circle-outline', onPress: () => setInfoMsg(msg) });
     }
-    if (isMine && !msg.deletedAt) {
+    // Edit is for text only: on media the content is the key envelope, not text.
+    if (isMine && !msg.deletedAt && msg.type === 'text' && msg.id > 0 && !looksEncrypted(plain)) {
       acts.push({ key: 'edit', label: 'Edit', icon: 'create-outline', onPress: () => { setEditingId(msg.id); setInput(plain); } });
     }
     // VaultCheck — authenticity verification on received photos/video. Offered
     // on media you did NOT send (verifying your own file tells you nothing) and
     // only where there are pixels to analyse.
-    if (!isMine && !msg.deletedAt && msg.meta?.attachmentId && !msg.meta?.revoked
+    if (!isMine && !msg.deletedAt && msg.meta?.attachmentId && !msg.meta?.revoked && !isViewOnce
         && (msg.type === 'image' || msg.type === 'video')) {
       acts.push({ key: 'verify', label: 'Verify', icon: 'shield-checkmark-outline', onPress: () => {
           router.push({
@@ -1047,7 +1218,7 @@ export default function ChatScreen() {
                   } catch (e: any) {
                     setMessages(prev => prev.map(x => x.id === msg.id
                       ? { ...x, meta: { ...(x.meta || {}), revoked: false } } : x));
-                    Alert.alert('Could not revoke', e?.message ?? 'Try again when you are back online.');
+                    Alert.alert('Could not revoke', friendlyError(e, 'Try again when you are back online.'));
                     return;
                   }
                   // Wipe our own copies too — revoked means gone on both sides.
@@ -1064,8 +1235,19 @@ export default function ChatScreen() {
       acts.push({ key: 'delete', label: 'Delete', icon: 'trash-outline', danger: true, onPress: () => {
           const opts: any[] = [{
             text: 'Delete for me', style: 'destructive', onPress: async () => {
+              // Optimistic / failed rows have no server id — just drop the bubble
+              // (and its queue entry). Real rows go on the local hide list, which
+              // survives the next server sync (the cache row alone does not).
+              const tempId = (msg as DisplayMessage)._tempId;
+              if (tempId) {
+                queueCancel(tempId).catch(() => {});
+                cancelMedia(tempId).catch(() => {});
+                setMessages(prev => prev.filter(x => x._tempId !== tempId));
+                return;
+              }
+              try { await hideMessageLocally(chatId, msg.id); } catch {}
               try { await markCachedDeleted(chatId, msg.id); } catch {}
-              setMessages(prev => prev.filter(x => x.id !== msg.id));
+              setHiddenIds(prev => { const n = new Set(prev); n.add(msg.id); return n; });
             },
           }];
           // Delete-for-everyone window (WhatsApp: 2d12h). Server enforces the
@@ -1102,7 +1284,13 @@ export default function ChatScreen() {
   //   block / block_silent → preventScreenCaptureAsync (FLAG_SECURE)
   //   *_notify (and block on iOS) → also listen + report
   const [screenshotBanner, setScreenshotBanner] = useState<{ by: string; at: string } | null>(null);
-  useEffect(() => {
+  // In the deps below so the policy is applied when the chat first loads even
+  // if it carries no explicit mode (the default then never attached its listener).
+  const chatKnown = !!chat;
+  // Focus-scoped, not mount-scoped: this screen stays mounted under anything
+  // pushed on top of it (media viewer, contact info, another chat), and a
+  // mount-scoped "allow" left the capture block off for all of those too.
+  useFocusEffect(useCallback(() => {
     if (Platform.OS === 'web' || !chat) return;
     const mode: ScreenshotMode = (chat.screenshotMode as ScreenshotMode) || 'block';
     const allowsCapture = mode === 'allow' || mode === 'allow_notify';
@@ -1135,7 +1323,8 @@ export default function ChatScreen() {
       // Restore the global-block posture (matches _layout.tsx default)
       ScreenCapture.preventScreenCaptureAsync().catch(() => {});
     };
-  }, [chat?.screenshotMode, chatId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chat?.screenshotMode, chatKnown, chatId]));
 
   // Auto-dismiss the inbound screenshot banner after 4 seconds.
   useEffect(() => {
@@ -1166,7 +1355,7 @@ export default function ChatScreen() {
             await setScreenshotMode(chatId, o.mode);
           } catch (e: any) {
             setChat(prev => prev ? { ...prev, screenshotMode: current } : prev);
-            Alert.alert('Save failed', e?.message ?? 'Try again');
+            Alert.alert('Save failed', friendlyError(e, 'Try again'));
           }
         },
       })),
@@ -1184,7 +1373,7 @@ export default function ChatScreen() {
         icon: 'musical-note-outline' as const,
         onPress: async () => {
           try { await setChatNotifSound(chatId, ch.id); }
-          catch (e: any) { Alert.alert('Could not update', e?.message ?? 'Try again'); }
+          catch (e: any) { Alert.alert('Could not update', friendlyError(e, 'Try again')); }
         },
       })),
     });
@@ -1210,7 +1399,7 @@ export default function ChatScreen() {
             await setDisappearing(chatId, opt.seconds);
           } catch (e: any) {
             setChat(prev => prev ? { ...prev, disappearingSeconds: current } : prev);
-            Alert.alert('Could not update', e?.message ?? 'Try again');
+            Alert.alert('Could not update', friendlyError(e, 'Try again'));
           }
         },
       })),
@@ -1234,7 +1423,7 @@ export default function ChatScreen() {
           try {
             await muteChat(chatId, !isMuted);
             setChat(prev => prev ? { ...prev, muted: !isMuted } : prev);
-          } catch (e: any) { Alert.alert('Mute failed', e?.message ?? 'Try again'); }
+          } catch (e: any) { Alert.alert('Mute failed', friendlyError(e, 'Try again')); }
         },
       },
       {
@@ -1259,7 +1448,7 @@ export default function ChatScreen() {
             await setVanishMode(chatId, next);
           } catch (e: any) {
             setChat(prev => prev ? { ...prev, vanishMode: !next } : prev);
-            Alert.alert('Could not update Vanish Mode', e?.message ?? 'Try again');
+            Alert.alert('Could not update Vanish Mode', friendlyError(e, 'Try again'));
           }
         },
       },
@@ -1275,9 +1464,9 @@ export default function ChatScreen() {
           const next = !chat.hidden;
           try {
             await setHidden(chatId, next);
-            if (next) router.replace('/(tabs)/chats' as any);
+            if (next) { revokeChatAccess(chatId); router.replace('/(tabs)/chats' as any); }
             else setChat(prev => prev ? { ...prev, hidden: next } : prev);
-          } catch (e: any) { Alert.alert('Could not update', e?.message ?? 'Try again'); }
+          } catch (e: any) { Alert.alert('Could not update', friendlyError(e, 'Try again')); }
         },
       },
       {
@@ -1329,7 +1518,7 @@ export default function ChatScreen() {
                 try {
                   await resetChatSession(chatId);
                   Alert.alert('Session reset', 'Send a message to re-establish encryption.');
-                } catch (e: any) { Alert.alert('Reset failed', e?.message ?? 'Try again'); }
+                } catch (e: any) { Alert.alert('Reset failed', friendlyError(e, 'Try again')); }
               } },
           ],
         ),
@@ -1348,7 +1537,7 @@ export default function ChatScreen() {
                   await blockUser(peer.userId);
                   Alert.alert('Blocked', `${peer.name || peer.email || 'User'} can no longer message you.`);
                   router.back();
-                } catch (e: any) { Alert.alert('Block failed', e?.message ?? 'Try again'); }
+                } catch (e: any) { Alert.alert('Block failed', friendlyError(e, 'Try again')); }
               } },
           ],
         ),
@@ -1389,7 +1578,7 @@ export default function ChatScreen() {
       const all = await listChats();
       setForwardChats(all.filter(c => c.id !== chatId));
     } catch (e: any) {
-      Alert.alert('Could not load chats', e?.message ?? 'Try again');
+      Alert.alert('Could not load chats', friendlyError(e, 'Try again'));
       setForwardMsg(null);
     } finally {
       setForwardLoading(false);
@@ -1406,7 +1595,7 @@ export default function ChatScreen() {
         content: m.content, meta: m.meta,
       }, target.id);
     } catch (e: any) {
-      Alert.alert('Forward failed', e?.message ?? 'Try again');
+      Alert.alert('Forward failed', friendlyError(e, 'Try again'));
     }
   }, [forwardMsg]);
 
@@ -1424,7 +1613,7 @@ export default function ChatScreen() {
       setRecElapsedMs(0);
       recTimerRef.current = setInterval(() => setRecElapsedMs(recElapsed()), 200);
     } catch (e: any) {
-      Alert.alert('Cannot record', e?.message ?? 'Microphone unavailable');
+      Alert.alert('Cannot record', friendlyError(e, 'Microphone unavailable'));
     }
   }, [recording, sending, editingId]);
 
@@ -1479,7 +1668,7 @@ export default function ChatScreen() {
       );
       setRecElapsedMs(0);
     } catch (e: any) {
-      Alert.alert('Voice send failed', e?.message ?? 'Try again');
+      Alert.alert('Voice send failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -1609,13 +1798,17 @@ export default function ChatScreen() {
   }, []);
 
   // ── Consume media captured by /camera, /video-notes, /image-editor ──
-  // Those screens router.replace back here with capturedUri + capturedType.
+  // Those screens pop back to this chat with capturedUri + capturedType.
   // Send it exactly once, then clear the params so a re-render or Back never
   // re-sends the same file.
   const consumedCaptureRef = useRef<string | null>(null);
   useEffect(() => {
     const uri = params.capturedUri || '';
-    if (!uri || consumedCaptureRef.current === uri) return;
+    // The camera/editor now return to THIS chat instance instead of opening a
+    // second one, so forget the last capture once its params are cleared —
+    // otherwise picking the same gallery item again would be ignored.
+    if (!uri) { consumedCaptureRef.current = null; return; }
+    if (consumedCaptureRef.current === uri) return;
     consumedCaptureRef.current = uri;
     const rawType = params.capturedType || 'image';
     const isVideo = rawType === 'video' || rawType === 'video-note';
@@ -1709,7 +1902,7 @@ export default function ChatScreen() {
       const mime     = asset.mimeType || 'application/octet-stream';
       await enqueueMediaOptimistic('file', { uri: asset.uri, filename, mime });
     } catch (e: any) {
-      Alert.alert('Upload failed', e?.message ?? 'Try again');
+      Alert.alert('Upload failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -1738,7 +1931,7 @@ export default function ChatScreen() {
       });
       setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [msg, ...prev]);
     } catch (e: any) {
-      Alert.alert('VaultBeam', e?.message ?? 'Could not start the transfer.');
+      Alert.alert('VaultBeam', friendlyError(e, 'Could not start the transfer.'));
     } finally {
       setSending(false);
     }
@@ -1764,7 +1957,7 @@ export default function ChatScreen() {
       const msg = await sendMessage(chatId, '', 'image', { meta: { gifUrl: url, preview } });
       setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [msg, ...prev]);
     } catch (e: any) {
-      Alert.alert('Could not send GIF', e?.message ?? 'Try again');
+      Alert.alert('Could not send GIF', friendlyError(e, 'Try again'));
     }
   }, [chatId]);
 
@@ -1849,7 +2042,14 @@ export default function ChatScreen() {
       idx = next.findIndex(m => m.id === targetId);
     }
     if (idx < 0) return;
-    const at = idx;
+    // The FlatList renders the filtered list (no reaction rows, no hidden rows),
+    // so the scroll index is the position there, not in `messages`.
+    let at = 0;
+    for (let i = 0; i < idx; i++) {
+      const m = messagesRef.current[i];
+      if (m.type === 'reaction' || (m.id > 0 && hiddenIdsRef.current.has(m.id))) continue;
+      at++;
+    }
     requestAnimationFrame(() => {
       try { listRef.current?.scrollToIndex({ index: at, animated: true, viewPosition: 0.5 }); } catch {}
     });
@@ -1882,29 +2082,93 @@ export default function ChatScreen() {
   // focus so backgrounding + returning re-locks.
   const [lockInfo, setLockInfo] = useState<LockedChat | null>(null);
   const [lockOpen, setLockOpen] = useState(true);
+  // Until the first lock lookup finishes the chat stays covered — it used to
+  // start open, so a locked chat flashed its messages (and marked them read).
+  const [lockChecked, setLockChecked] = useState(false);
   const [lockPin, setLockPin] = useState('');
-  const [lockErr, setLockErr] = useState(false);
+  const [lockErr, setLockErr] = useState<string | null>(null);
   useFocusEffect(useCallback(() => {
     let cancel = false;
     (async () => {
       const lock = await getLock(chatId);
       if (cancel) return;
       setLockInfo(lock);
-      setLockPin(''); setLockErr(false);
-      if (!lock) { setLockOpen(true); return; }
-      setLockOpen(false);
+      setLockPin(''); setLockErr(null);
+      if (!lock) { setLockOpen(true); setLockChecked(true); return; }
+      // Already unlocked while this chat has been open (e.g. coming back from
+      // its media gallery) → don't ask again.
+      if (hasChatAccess(chatId)) { setLockOpen(true); setLockChecked(true); return; }
+      setLockOpen(false); setLockChecked(true);
       if (lock.lockMethod === 'biometric' || lock.lockMethod === 'both') {
         const ok = await verifyBiometric('Unlock chat');
-        if (!cancel && ok) setLockOpen(true);
+        if (!cancel && ok) { grantChatAccess(chatId); setLockOpen(true); }
       }
     })();
     return () => { cancel = true; };
   }, [chatId]));
 
-  const submitLockPin = useCallback(() => {
-    if (lockInfo && verifyPin(lockInfo, lockPin)) { setLockOpen(true); setLockErr(false); setLockPin(''); }
-    else setLockErr(true);
-  }, [lockInfo, lockPin]);
+  const lockPinBusy = useRef(false);
+  const submitLockPin = useCallback(async () => {
+    if (!lockInfo || !lockPin || lockPinBusy.current) return;
+    lockPinBusy.current = true;
+    try {
+      const refused = await tryChatPin(lockInfo, lockPin);
+      setLockPin('');
+      setLockErr(refused);
+      if (!refused) { grantChatAccess(chatId); setLockOpen(true); }
+    } finally { lockPinBusy.current = false; }
+  }, [lockInfo, lockPin, chatId]);
+
+  // Unlock grants last only while this chat is open.
+  useEffect(() => () => { revokeChatAccess(chatId); }, [chatId]);
+
+  // ── Hidden-chat gate ────────────────────────────────────────
+  // A hidden chat is meant to open only through the PIN-gated Hidden Chats
+  // screen, but a notification, search hit, bookmark or forward target opened
+  // it directly. Anything that reaches a hidden chat without that PIN gets the
+  // same PIN prompt here.
+  const [hiddenOk, setHiddenOk] = useState(() => hasChatAccess(chatId));
+  const [hiddenPin, setHiddenPin] = useState('');
+  const [hiddenErr, setHiddenErr] = useState<string | null>(null);
+  const [hiddenBusy, setHiddenBusy] = useState(false);
+  useEffect(() => { setHiddenOk(hasChatAccess(chatId)); setHiddenPin(''); setHiddenErr(null); }, [chatId]);
+  const hiddenGate = !!chat?.hidden && !hiddenOk;
+  // Whether this chat is hidden is not known yet: nothing is cached for it and
+  // the server has not answered (or cannot be reached). Until then its messages
+  // stay covered — a hidden chat opened from a notification while offline was
+  // otherwise readable with no PIN at all.
+  const chatUnknown = !chat && !hiddenOk && messages.length > 0;
+
+  // ── Mark-as-read (debounced) ──────────────────────────────
+  // Only once the chat is actually on screen: not behind the lock, the hidden
+  // gate or the cover above. A covered chat used to be marked read (and the
+  // sender shown blue ticks) without anyone having seen it.
+  const readable = lockChecked && lockOpen && !hiddenGate && !chatUnknown;
+  useEffect(() => {
+    if (!chatId || !readable || messages.length === 0) return;
+    // Newest server message — index 0 can be a bubble that is still sending.
+    const latestId = messages.find(m => m.id > 0)?.id;
+    if (!latestId || latestId <= lastReadSent.current) return;
+    if (readDebounce.current) clearTimeout(readDebounce.current);
+    readDebounce.current = setTimeout(() => {
+      lastReadSent.current = latestId;
+      markReadDurable(chatId, latestId).catch(() => {});
+      // Reading here means we've seen up to latestId — don't let a later
+      // background sweep re-notify for these (Phase 4 no-GMS notifications).
+      import('../lib/messageNotifications').then(m => m.markSeen(chatId, latestId)).catch(() => {});
+    }, 800);
+    return () => { if (readDebounce.current) clearTimeout(readDebounce.current); };
+  }, [chatId, messages, readable]);
+  const submitHiddenPin = useCallback(async () => {
+    if (hiddenBusy || !/^\d{4,8}$/.test(hiddenPin)) { setHiddenErr('Enter your PIN'); return; }
+    setHiddenBusy(true); setHiddenErr(null);
+    try {
+      if (await verifyAccountPin(hiddenPin)) { grantChatAccess(chatId); setHiddenOk(true); setHiddenPin(''); }
+      else { setHiddenPin(''); setHiddenErr('Incorrect PIN'); }
+    } catch (e: any) {
+      setHiddenErr(friendlyError(e, 'Could not check the PIN. Try again.'));
+    } finally { setHiddenBusy(false); }
+  }, [hiddenBusy, hiddenPin, chatId]);
 
   const title = useMemo(() => {
     if (!chat) return '…';
@@ -1985,15 +2249,17 @@ export default function ChatScreen() {
   // never qualifies. Returns null if nothing matches or the surfaced
   // candidate has already been dismissed this session.
   const memoryBubble = useMemo(() => {
-    if (!messages.length) return null;
+    if (!renderMessages.length) return null;
     const today = new Date();
     const todayMonth = today.getMonth();
     const todayDate  = today.getDate();
     const todayMs    = today.getTime();
     let pick: { msg: DisplayMessage; yearsAgo: number } | null = null;
-    for (const m of messages) {
+    for (const m of renderMessages) {
       if (!m.createdAt || !m.content || m.deletedAt) continue;
       if (m.type !== 'text') continue;                  // anniversary banner is text-only
+      // Not ciphertext, and not text the bubble itself keeps covered.
+      if (looksEncrypted(m.content) || m.meta?.invisibleInk) continue;
       if (dismissedMemoryIds.has(m.id)) continue;
       const d = new Date(m.createdAt);
       if (Number.isNaN(d.getTime())) continue;
@@ -2004,7 +2270,7 @@ export default function ChatScreen() {
       if (!pick || yearsAgo > pick.yearsAgo) pick = { msg: m, yearsAgo };
     }
     return pick;
-  }, [messages, dismissedMemoryIds]);
+  }, [renderMessages, dismissedMemoryIds]);
 
   const [screenAuthHeader, setScreenAuthHeader] = useState<string | null>(null);
   useEffect(() => {
@@ -2035,7 +2301,7 @@ export default function ChatScreen() {
   }
 
   return (
-    <View style={[S.screen, { paddingBottom: kbHeight }]}>
+    <View style={[S.screen, { paddingBottom: bottomPad }]}>
       {/* Per-chat wallpaper — painted behind the (transparent) message list */}
       {wallpaper && (
         <View style={StyleSheet.absoluteFill} pointerEvents="none">
@@ -2067,10 +2333,10 @@ export default function ChatScreen() {
           <TouchableOpacity activeOpacity={0.6} onPress={openProfile}>
             <Text style={S.title} numberOfLines={1}>{title}</Text>
             {chat && (
-              <Text style={S.sub}>
+              <Text style={S.sub} numberOfLines={1}>
                 {headerSub}
                 <Text style={S.e2eBadge}>  ·  </Text>
-                <Ionicons name="lock-closed" size={11} color="#22C55E" />
+                <Ionicons name="lock-closed" size={11} color={isLightPalette(colors) ? '#15803D' : '#22C55E'} />
                 <Text style={S.e2eBadge}> secured</Text>
               </Text>
             )}
@@ -2159,7 +2425,7 @@ export default function ChatScreen() {
           />
           {searchQ.length > 0 && (
             <Text style={S.inChatSearchCount}>
-              {messages.filter(m => !m.deletedAt && (m.content || '').toLowerCase().includes(searchQ.toLowerCase())).length} matches
+              {renderMessages.filter(m => !m.deletedAt && m.type === 'text' && !looksEncrypted(m.content) && (m.content || '').toLowerCase().includes(searchQ.toLowerCase())).length} matches
             </Text>
           )}
         </View>
@@ -2217,9 +2483,9 @@ export default function ChatScreen() {
           <Ionicons name="navigate" size={20} color={colors.primary} />
           <View style={{ flex: 1 }}>
             <Text style={{ color: colors.primary, fontSize: 13, fontWeight: '700' }}>{membersById.get(liveLoc.userId)?.name || 'Someone'} is sharing live location</Text>
-            <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11, marginTop: 1 }} numberOfLines={1}>{liveLoc.address || `${liveLoc.latitude.toFixed(5)}, ${liveLoc.longitude.toFixed(5)}`} · Navigate</Text>
+            <Text style={{ color: colors.textDim, fontSize: 11, marginTop: 1 }} numberOfLines={1}>{liveLoc.address || `${liveLoc.latitude.toFixed(5)}, ${liveLoc.longitude.toFixed(5)}`} · Navigate</Text>
           </View>
-          <TouchableOpacity onPress={() => setLiveLoc(null)} hitSlop={8}><Text style={{ color: 'rgba(255,255,255,0.5)', fontSize: 16 }}>✕</Text></TouchableOpacity>
+          <TouchableOpacity onPress={() => setLiveLoc(null)} hitSlop={8}><Text style={{ color: colors.textDim, fontSize: 16 }}>✕</Text></TouchableOpacity>
         </TouchableOpacity>
       )}
 
@@ -2255,7 +2521,7 @@ export default function ChatScreen() {
         renderItem={({ item, index }) => {
           // Inverted list: the older message is at index+1. Show a date chip
           // above the first (oldest) message of each calendar day.
-          const older = messages[index + 1];
+          const older = renderMessages[index + 1];
           const showDate = !older || !isSameCalendarDay(item.createdAt, older.createdAt);
           // Group with the older message when it's the same sender, same day, and
           // within 5 minutes (suppresses the repeated sender tag + tightens spacing).
@@ -2323,7 +2589,8 @@ export default function ChatScreen() {
       {/* Scroll-to-bottom FAB with new-message count (WhatsApp-style) */}
       {showScrollDown && (
         <TouchableOpacity
-          style={S.scrollDownBtn}
+          // 240 = the emoji panel, which opens between the list and the composer.
+          style={[S.scrollDownBtn, { bottom: 92 + bottomPad + (emojiOpen && editingId == null && !recording ? 240 : 0) }]}
           activeOpacity={0.85}
           onPress={() => { try { listRef.current?.scrollToOffset({ offset: 0, animated: true }); } catch {}; setNewSinceUp(0); setShowScrollDown(false); atBottomRef.current = true; }}
         >
@@ -2357,7 +2624,7 @@ export default function ChatScreen() {
           <Text style={S.typingTxt}>
             {Array.from(typingUids).map(uid => {
               const m = membersById.get(uid);
-              return m?.name || m?.email || uid.slice(0, 8);
+              return m?.name || m?.email || 'Someone';
             }).join(', ')} {typingUids.size === 1 ? 'is' : 'are'} typing…
           </Text>
         </View>
@@ -2366,7 +2633,7 @@ export default function ChatScreen() {
       {/* Edit-mode banner */}
       {editingId != null && (
         <View style={S.editBar}>
-          <Text style={S.editTxt}>Editing message #{editingId}</Text>
+          <Text style={S.editTxt}>Editing message</Text>
           <TouchableOpacity onPress={onCancelEdit} hitSlop={8}>
             <Text style={S.editCancelTxt}>Cancel</Text>
           </TouchableOpacity>
@@ -2430,6 +2697,8 @@ export default function ChatScreen() {
                   : replyTo.type === 'video' ? 'Video'
                   : replyTo.type === 'file'  ? 'File'
                   : replyTo.type === 'vaultbeam' ? 'File'
+                  : replyTo.type === 'location' ? 'Location'
+                  : looksEncrypted(replyTo.content) ? 'Message'
                   : replyTo.content ?? ''}
               </Text>
             </View>
@@ -2450,7 +2719,7 @@ export default function ChatScreen() {
         <View style={[S.composer, S.recordingComposer]}>
           <View style={S.recordingDot} />
           <Text style={S.recordingTimer}>{formatRecDuration(recElapsedMs)}</Text>
-          <Text style={S.recordingHint}>Slide to cancel · tap send</Text>
+          <Text style={S.recordingHint} numberOfLines={1}>Recording… tap send, or the bin to cancel</Text>
           <TouchableOpacity style={S.recCancelBtn} onPress={cancelRecording} activeOpacity={0.8}>
             <Ionicons name="trash-outline" size={22} color={colors.danger} />
           </TouchableOpacity>
@@ -2725,8 +2994,7 @@ export default function ChatScreen() {
         animationType="slide"
         onRequestClose={() => setPendingItems([])}
       >
-        <KeyboardAvoidingView
-          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        <KeyboardAvoid
           style={{ flex: 1, backgroundColor: '#000' }}
         >
           {(() => {
@@ -2788,7 +3056,7 @@ export default function ChatScreen() {
                   </ScrollView>
                 )}
 
-                <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, paddingBottom: Platform.OS === 'ios' ? 28 : 14, backgroundColor: '#000' }}>
+                <View style={{ flexDirection: 'row', alignItems: 'flex-end', gap: 8, padding: 10, paddingBottom: kbOpenHeight > 0 ? 10 : Math.max(navInset, 14), backgroundColor: '#000' }}>
                   {/* Per-item view-once toggle (WhatsApp "1-in-a-circle") */}
                   <TouchableOpacity
                     onPress={() => updateCurrentItem({ viewOnce: !cur.viewOnce })}
@@ -2823,7 +3091,7 @@ export default function ChatScreen() {
               </>
             );
           })()}
-        </KeyboardAvoidingView>
+        </KeyboardAvoid>
       </Modal>
 
       {/* Forward chat picker */}
@@ -2870,9 +3138,11 @@ export default function ChatScreen() {
                     activeOpacity={0.7}
                   >
                     <Text style={S.forwardRowTxt} numberOfLines={1}>
-                      {item.name || item.id.slice(0, 8)}
+                      {item.type === 'direct'
+                        ? (item.peerName || item.name || 'Direct chat')
+                        : (item.name || 'Group chat')}
                     </Text>
-                    <Text style={S.forwardRowSub}>{item.type}</Text>
+                    <Text style={S.forwardRowSub}>{item.type === 'group' ? 'Group' : 'Chat'}</Text>
                   </TouchableOpacity>
                 )}
               />
@@ -2880,6 +3150,51 @@ export default function ChatScreen() {
           </Pressable>
         </Pressable>
       </Modal>
+
+      {/* Covered until the lock state is known */}
+      {!lockChecked && <View style={S.lockGate} />}
+
+      {/* Covered until we know whether this chat is hidden */}
+      {lockChecked && chatUnknown && (
+        <View style={S.lockGate}>
+          {!chatLoadFailed && <ActivityIndicator color={colors.primary} />}
+          <Text style={S.lockGateSub}>
+            {chatLoadFailed ? "Couldn't open this chat. Check your connection and try again." : 'Opening chat…'}
+          </Text>
+          <TouchableOpacity style={{ marginTop: 20 }} onPress={() => (router.canGoBack() ? router.back() : router.replace('/(tabs)/chats' as any))}>
+            <Text style={S.lockGateBack}>Back to chats</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Hidden chat reached without the Hidden Chats PIN */}
+      {lockChecked && hiddenGate && (
+        <View style={S.lockGate}>
+          <Ionicons name="eye-off" size={56} color={colors.primary} />
+          <Text style={S.lockGateTitle}>Hidden chat</Text>
+          <Text style={S.lockGateSub}>Enter your app PIN to open it</Text>
+          <View style={{ width: '100%', maxWidth: 280, marginTop: 18 }}>
+            <TextInput
+              style={S.lockGateInput}
+              value={hiddenPin}
+              onChangeText={(t) => { setHiddenPin(t.replace(/\D/g, '')); setHiddenErr(null); }}
+              keyboardType="number-pad"
+              secureTextEntry
+              maxLength={8}
+              placeholder="Enter PIN"
+              placeholderTextColor={colors.textFaint}
+              onSubmitEditing={submitHiddenPin}
+            />
+            {!!hiddenErr && <Text style={S.lockGateErr}>{hiddenErr}</Text>}
+            <TouchableOpacity style={[S.lockGateBtn, { marginTop: 12 }]} onPress={submitHiddenPin} disabled={hiddenBusy}>
+              <Text style={S.lockGateBtnTxt}>{hiddenBusy ? 'Checking…' : 'Unlock'}</Text>
+            </TouchableOpacity>
+          </View>
+          <TouchableOpacity style={{ marginTop: 20 }} onPress={() => router.replace('/(tabs)/chats' as any)}>
+            <Text style={S.lockGateBack}>Back to chats</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       {/* Per-chat lock gate — covers the chat until the user authenticates */}
       {!lockOpen && lockInfo && (
@@ -2891,7 +3206,7 @@ export default function ChatScreen() {
           {(lockInfo.lockMethod === 'biometric' || lockInfo.lockMethod === 'both') && (
             <TouchableOpacity
               style={S.lockGateBtn}
-              onPress={async () => { if (await verifyBiometric('Unlock chat')) setLockOpen(true); }}
+              onPress={async () => { if (await verifyBiometric('Unlock chat')) { grantChatAccess(chatId); setLockOpen(true); } }}
             >
               <Ionicons name="finger-print" size={18} color="#fff" />
               <Text style={S.lockGateBtnTxt}>Use biometrics</Text>
@@ -2903,7 +3218,7 @@ export default function ChatScreen() {
               <TextInput
                 style={S.lockGateInput}
                 value={lockPin}
-                onChangeText={(t) => { setLockPin(t); setLockErr(false); }}
+                onChangeText={(t) => { setLockPin(t); setLockErr(null); }}
                 keyboardType="number-pad"
                 secureTextEntry
                 maxLength={8}
@@ -2911,10 +3226,11 @@ export default function ChatScreen() {
                 placeholderTextColor={colors.textFaint}
                 onSubmitEditing={submitLockPin}
               />
-              {lockErr && <Text style={S.lockGateErr}>Incorrect PIN</Text>}
+              {!!lockErr && <Text style={S.lockGateErr}>{lockErr}</Text>}
               <TouchableOpacity style={[S.lockGateBtn, { marginTop: 12 }]} onPress={submitLockPin}>
                 <Text style={S.lockGateBtnTxt}>Unlock</Text>
               </TouchableOpacity>
+              <Text style={[S.lockGateSub, { marginTop: 14 }]}>Forgot it? Remove the lock in Settings, Chat locks.</Text>
             </View>
           )}
 
@@ -3159,7 +3475,7 @@ function PollBubble({
       }
     } catch (e: any) {
       // Rollback — server reject means our optimistic state is wrong.
-      Alert.alert('Vote failed', e?.message ?? 'Try again');
+      Alert.alert('Vote failed', friendlyError(e, 'Try again'));
       onChange?.({ counts, mine, total });
     } finally {
       setPending(null);
@@ -3169,7 +3485,7 @@ function PollBubble({
   return (
     <View style={S.pollWrap}>
       <Text style={[S.pollQuestion, isMine && S.pollQuestionMine]} numberOfLines={3}>
-        {msg.content}
+        {looksEncrypted(msg.content) ? UNDECRYPTED : msg.content}
       </Text>
       {options.map((label, idx) => {
         const c       = counts[String(idx)] || 0;
@@ -3183,7 +3499,7 @@ function PollBubble({
             activeOpacity={0.7}
             disabled={pending != null}
           >
-            <Text style={[S.pollOptionMark, checked && S.pollOptionMarkOn]}>
+            <Text style={[S.pollOptionMark, isMine && S.pollOptionMarkMine, checked && (isMine ? S.pollOptionMarkOnMine : S.pollOptionMarkOn)]}>
               {checked ? (allowMultiple ? '☑' : '◉') : (allowMultiple ? '☐' : '○')}
             </Text>
             <View style={{ flex: 1 }}>
@@ -3269,7 +3585,7 @@ function FileBubble({
         await Sharing.shareAsync(openUri, { mimeType: mime, dialogTitle: filename });
       }
     } catch (e: any) {
-      Alert.alert('Could not open file', e?.message ?? 'Try again');
+      Alert.alert('Could not open file', friendlyError(e, 'Try again'));
     } finally {
       setBusy(false);
     }
@@ -3335,10 +3651,13 @@ function AudioBubble({
   const [playing,  setPlaying]  = useState(false);
   const [position, setPosition] = useState(0);
   const soundRef = useRef<Audio.Sound | null>(null);
+  const loadingRef = useRef(false);   // the first tap is still fetching / loading
+  const goneRef = useRef(false);
 
   // Stop+unload when the bubble unmounts
   useEffect(() => {
     return () => {
+      goneRef.current = true;
       const s = soundRef.current;
       soundRef.current = null;
       if (s) { s.stopAsync().catch(() => {}); s.unloadAsync().catch(() => {}); }
@@ -3346,6 +3665,7 @@ function AudioBubble({
   }, []);
 
   const togglePlay = useCallback(async () => {
+    let loadingHere = false;   // only the tap that started the load may end it
     try {
       if (playing) {
         await soundRef.current?.pauseAsync();
@@ -3353,11 +3673,24 @@ function AudioBubble({
         return;
       }
       if (!soundRef.current) {
+        // A second tap while the first is still downloading or loading started
+        // a second player: both played, and only one could ever be stopped.
+        if (loadingRef.current) return;
+        loadingRef.current = true;
+        loadingHere = true;
         // Play from the PERSISTENT local copy (download once). Survives "Clear
         // cache" and the server's post-delivery purge. Encrypted notes already
         // arrive as a local decrypted file via resolvedUri.
         let src: { uri: string } | null = resolvedUri ? { uri: resolvedUri.uri } : null;
-        if (!src) { try { src = { uri: await getMedia(attachmentId, { kind: 'voice', isMine, mime, encrypted }) }; } catch { return; } }
+        if (!src) {
+          try { src = { uri: await getMedia(attachmentId, { kind: 'voice', isMine, mime, encrypted }) }; }
+          catch (e: any) {
+            Alert.alert("Can't play this voice message", e?.code === 'MEDIA_KEY_MISSING'
+              ? "It can't be decrypted on this device."
+              : friendlyError(e, "Couldn't download it. Check your connection and try again."));
+            return;
+          }
+        }
         const { sound } = await Audio.Sound.createAsync(
           src,
           { shouldPlay: true, progressUpdateIntervalMillis: 150 },
@@ -3367,10 +3700,14 @@ function AudioBubble({
             if (status.didJustFinish) {
               setPlaying(false);
               setPosition(0);
-              soundRef.current?.setPositionAsync(0).catch(() => {});
+              // stopAsync = rewind AND clear shouldPlay. Rewinding alone left
+              // shouldPlay set, so on Android the note started again and looped.
+              soundRef.current?.stopAsync().catch(() => {});
             }
           },
         );
+        // Scrolled away (or the chat was closed) while it was loading.
+        if (goneRef.current) { sound.unloadAsync().catch(() => {}); return; }
         soundRef.current = sound;
         setPlaying(true);
       } else {
@@ -3378,7 +3715,9 @@ function AudioBubble({
         setPlaying(true);
       }
     } catch (e: any) {
-      Alert.alert('Playback failed', e?.message ?? 'Try again');
+      Alert.alert('Playback failed', friendlyError(e, 'Try again'));
+    } finally {
+      if (loadingHere) loadingRef.current = false;
     }
   }, [attachmentId, authHeader, resolvedUri, playing, isMine, mime, encrypted]);
 
@@ -3779,11 +4118,13 @@ function MessageBubble({
     if (!looksEncrypted(msg.content)) { setPlain(msg.content ?? ''); return; }
     let cancel = false;
     (async () => {
-      const text = await decryptFromChat(chatId, msg.senderId, msg.content, msg.id);
-      if (!cancel) setPlain(text);
+      const text = await decryptFromChat(chatId, msg.senderId, msg.content, msg.id, msg.editedAt);
+      // decryptFromChat hands an envelope it does not recognise straight back;
+      // that is ciphertext, not something to print in the bubble.
+      if (!cancel) setPlain(looksEncrypted(text) ? UNDECRYPTED : text);
     })();
     return () => { cancel = true; };
-  }, [msg.content, msg.senderId, chatId]);
+  }, [msg.content, msg.senderId, msg.id, msg.editedAt, chatId]);
 
   // A live-location message carries the per-session key (content.lk) E2E. Stash
   // it so the socket relay's opaque blobs from this sender can be decrypted.
@@ -3822,6 +4163,7 @@ function MessageBubble({
   // file:// URI to render. Plaintext media is untouched — the bubbles render the
   // auth-gated /uploads URL directly, exactly as before.
   const [mediaSrc, setMediaSrc] = useState<{ uri: string; headers?: Record<string, string> } | null>(null);
+  const [revokedNow, setRevokedNow] = useState(false);
   const isEncMedia = !!msg.meta?.encrypted && !!msg.meta?.attachmentId &&
     (msg.type === 'image' || msg.type === 'video' || msg.type === 'audio' || msg.type === 'file');
   useEffect(() => {
@@ -3830,12 +4172,22 @@ function MessageBubble({
     (async () => {
       try {
         if (plain) await parseMediaContent(msg.meta.attachmentId, plain); // stash key
+        // Someone else's view-once is decrypted by the viewer, into a file it
+        // deletes on close. Decrypting it here put a readable copy in the cache
+        // before the one allowed view — and left it there afterwards.
+        if (msg.meta?.viewOnce && !isMine) { if (!cancel) setMediaSrc(null); return; }
         const r = await getDecryptedAttachmentUri(msg.meta.attachmentId);  // download + decrypt
         if (!cancel) setMediaSrc(r);
-      } catch { if (!cancel) setMediaSrc(null); }
+      } catch (e: any) {
+        if (cancel) return;
+        setMediaSrc(null);
+        // The sender revoked it while this device was offline: the download
+        // path has just wiped the key and any copies — show the tombstone.
+        if (e?.revoked) setRevokedNow(true);
+      }
     })();
     return () => { cancel = true; };
-  }, [isEncMedia, plain, msg.meta?.attachmentId]);
+  }, [isEncMedia, plain, msg.meta?.attachmentId, msg.meta?.viewOnce, isMine]);
 
   // NOTE: the deleted-message early return lives BELOW all hooks (after
   // handleRevealViewOnce) — an early return up here renders fewer hooks when a
@@ -3863,6 +4215,9 @@ function MessageBubble({
     if (viewOnce) {
       params.viewOnce = '1';        // viewer loads to cache + marks viewed after load
       params.chatId = chatId;       // so the protected viewer can alert the sender on capture
+      params.msgId = String(msg.id);   // the viewer records the view, once the media is on screen
+    } else if (msg.meta?.viewOnce) {
+      params.noExport = '1';        // sender's own view-once: viewable, but no Share/Save buttons
     }
     if (msg.meta?.gifUrl) {
       params.mediaUrl = String(msg.meta.gifUrl);                 // external GIF — no auth
@@ -3877,8 +4232,8 @@ function MessageBubble({
       params.mime = String(msg.meta?.mime || '');
     } else { openingRef.current = false; return; }
     bubbleRouter.push({ pathname: '/media-viewer' as any, params });
-  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
-  const isSticker = msg.type === 'sticker' && !!msg.content;
+  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, msg.meta?.viewOnce, msg.meta?.mime, msg.id, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
+  const isSticker = msg.type === 'sticker' && !!msg.content && !!plain && plain !== UNDECRYPTED;
   const isPoll  = msg.type === 'poll' && Array.isArray(msg.meta?.options);
   const isLocation = msg.type === 'location';
 
@@ -3895,6 +4250,7 @@ function MessageBubble({
   useEffect(() => {
     if (isViewOnceMedia && !isMine) {
       isViewedOnce(String(msg.id)).then(v => { if (v) setTombstoned(true); });
+      return onViewedOnce((id) => { if (id === String(msg.id)) setTombstoned(true); });
     }
   }, [isViewOnceMedia, isMine, msg.id]);
   // ── Revoked gate (VaultView) ─────────────────────────────
@@ -3903,18 +4259,26 @@ function MessageBubble({
   // (recipient) or optimistically by the Revoke action (sender); the local
   // store is the durable record so it survives a restart with no round-trip.
   const attId = msg.meta?.attachmentId ? String(msg.meta.attachmentId) : '';
-  const isRevokedMedia = !!msg.meta?.revoked || (!!attId && isRevokedSync(attId));
+  const isRevokedMedia = !!msg.meta?.revoked || revokedNow || (!!attId && isRevokedSync(attId));
 
-  const handleRevealViewOnce = useCallback(() => {
+  const handleRevealViewOnce = useCallback(async () => {
     if (tombstoned || isRevokedMedia) return;
-    markViewedOnce(String(msg.id));   // persist locally so it never re-appears
-    setTombstoned(true);              // bubble becomes "viewed" immediately
+    if (isEncMedia) {
+      // The viewer decrypts with the key carried in the message. If the message
+      // has not decrypted here yet there is no key — opening now would spend
+      // the one view on a file that cannot be shown.
+      if (!plain || plain === UNDECRYPTED || looksEncrypted(plain)) {
+        Alert.alert("Can't open this yet", "This message hasn't finished decrypting on this device. Try again in a moment.");
+        return;
+      }
+      await parseMediaContent(attId, plain).catch(() => {});
+    }
     // Open full-screen as view-once: the viewer downloads to CACHE (never the
-    // browsable folder) and marks the server "viewed" only AFTER the media has
-    // loaded — otherwise the POST /viewed races the GET and the GET 410s
-    // ("Failed to load media").
+    // browsable folder) and marks it viewed — here and on the server — only once
+    // the media is on screen. Marking it here, before opening, used up the one
+    // view when the download failed or a screen recording was running.
     openFullScreen(isVideo ? 'video' : 'image', true);
-  }, [tombstoned, isRevokedMedia, msg.id, isVideo, openFullScreen]);
+  }, [tombstoned, isRevokedMedia, isEncMedia, plain, attId, msg.id, isVideo, openFullScreen]);
 
   // Deleted tombstone — safe here: every hook above has already run this render.
   if (msg.deletedAt) {
@@ -3968,21 +4332,22 @@ function MessageBubble({
             activeOpacity={0.6}
             onPress={() => { const t = replyTarget?.id ?? msg.replyToId; if (t && t > 0) onJumpTo?.(t); }}
           >
-            <View style={S.replyPreviewLine} />
+            <View style={[S.replyPreviewLine, isMine && S.replyPreviewLineMine]} />
             <View style={{ flex: 1 }}>
-              <Text style={S.replyPreviewWho} numberOfLines={1}>
+              <Text style={[S.replyPreviewWho, isMine && S.replyPreviewWhoMine]} numberOfLines={1}>
                 {replyTarget
                   ? (replyTarget.senderId === meId ? 'You' : (replyTargetMember?.name || replyTargetMember?.email || 'Unknown'))
                   : 'Replied message'}
               </Text>
-              <Text style={S.replyPreviewBody} numberOfLines={1}>
+              <Text style={[S.replyPreviewBody, isMine && S.replyPreviewBodyMine]} numberOfLines={1}>
                 {!replyTarget ? 'Tap to view'
                   : replyTarget.type === 'image' ? '📷 Photo'
                   : replyTarget.type === 'audio' ? '🎙️ Voice message'
                   : replyTarget.type === 'video' ? '🎥 Video'
                   : replyTarget.type === 'file'  ? '📎 File'
                   : replyTarget.type === 'vaultbeam' ? '📦 File'
-                  : (replyPlain || '…')}
+                  : replyTarget.type === 'location' ? '📍 Location'
+                  : (replyPlain && !looksEncrypted(replyPlain) ? replyPlain : '…')}
               </Text>
             </View>
           </TouchableOpacity>
@@ -4065,10 +4430,29 @@ function MessageBubble({
             thumb={typeof msg.meta?.thumb === 'string' ? msg.meta.thumb : undefined}
             encrypted={isEncMedia}
           />
+        ) : (msg.type === 'audio' || msg.type === 'file') ? (
+          // No attachment id yet: the sender's own voice note / file is still
+          // uploading. This used to fall through to the text branch and paint
+          // an empty bubble.
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 170 }}>
+            <Ionicons
+              name={msg.type === 'audio' ? 'mic' : 'document-text'}
+              size={22}
+              color={isMine ? colors.bubbleOutText : colors.textDim}
+            />
+            <View style={{ flexShrink: 1 }}>
+              <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontWeight: '600' }]} numberOfLines={1}>
+                {msg.type === 'audio' ? 'Voice message' : String(msg.meta?.filename || 'File')}
+              </Text>
+              <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontSize: 12, opacity: 0.8 }]}>
+                {!isMine ? 'Unavailable' : msg._state === 'failed' ? 'Not sent' : 'Uploading…'}
+              </Text>
+            </View>
+          </View>
         ) : isVaultbeam ? (
           <VaultBeamBubble msg={msg} isMine={isMine} plain={plain} />
         ) : isSticker ? (
-          <Text style={S.stickerEmoji}>{msg.content}</Text>
+          <Text style={S.stickerEmoji}>{plain}</Text>
         ) : isPoll ? (
           <PollBubble
             chatId={chatId}
@@ -4088,8 +4472,8 @@ function MessageBubble({
               onPress={() => { if (ok) navigateTo(L.lat, L.lng, L.address || 'Shared location'); }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 190 }}>
-                <View style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: 'rgba(157,111,208,0.18)', alignItems: 'center', justifyContent: 'center' }}>
-                  <Ionicons name={L?.live ? 'navigate' : 'location'} size={22} color="#9D6FD0" />
+                <View style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: isMine ? 'rgba(255,255,255,0.22)' : 'rgba(157,111,208,0.18)', alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name={L?.live ? 'navigate' : 'location'} size={22} color={isMine ? '#FFFFFF' : '#9D6FD0'} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontWeight: '700' }]}>
@@ -4100,7 +4484,7 @@ function MessageBubble({
                       {L.address}
                     </Text>
                   )}
-                  {ok && <Text style={{ color: '#9D6FD0', fontSize: 12, fontWeight: '700', marginTop: 2 }}>Open in Maps ›</Text>}
+                  {ok && <Text style={{ color: isMine ? '#FFFFFF' : '#9D6FD0', fontSize: 12, fontWeight: '700', marginTop: 2 }}>Open in Maps ›</Text>}
                 </View>
               </View>
             </TouchableOpacity>
@@ -4171,7 +4555,13 @@ function MessageBubble({
             <Ionicons
               name={tickState === 'pending' ? 'time-outline' : tickState === 'sent' ? 'checkmark' : 'checkmark-done'}
               size={14}
-              color={tickState === 'read' ? '#4A9FFF' : colors.textDim}
+              color={
+                // Text bubbles are accent-coloured: blue-on-purple and grey-on-purple
+                // ticks were all but invisible. Media bubbles keep the usual colours.
+                isMine && !(isImage || isVideo || isGif)
+                  ? (tickState === 'read' ? '#8FF0FF' : colors.bubbleMetaOut)
+                  : (tickState === 'read' ? '#4A9FFF' : colors.textDim)
+              }
               style={{ marginLeft: 3 }}
             />
           )}
@@ -4198,7 +4588,10 @@ function MessageBubble({
   );
 }
 
-const makeStyles = (c: Palette) => StyleSheet.create({
+// Pale yellow / lavender / neon green labels only read on dark surfaces; on a
+// light theme they are swapped for darker tones of the same hue.
+const isLightPalette = (c: Palette) => c.bg === AuroraLight.bg;
+const makeStyles = (c: Palette, warn = isLightPalette(c) ? '#B45309' : '#FCD34D', lav = isLightPalette(c) ? '#6D3FA8' : '#C4B5FD', ok = isLightPalette(c) ? '#15803D' : '#22C55E') => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.chatBg },
   lockGate:      { ...StyleSheet.absoluteFillObject, backgroundColor: c.bg, alignItems: 'center', justifyContent: 'center', padding: 32, zIndex: 50 },
   lockGateTitle: { color: c.text, fontSize: 20, fontWeight: '800', marginTop: 16 },
@@ -4210,10 +4603,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   lockGateBack:  { color: c.textDim, fontSize: 14, fontWeight: '600' },
   center:        { justifyContent: 'center', alignItems: 'center' },
 
-  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border, gap: 8, backgroundColor: c.bg },
-  headerIconBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
+  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border, gap: 3, backgroundColor: c.bg },
+  headerIconBtn: { width: 36, height: 40, alignItems: 'center', justifyContent: 'center' },
   headerIcon:    { fontSize: 20 },
-  headerAvatarWrap:  { width: 36, height: 36 },
+  headerAvatarWrap:  { width: 40, height: 40, marginRight: 6, marginLeft: 2 },
   // Scroll-to-bottom FAB
   scrollDownBtn:     { position: 'absolute', right: 14, bottom: 92, width: 44, height: 44, borderRadius: 22, backgroundColor: c.surfaceSolid, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border, alignItems: 'center', justifyContent: 'center', ...ELEVATION.md, shadowColor: '#000' },
   scrollDownBadge:   { position: 'absolute', top: -5, right: -5, minWidth: 20, height: 20, borderRadius: 10, backgroundColor: c.primary, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 5, borderWidth: 2, borderColor: c.bg },
@@ -4253,7 +4646,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backTxt:       { color: c.text, fontSize: 24 },
   title:         { color: c.text, fontSize: 18, fontWeight: '700' },
   sub:           { color: c.textDim, fontSize: 12 },
-  e2eBadge:      { color: '#22C55E', fontSize: 11, fontWeight: '600' },
+  e2eBadge:      { color: ok, fontSize: 11, fontWeight: '600' },
 
   errorBar:      { backgroundColor: 'rgba(239,68,68,0.12)', borderColor: 'rgba(239,68,68,0.4)', borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 10, borderRadius: 10 },
   errorTxt:      { color: c.danger, fontSize: 12 },
@@ -4262,10 +4655,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   // from screenshot/error banners (purple) so the user reads it as a
   // "nostalgia" moment rather than an alert.
   memoryBubble:        { backgroundColor: 'rgba(180,160,255,0.10)', borderColor: 'rgba(180,160,255,0.35)', borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 12, borderRadius: 10 },
-  memoryBubbleTitle:   { color: '#C4B5FD', fontSize: 12, fontWeight: '700' },
+  memoryBubbleTitle:   { color: lav, fontSize: 12, fontWeight: '700' },
   memoryBubbleBody:    { color: c.text, fontSize: 13, marginTop: 4, fontStyle: 'italic' },
   memoryBubbleDismiss: { color: c.textDim, fontSize: 10, marginTop: 6 },
-  screenshotBannerTxt: { color: '#FCD34D', fontSize: 12, fontWeight: '600' },
+  screenshotBannerTxt: { color: warn, fontSize: 12, fontWeight: '600' },
 
   mentionBar:    { backgroundColor: c.surfaceSolid, borderTopWidth: 1, borderTopColor: c.border, maxHeight: 220 },
   mentionRow:    { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingVertical: 8 },
@@ -4302,7 +4695,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   bubbleTxt:     { color: c.bubbleInText, fontSize: 15, lineHeight: 20 },
   bubbleTxtMine: { color: c.bubbleOutText },
   bubbleMeta:    { color: c.bubbleMetaOut, fontSize: 10, alignSelf: 'flex-end', marginTop: 2 },
-  ttlBadge:      { color: '#FCD34D', fontSize: 10, fontWeight: '700' },
+  ttlBadge:      { fontSize: 10, fontWeight: '700' },
   tick:          { color: c.bubbleMetaOut, fontSize: 11, fontWeight: '700' },
   tickRead:      { color: c.tickRead,      fontSize: 11, fontWeight: '700' },
 
@@ -4312,15 +4705,15 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   editBar:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(108,99,255,0.12)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.border },
   // Vanish-Mode banner above the composer when chat.vanishMode is ON.
   vanishBar:     { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(252,211,77,0.10)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(252,211,77,0.40)' },
-  vanishBarTxt:  { color: '#FCD34D', fontSize: 12, fontWeight: '600' },
+  vanishBarTxt:  { color: warn, fontSize: 12, fontWeight: '600' },
   // 💨 badge inside the bubble meta line for messages stamped vanish_after_read.
-  vanishBadge:   { color: '#FCD34D', fontSize: 10, fontWeight: '700' },
+  vanishBadge:   { fontSize: 10, fontWeight: '700' },
   // Invisible Ink obscured text: bullets render slightly tighter and a
   // touch dimmer than normal text so the bubble visibly reads as "covered".
   invisibleInk:  { letterSpacing: 1, opacity: 0.75 },
   // Composer banner when Invisible Ink is armed (matches vanishBar shape).
   inkBar:        { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(180,160,255,0.12)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(180,160,255,0.45)' },
-  inkBarTxt:     { color: '#C4B5FD', fontSize: 12, fontWeight: '600' },
+  inkBarTxt:     { color: lav, fontSize: 12, fontWeight: '600' },
   editTxt:       { color: c.primary, fontSize: 12, fontWeight: '600' },
   editCancelTxt: { color: c.textDim, fontSize: 12 },
 
@@ -4401,6 +4794,9 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   pollOptionRow:          { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 },
   pollOptionMark:         { color: c.textDim, fontSize: 16, width: 18, textAlign: 'center' },
   pollOptionMarkOn:       { color: c.primary },
+  // On the sender's own (accent-coloured) bubble the accent tick was invisible.
+  pollOptionMarkMine:     { color: c.bubbleMetaOut },
+  pollOptionMarkOnMine:   { color: c.bubbleOutText },
   pollOptionLine:         { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
   pollOptionLabel:        { color: c.text, fontSize: 13, flex: 1 },
   pollOptionLabelMine:    { color: c.bubbleOutText },
@@ -4411,7 +4807,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   pollBarFillMine:        { backgroundColor: c.bubbleOutText },
   pollFooter:             { color: c.textDim, fontSize: 11, marginTop: 6 },
   pollFooterMine:         { color: c.bubbleMetaOut },
-  attachedImage: { width: 220, height: 220, borderRadius: 8, backgroundColor: '#0F1217' },
+  attachedImage: { width: 220, height: 220, borderRadius: 8, backgroundColor: c.surfaceSolid },
   dlOverlay:     { ...StyleSheet.absoluteFillObject, alignItems: 'center', justifyContent: 'center', gap: 4, backgroundColor: 'rgba(0,0,0,0.25)' },
   dlOverlayTxt:  { color: '#fff', fontSize: 12, fontWeight: '700' },
   imageError:    { width: 180, padding: 16, alignItems: 'center', gap: 4 },
@@ -4422,7 +4818,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   videoWrap:     { width: 240, height: 240, borderRadius: 8, overflow: 'hidden', backgroundColor: '#000', position: 'relative' },
   videoView:     { width: '100%', height: '100%' },
   videoDuration: { position: 'absolute', right: 8, bottom: 8, color: '#fff', fontSize: 11, fontWeight: '700', backgroundColor: 'rgba(0,0,0,0.55)', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, overflow: 'hidden' },
-  videoLoading:  { width: 240, height: 240, borderRadius: 8, backgroundColor: '#0F1217', alignItems: 'center', justifyContent: 'center' },
+  videoLoading:  { width: 240, height: 240, borderRadius: 8, backgroundColor: c.surfaceSolid, alignItems: 'center', justifyContent: 'center' },
   videoPlaceholder: { alignItems: 'center', justifyContent: 'center', backgroundColor: '#10141B' },
   // Round "video note" (Telegram/WhatsApp style) — distinct from a rectangular video.
   videoNoteWrap: { width: 200, height: 200, borderRadius: 100, overflow: 'hidden', backgroundColor: '#000', position: 'relative', alignSelf: 'center', borderWidth: 2, borderColor: 'rgba(255,255,255,0.18)' },
@@ -4437,7 +4833,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   viewOnceShieldIcon:    { fontSize: 28 },
   viewOnceShieldTxt:     { color: c.text, fontSize: 14, fontWeight: '700' },
   viewOnceShieldHint:    { color: c.textDim, fontSize: 11, textAlign: 'center' },
-  viewOnceTombstone:     { width: 220, padding: 16, borderRadius: 12, alignItems: 'center', backgroundColor: '#0F1217', borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
+  viewOnceTombstone:     { width: 220, padding: 16, borderRadius: 12, alignItems: 'center', backgroundColor: c.surfaceSolid, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   viewOnceTombstoneTxt:  { color: c.textDim, fontSize: 12, fontStyle: 'italic' },
 
   // Day 9 — file bubble (documents)
@@ -4470,6 +4866,10 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   replyPreviewLine:    { width: 2, backgroundColor: c.primary, borderRadius: 1 },
   replyPreviewWho:     { color: c.primary, fontSize: 11, fontWeight: '700' },
   replyPreviewBody:    { color: c.bubbleInText, fontSize: 12 },
+  // In the sender's own bubble the quote sits on the accent colour.
+  replyPreviewLineMine: { backgroundColor: c.bubbleOutText },
+  replyPreviewWhoMine:  { color: c.bubbleOutText },
+  replyPreviewBodyMine: { color: c.bubbleMetaOut },
 
   // Day 8 — "↪ Forwarded" tag at top of bubble
   forwardedTag:        { color: c.textDim, fontSize: 11, fontStyle: 'italic', marginBottom: 2 },
@@ -4478,7 +4878,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   reactionRow:         { flexDirection: 'row', flexWrap: 'wrap', gap: 4, marginTop: -6, marginBottom: 6, paddingHorizontal: 4 },
   reactionRowMine:     { justifyContent: 'flex-end' },
   reactionRowTheirs:   { justifyContent: 'flex-start' },
-  reactionChip:        { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12, backgroundColor: '#1F2937', borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
+  reactionChip:        { flexDirection: 'row', alignItems: 'center', gap: 3, paddingHorizontal: 8, paddingVertical: 3, borderRadius: 12, backgroundColor: c.card, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   reactionChipMine:    { backgroundColor: 'rgba(108,99,255,0.25)', borderColor: c.primary },
   reactionChipEmoji:   { fontSize: 14 },
   reactionChipCount:   { color: c.textDim, fontSize: 11, fontWeight: '600' },
@@ -4486,12 +4886,12 @@ const makeStyles = (c: Palette) => StyleSheet.create({
 
   // Day 8 — quick-react picker
   modalBackdrop:       { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'center', alignItems: 'center', padding: 20 },
-  reactSheet:          { flexDirection: 'row', gap: 4, padding: 8, backgroundColor: '#1F2937', borderRadius: 32 },
+  reactSheet:          { flexDirection: 'row', gap: 4, padding: 8, backgroundColor: c.card, borderRadius: 32, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   reactSheetBtn:       { width: 48, height: 48, borderRadius: 24, alignItems: 'center', justifyContent: 'center' },
   reactSheetEmoji:     { fontSize: 26 },
 
   // Day 8 — forward chat picker
-  forwardSheet:        { width: '100%', maxHeight: '70%', backgroundColor: '#0F1217', borderRadius: 16, padding: 16, gap: 8 },
+  forwardSheet:        { width: '100%', maxHeight: '70%', backgroundColor: c.surfaceSolid, borderRadius: 16, padding: 16, gap: 8, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   forwardTitle:        { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 8 },
   forwardPreview:      { flexDirection: 'row', gap: 8, backgroundColor: c.card, borderRadius: 10, padding: 10, marginBottom: 8 },
   forwardPreviewWho:   { color: c.primary, fontSize: 13, fontWeight: '700' },

@@ -348,11 +348,13 @@ func userReportsPost(w http.ResponseWriter, r *http.Request) {
 
 var userExpoHTTP = &http.Client{Timeout: 15 * time.Second}
 
-func userExpoPostBatch(chunk []map[string]any) []map[string]any {
+var userExpoPushURL = "https://exp.host/--/api/v2/push/send" // var: tests point it at a stub
+
+func userExpoPostBatch(ctx context.Context, chunk []map[string]any) []map[string]any {
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
 		body, _ := json.Marshal(chunk)
-		req, err := http.NewRequest("POST", "https://exp.host/--/api/v2/push/send", strings.NewReader(string(body)))
+		req, err := http.NewRequestWithContext(ctx, "POST", userExpoPushURL, strings.NewReader(string(body)))
 		if err != nil {
 			return nil
 		}
@@ -380,6 +382,9 @@ func userExpoPostBatch(chunk []map[string]any) []map[string]any {
 				return out.Data
 			}
 		}
+		if ctx.Err() != nil {
+			break
+		}
 		if attempt < 3 {
 			time.Sleep(time.Duration(300*attempt) * time.Millisecond)
 		}
@@ -389,8 +394,11 @@ func userExpoPostBatch(chunk []map[string]any) []map[string]any {
 }
 
 // userSendExpoPush ports push.js sendPushToTokens (batching, retries, dead-
-// token pruning). Errors never propagate — SOS logs and continues like Node.
-func userSendExpoPush(ctx context.Context, tokens []string, title, body string, data map[string]any) {
+// token pruning). Errors never propagate — SOS logs and continues like Node —
+// but the tokens the push service accepted are returned, so the caller can say
+// who was really reached.
+func userSendExpoPush(ctx context.Context, tokens []string, title, body, channelID string, data map[string]any) map[string]bool {
+	accepted := map[string]bool{}
 	valid := []string{}
 	for _, t := range tokens {
 		if strings.HasPrefix(t, "Expo") {
@@ -398,7 +406,7 @@ func userSendExpoPush(ctx context.Context, tokens []string, title, body string, 
 		}
 	}
 	if len(valid) == 0 {
-		return
+		return accepted
 	}
 	dead := []string{}
 	for i := 0; i < len(valid); i += 100 {
@@ -407,16 +415,20 @@ func userSendExpoPush(ctx context.Context, tokens []string, title, body string, 
 		for _, tk := range slice {
 			chunk = append(chunk, map[string]any{
 				"to": tk, "sound": "default", "title": title, "body": body,
-				"data": data, "priority": "high", "channelId": "default",
+				"data": data, "priority": "high", "channelId": channelID,
 				"_displayInForeground": true,
 			})
 		}
-		tickets := userExpoPostBatch(chunk)
+		tickets := userExpoPostBatch(ctx, chunk)
 		for idx, t := range tickets {
 			if idx >= len(slice) || t == nil {
 				continue
 			}
-			if s, _ := t["status"].(string); s == "error" {
+			s, _ := t["status"].(string)
+			if s == "ok" {
+				accepted[slice[idx]] = true
+			}
+			if s == "error" {
 				if d, _ := t["details"].(map[string]any); d != nil {
 					if e, _ := d["error"].(string); e == "DeviceNotRegistered" {
 						dead = append(dead, slice[idx])
@@ -431,6 +443,7 @@ func userSendExpoPush(ctx context.Context, tokens []string, title, body string, 
 			log.Printf("[push] prune dead tokens: %v", err)
 		}
 	}
+	return accepted
 }
 
 // userJSFloat renders a float64 like JS template-literal number coercion for
@@ -446,6 +459,8 @@ func userSosPost(w http.ResponseWriter, r *http.Request) {
 		Latitude   any `json:"latitude"`
 		Longitude  any `json:"longitude"`
 		ContactIds any `json:"contactIds"`
+		// How old the position is. A last known one must not read as current.
+		LocationAgeSec any `json:"locationAgeSec"`
 	}
 	_ = httpx.Body(r, &b)
 	test := authTruthy(b.Test)
@@ -509,24 +524,30 @@ func userSosPost(w http.ResponseWriter, r *http.Request) {
 		myName = *namePtr
 	}
 
+	// The number of people a push was accepted for. It was the number of trusted
+	// contacts, so someone whose contacts had no device registered was told
+	// their alert had reached them.
 	notified := 0
 	if len(recipients) > 0 {
 		tokRows, err := db.Pool.Query(ctx,
-			`SELECT push_token FROM devices WHERE user_id = ANY($1::uuid[])`, recipients)
+			`SELECT user_id, push_token FROM devices WHERE user_id = ANY($1::uuid[])`, recipients)
 		if err != nil {
 			httpx.Err(w, 500, "Failed to send SOS")
 			return
 		}
 		tokens := []string{}
+		ownerOf := map[string]string{}
 		for tokRows.Next() {
+			var uid string
 			var t *string
-			if err := tokRows.Scan(&t); err != nil {
+			if err := tokRows.Scan(&uid, &t); err != nil {
 				tokRows.Close()
 				httpx.Err(w, 500, "Failed to send SOS")
 				return
 			}
 			if t != nil && *t != "" {
 				tokens = append(tokens, *t)
+				ownerOf[*t] = uid
 			}
 		}
 		tokRows.Close()
@@ -534,6 +555,9 @@ func userSosPost(w http.ResponseWriter, r *http.Request) {
 			mapURL := ""
 			if lat != nil && lng != nil {
 				mapURL = " https://maps.google.com/?q=" + userJSFloat(*lat) + "," + userJSFloat(*lng)
+				if age, ok := b.LocationAgeSec.(float64); ok && age >= 120 {
+					mapURL += fmt.Sprintf(" (where they were %d min ago)", int(age/60))
+				}
 			}
 			title := "🚨 EMERGENCY SOS"
 			verb := "needs help"
@@ -548,12 +572,20 @@ func userSosPost(w http.ResponseWriter, r *http.Request) {
 			if lng != nil {
 				lngV = *lng
 			}
-			userSendExpoPush(ctx, tokens, title,
-				fmt.Sprintf("%s %s.%s", myName, verb, mapURL),
+			// Bounded: the app gives up on this request after 20 s and would then
+			// tell the sender that nobody was alerted.
+			pushCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+			accepted := userSendExpoPush(pushCtx, tokens, title,
+				fmt.Sprintf("%s %s.%s", myName, verb, mapURL), "sos",
 				map[string]any{"type": "sos", "test": test, "fromUserId": user.ID,
 					"latitude": latV, "longitude": lngV})
+			cancel()
+			reached := map[string]bool{}
+			for t := range accepted {
+				reached[ownerOf[t]] = true
+			}
+			notified = len(reached)
 		}
-		notified = len(recipients)
 	}
 
 	sosType := "emergency"
@@ -572,6 +604,7 @@ func userSosPost(w http.ResponseWriter, r *http.Request) {
 	}
 	httpx.JSON(w, 200, map[string]any{
 		"contactsNotified": notified,
+		"contactsTotal":    len(recipients),
 		"id":               strconv.FormatInt(id, 10),
 		"createdAt":        httpx.JSTime(createdAt),
 	})
@@ -1117,8 +1150,19 @@ func userPinVerify(w http.ResponseWriter, r *http.Request) {
 		httpx.JSON(w, 200, map[string]any{"ok": false})
 		return
 	}
+	// Same limit as signing in: this check accepts the account's MPIN too, so
+	// without one it was a way to try all of them from an unlocked phone.
+	attempt, locked, wait, err := authBeginGuess(ctx, user.ID, authClientIP(r), "pin")
+	if err != nil {
+		httpx.Err(w, 500, "PIN verification failed")
+		return
+	}
+	if locked {
+		httpx.Err(w, http.StatusTooManyRequests, authLockedMsg(wait), map[string]any{"retryAfter": wait})
+		return
+	}
 	var pinHash, mpinHash *string
-	err := db.Pool.QueryRow(ctx,
+	err = db.Pool.QueryRow(ctx,
 		`SELECT pin_hash, mpin_hash FROM users WHERE id = $1 AND is_deleted = FALSE LIMIT 1`,
 		user.ID).Scan(&pinHash, &mpinHash)
 	if err != nil {
@@ -1135,6 +1179,9 @@ func userPinVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok && mpinHash != nil && *mpinHash != "" {
 		ok = vault.VerifySecret(pin, *mpinHash)
+	}
+	if ok {
+		authGuessOK(ctx, attempt)
 	}
 	httpx.JSON(w, 200, map[string]any{"ok": ok})
 }
@@ -2094,6 +2141,18 @@ func userScheduledPost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// As in chats_helpers: exec mode has no encoding for map[string]any, so
+	// meta goes as JSON text and Postgres casts it.
+	var metaParam any
+	if meta != nil {
+		j, err := json.Marshal(meta)
+		if err != nil {
+			httpx.Err(w, 400, "invalid meta")
+			return
+		}
+		metaParam = string(j)
+	}
+
 	var id int64
 	var retChatID, retType string
 	var retContent *string
@@ -2104,7 +2163,7 @@ func userScheduledPost(w http.ResponseWriter, r *http.Request) {
 		`INSERT INTO scheduled_messages (user_id, chat_id, type, content, meta, reply_to_id, send_at)
 	     VALUES ($1, $2, $3, $4, $5, $6, $7)
 	     RETURNING id, chat_id, type, content, meta, reply_to_id, send_at, created_at`,
-		user.ID, chatID, msgType, content, meta, replyTo,
+		user.ID, chatID, msgType, content, metaParam, replyTo,
 		sendAt.UTC().Format("2006-01-02T15:04:05.000Z")).
 		Scan(&id, &retChatID, &retType, &retContent, &retMeta, &retReplyTo, &retSendAt, &retCreatedAt)
 	if err != nil {

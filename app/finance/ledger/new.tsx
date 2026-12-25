@@ -1,18 +1,21 @@
 // app/finance/ledger/new.tsx — Add a Lend / Borrow ledger entry.
 
-import React, { useState } from 'react';
-import { View, ScrollView, StyleSheet, Alert, KeyboardAvoidingView, Platform } from 'react-native';
+import React, { useRef, useState } from 'react';
+import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
-import { FIN } from '../../../constants/financeTheme';
-import { FinHeader, Label, Field, Segment, Radio, Btn, DateField } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertLedger } from '../../../db/ledger';
+import { startOfDay } from '../../../components/finance/calc';
 import type { LedgerPeriod } from '../../../utils/finance';
+import { useDatePicker } from '../../../components/ui/DatePicker';
+import { friendlyError } from '../../../lib/friendlyError';
 
+import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 export default function NewLedger() {
   const router = useRouter();
+  const { s } = useFinStyles(makeStyles);
   const me = useMe();
 
   const [direction, setDirection] = useState<'lend' | 'borrow'>('lend');
@@ -26,37 +29,40 @@ export default function NewLedger() {
   const [start, setStart] = useState<number>(Date.now());
   const [end, setEnd] = useState<number | null>(null);
   const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
+  const picker = useDatePicker();
 
   const pickDate = (which: 'start' | 'end') => {
-    const cur = which === 'start' ? start : (end ?? Date.now());
-    DateTimePickerAndroid.open({
-      value: new Date(cur), mode: 'date',
-      onChange: (_e, d) => { if (d) which === 'start' ? setStart(d.getTime()) : setEnd(d.getTime()); },
-    });
+    if (which === 'start') picker.open({ value: start, mode: 'date', title: 'Start Date', onPick: (d) => setStart(d.getTime()) });
+    else picker.open({ value: end ?? Date.now(), mode: 'date', title: 'End Date', onPick: (d) => setEnd(d.getTime()), onClear: () => setEnd(null) });
   };
 
   const onSave = async () => {
-    if (!me) return;
+    if (!me || saving.current) return;
     if (!name.trim()) return Alert.alert('Name', 'Enter a name.');
     const P = num(principal), R = num(rate);
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
     if (!(R > 0)) return Alert.alert('Rate', 'Enter an interest rate greater than 0.');
+    if (end != null && startOfDay(end) < startOfDay(start)) return Alert.alert('End date', 'The end date cannot be before the start date.');
+    saving.current = true; setBusy(true);
     try {
       await insertLedger({
         user_id: me.id, direction, name: name.trim(), mobile: mobile.trim() || null,
         interest_type: itype, principal: P, rate: R, rate_mode: rateMode, period,
         start_date: start, end_date: end, notes: notes.trim() || null,
       });
-      router.back();
-    } catch (e: any) {
-      Alert.alert('Could not save', e?.message ?? 'Try again');
+      router.back();   // stays locked: the screen is closing, a late tap must not save again
+    } catch (e) {
+      saving.current = false; setBusy(false);
+      Alert.alert('Could not save', friendlyError(e, "Couldn't save this ledger. Please try again."));
     }
   };
 
   return (
     <View style={s.screen}>
       <FinHeader title="Add Ledger" />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
           <View style={s.radioRow}>
             <Radio label="Lend" active={direction === 'lend'} onPress={() => setDirection('lend')} />
@@ -73,7 +79,7 @@ export default function NewLedger() {
           <Field value={principal} onChangeText={setPrincipal} placeholder="₹ 0" keyboardType="numeric" />
 
           <Label>Interest Type</Label>
-          <Segment<'simple' | 'compound'> options={[{ k: 'simple', label: 'Simple' }, { k: 'compound', label: 'Compound' }]} value={itype} onChange={setItype} />
+          <Segment<'simple' | 'compound'> options={[{ k: 'simple', label: 'Simple' }, { k: 'compound', label: 'Compound (yearly)' }]} value={itype} onChange={setItype} />
 
           <Label>Rate Type</Label>
           <Segment<'percent' | 'rupees'> options={[{ k: 'percent', label: '% (percentage)' }, { k: 'rupees', label: '₹ per ₹100' }]} value={rateMode} onChange={setRateMode} />
@@ -90,22 +96,23 @@ export default function NewLedger() {
           <Label>Start Date</Label>
           <DateField value={fmtDate(start)} onPress={() => pickDate('start')} />
           <Label hint="(optional)">End Date</Label>
-          <DateField value={end ? fmtDate(end) : ''} onPress={() => pickDate('end')} />
+          <DateField value={end ? fmtDate(end) : ''} onPress={() => pickDate('end')} onClear={() => setEnd(null)} />
 
           <Label hint="(optional)">Notes</Label>
           <Field value={notes} onChangeText={setNotes} placeholder="Add a note" multiline />
 
           <View style={{ marginTop: 20 }}>
-            <Btn label="Save Ledger" icon="checkmark" onPress={onSave} wide />
+            <Btn label="Save Ledger" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
+      {picker.element}
     </View>
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16, paddingBottom: 40 },
   radioRow: { flexDirection: 'row', gap: 28, marginTop: 8, marginBottom: 4 },

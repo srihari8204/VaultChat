@@ -14,8 +14,9 @@
 // Last-seen blanking happens in the GET /chats query.
 
 import { Ionicons } from '@expo/vector-icons';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState , useMemo} from 'react';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -32,6 +33,8 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   attachmentUrl,
   clearGhostMode,
@@ -47,9 +50,6 @@ function useS() {
 }
 
 export default function GhostModeScreen() {
-  const { colors } = useTheme();
-  const S = useS();
-  const router = useRouter();
   const { targetId, targetName } = useLocalSearchParams<{ targetId?: string; targetName?: string }>();
 
   if (targetId) return <PerTargetEditor targetId={targetId} targetName={targetName ?? null} />;
@@ -61,32 +61,37 @@ function ListView() {
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [rows,    setRows]    = useState<GhostMode[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [retrying, setRetrying] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      // Local-first: paint last-known overrides instantly, then refresh.
-      const cached = await readCache<GhostMode[]>('ghost-mode');
-      if (!cancel && cached) { setRows(cached); setLoading(false); }
-      try {
-        const [list, tok] = await Promise.all([listGhostMode(), getAccessToken()]);
-        if (!cancel) {
-          setRows(list);
-          setAuthHeader(tok ? `Bearer ${tok}` : null);
-        }
-        writeCache('ghost-mode', list);
-      } catch (e: any) {
-        // Keep painted cache for offline read; only surface error when nothing shown.
-        if (!cancel && !cached) Alert.alert('Could not load', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    // Local-first: paint last-known overrides instantly, then refresh.
+    const cached = await readCache<GhostMode[]>('ghost-mode');
+    if (alive.current && cached) { setRows(cached); setLoading(false); }
+    try {
+      const [list, tok] = await Promise.all([listGhostMode(), getAccessToken()]);
+      if (alive.current) {
+        setRows(list);
+        setLoadErr(null);
+        setAuthHeader(tok ? `Bearer ${tok}` : null);
       }
-    })();
-    return () => { cancel = true; };
+      writeCache('ghost-mode', list);
+    } catch (e: any) {
+      // Keep painted cache for offline read; only surface error when nothing shown.
+      if (alive.current && !cached) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, []);
+  // On focus, not just on mount: the per-contact editor is opened on top of
+  // this list, and coming back must show what was changed or cleared there.
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
   if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
@@ -94,7 +99,7 @@ function ListView() {
 
   return (
     <View style={S.screen}>
-      <View style={S.header}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -108,11 +113,19 @@ function ListView() {
         </Text>
       </View>
 
-      {rows.length === 0 ? (
+      {loadErr ? (
+        <LoadError
+          style={{ flex: 1 }}
+          error={loadErr}
+          fallback="Couldn't load your Ghost Mode contacts."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No overrides set</Text>
           <Text style={S.emptySub}>
-            Open any chat → tap the ⋮ menu → "Ghost Mode" to hide live signals from that person.
+            Open any chat → tap the ⋮ menu → &quot;Ghost Mode&quot; to hide live signals from that person.
           </Text>
         </View>
       ) : (
@@ -136,7 +149,7 @@ function ListView() {
                     style={S.avatarImg}
                   />
                 ) : (
-                  <Text style={S.avatarTxt}>{(item.name || item.email || '?').trim()[0].toUpperCase()}</Text>
+                  <Text style={S.avatarTxt}>{(item.name?.trim() || item.email?.trim() || '?')[0].toUpperCase()}</Text>
                 )}
               </View>
               <View style={{ flex: 1 }}>
@@ -166,43 +179,52 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [state,   setState]   = useState<GhostMode | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   const [saving,  setSaving]  = useState<null | keyof GhostMode>(null);
+  const savingRef = useRef(false);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      // Local-first: paint this contact's last-known overrides, then refresh.
-      const cached = await readCache<GhostMode>('ghost-mode:' + targetId);
-      if (!cancel && cached) { setState(cached); setLoading(false); }
-      try {
-        const g = await getGhostMode(targetId);
-        if (!cancel) setState(g);
-        writeCache('ghost-mode:' + targetId, g);
-      } catch (e: any) {
-        if (!cancel && !cached) Alert.alert('Could not load', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
-      }
-    })();
-    return () => { cancel = true; };
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    // Local-first: paint this contact's last-known overrides, then refresh.
+    const cached = await readCache<GhostMode>('ghost-mode:' + targetId);
+    if (alive.current && cached) { setState(cached); setLoading(false); }
+    try {
+      const g = await getGhostMode(targetId);
+      if (alive.current) { setState(g); setLoadErr(null); }
+      writeCache('ghost-mode:' + targetId, g);
+    } catch (e: any) {
+      if (alive.current && !cached) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, [targetId]);
+  useEffect(() => { load(); }, [load]);
 
   const toggle = useCallback(async (key: keyof Pick<GhostMode, 'hideOnline' | 'hideTyping' | 'hideRead' | 'hideLastSeen'>) => {
-    if (!state || saving) return;
+    // A ref: two taps in the same frame both see the old `saving` state.
+    if (!state || savingRef.current) return;
+    savingRef.current = true;
     const next = { ...state, [key]: !state[key] };
     setState(next);
     setSaving(key);
     try {
       await setGhostMode(targetId, { [key]: next[key] });
+      // Keep the copy painted on the next open in step with what was saved;
+      // offline, that copy is all the screen has to show.
+      writeCache('ghost-mode:' + targetId, next);
     } catch (e: any) {
-      setState(state); // rollback
-      Alert.alert('Save failed', e?.message ?? 'Try again');
+      if (alive.current) setState(state); // rollback
+      Alert.alert('Save failed', friendlyError(e, "Couldn't save that setting."));
     } finally {
-      setSaving(null);
+      savingRef.current = false;
+      if (alive.current) setSaving(null);
     }
-  }, [state, saving, targetId]);
+  }, [state, targetId]);
 
   const onClearAll = useCallback(() => {
     Alert.alert(
@@ -213,25 +235,46 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
         { text: 'Clear', style: 'destructive', onPress: async () => {
             try {
               await clearGhostMode(targetId);
+              if (state) writeCache('ghost-mode:' + targetId, { ...state, hideOnline: false, hideTyping: false, hideRead: false, hideLastSeen: false });
               router.back();
             } catch (e: any) {
-              Alert.alert('Failed', e?.message ?? 'Try again');
+              Alert.alert('Failed', friendlyError(e, "Couldn't clear Ghost Mode for this contact."));
             }
           }
         },
       ],
     );
-  }, [targetId, router]);
+  }, [targetId, router, state]);
 
-  if (loading || !state) {
+  if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
+  }
+  if (!state) {
+    // The load failed and nothing is cached — say so instead of spinning forever.
+    return (
+      <View style={S.screen}>
+        <View style={[S.header, { paddingTop: insets.top + 12 }]}>
+          <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={S.title}>Ghost Mode</Text>
+        </View>
+        <LoadError
+          style={{ flex: 1 }}
+          error={loadErr}
+          fallback="Couldn't load Ghost Mode for this contact."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      </View>
+    );
   }
 
   const anySet = state.hideOnline || state.hideTyping || state.hideRead || state.hideLastSeen;
 
   return (
-    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 }}>
-      <View style={S.header}>
+    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 + insets.bottom }}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -241,7 +284,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
       <View style={S.intro}>
         <Text style={S.introTxt}>
           Hide live signals from <Text style={{ color: colors.primary, fontWeight: '700' }}>{targetName || targetId.slice(0, 8)}</Text>.
-          They stay your contact — they just won't see the chosen indicators in real time.
+          They stay your contact — they just won&apos;t see the chosen indicators in real time.
         </Text>
       </View>
 
@@ -317,7 +360,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.bg },
   center:        { justifyContent: 'center', alignItems: 'center' },
 
-  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
+  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
   backBtn:       { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },

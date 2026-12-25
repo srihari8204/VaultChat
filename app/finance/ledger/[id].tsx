@@ -1,65 +1,73 @@
 // app/finance/ledger/[id].tsx — Ledger detail: computed totals, actions, timeline.
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
-import { FIN, STATUS_COLORS } from '../../../constants/financeTheme';
-import { FinHeader, Card, HeroCard, RowLine, Pill } from '../../../components/finance/ui';
+import { FinHeader, Card, HeroCard, RowLine, Pill, EmptyState, statusColors, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { LoadError } from '../../../components/ui/LoadError';
 import { formatINR, fmtDate, fmtDateTime, PERIOD_LABEL } from '../../../utils/financeFormat';
 import { getLedger, deleteLedger, type LedgerEntry } from '../../../db/ledger';
 import { listTimeline, type TimelineRow } from '../../../db/financeTimeline';
-import { simpleInterest, compoundInterest, round2 } from '../../../utils/interest';
-import { periodRateToAnnualPct } from '../../../utils/finance';
+import { ledgerInterest, ledgerStatus } from '../../../components/finance/calc';
 import { sharePdf, pdfDocument, kvTable } from '../../../utils/financeIO';
-
-function computeInterest(e: LedgerEntry) {
-  const annual = periodRateToAnnualPct(e.rate, e.rate_mode, e.period);
-  const years = e.end_date ? Math.max(0, (e.end_date - e.start_date) / 31536000000) : 1;
-  const res = e.interest_type === 'simple'
-    ? simpleInterest(e.principal, annual, years)
-    : compoundInterest(e.principal, annual, years, 1);
-  return { interest: round2(res.interest), total: round2(res.total), years, annual };
-}
+import { friendlyError } from '../../../lib/friendlyError';
 
 export default function LedgerDetail() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
+  const { FIN, s } = useFinStyles(makeStyles);
   const [e, setE] = useState<LedgerEntry | null>(null);
   const [tl, setTl] = useState<TimelineRow[]>([]);
+  const [load, setLoad] = useState<'loading' | 'ready' | 'missing' | 'failed'>('loading');
+  const sharing = useRef(false);
 
   const reload = useCallback(() => {
-    if (!id) return;
-    getLedger(id).then(setE).catch(() => {});
+    if (!id) { setLoad('missing'); return; }
+    getLedger(id).then(row => { setE(row); setLoad(row ? 'ready' : 'missing'); }).catch(() => setLoad('failed'));
     listTimeline('ledger', id).then(setTl).catch(() => {});
   }, [id]);
   useFocusEffect(reload);
 
-  if (!e) return <View style={s.screen}><FinHeader title="Ledger" /></View>;
+  if (!e) return (
+    <View style={s.screen}>
+      <FinHeader title="Ledger" />
+      {load === 'missing' && <EmptyState icon="document-outline" title="Ledger not found" sub="It may have been deleted." />}
+      {load === 'failed' && <LoadError fallback="Couldn't load this ledger." onRetry={reload} />}
+    </View>
+  );
 
-  const c = computeInterest(e);
-  const sc = STATUS_COLORS[e.status];
+  const c = ledgerInterest(e);
+  const sc = statusColors(FIN)[ledgerStatus(e)];
   const lent = e.direction === 'lend';
+  // what the interest figure covers, so the total cannot be misread
+  const basis = `${c.days} day${c.days === 1 ? '' : 's'} · ${e.end_date ? 'to end date' : e.status === 'completed' ? 'to settlement' : 'to today'}`;
 
   const onShare = async () => {
+    if (sharing.current) return;   // a second tap would open a second share sheet
+    sharing.current = true;
     const html = pdfDocument(`${lent ? 'Lent to' : 'Borrowed from'} ${e.name}`, kvTable([
       { k: 'Direction', v: lent ? 'Lent' : 'Borrowed' },
       { k: 'Mobile', v: e.mobile ?? '—' },
       { k: 'Principal', v: formatINR(e.principal) },
-      { k: 'Interest type', v: e.interest_type === 'simple' ? 'Simple' : 'Compound' },
+      { k: 'Interest type', v: e.interest_type === 'simple' ? 'Simple' : 'Compound (yearly)' },
       { k: 'Rate', v: `${e.rate}${e.rate_mode === 'rupees' ? '₹ per ₹100' : '%'} ${PERIOD_LABEL[e.period]}` },
       { k: 'Interest', v: formatINR(c.interest) },
+      { k: 'Interest counted for', v: basis },
       { k: 'Total amount', v: formatINR(c.total), tot: true },
       { k: 'Remaining', v: formatINR(e.remaining) },
       { k: 'Start date', v: fmtDate(e.start_date) },
       { k: 'End date', v: e.end_date ? fmtDate(e.end_date) : '—' },
     ]));
-    try { await sharePdf(html, `ledger-${e.name}`); } catch (err: any) { Alert.alert('Share failed', err?.message ?? 'Try again'); }
+    try { await sharePdf(html, `ledger-${e.name}`); }
+    catch (err) { Alert.alert('Share failed', friendlyError(err, "Couldn't create the PDF. Please try again.")); }
+    finally { sharing.current = false; }
   };
 
   const onDelete = () => Alert.alert('Delete ledger?', `Delete ${e.name}? This cannot be undone here.`, [
     { text: 'Cancel', style: 'cancel' },
-    { text: 'Delete', style: 'destructive', onPress: () => deleteLedger(e.id).then(() => router.back()) },
+    { text: 'Delete', style: 'destructive', onPress: () => deleteLedger(e.id).then(() => router.back())
+      .catch(err => Alert.alert('Could not delete', friendlyError(err, "Couldn't delete this ledger. Please try again."))) },
   ]);
 
   return (
@@ -84,7 +92,7 @@ export default function LedgerDetail() {
           <Pill label={sc.label} fg={sc.fg} bg={sc.bg} />
         </View>
 
-        <HeroCard colors={lent ? [FIN.good, '#0f7a38'] : [FIN.bad, '#991b1b']}>
+        <HeroCard colors={lent ? [FIN.goodFill, '#0f7a38'] : [FIN.badFill, '#991b1b']}>
           <Text style={s.heroLabel}>{lent ? 'LENT AMOUNT (P + I)' : 'BORROWED AMOUNT (P + I)'}</Text>
           <Text style={s.heroVal}>{formatINR(c.total)}</Text>
           <Text style={s.heroSub}>Principal {formatINR(e.principal)} · Interest {formatINR(c.interest)}</Text>
@@ -92,9 +100,10 @@ export default function LedgerDetail() {
 
         <Card style={{ marginTop: 12 }}>
           <RowLine k="Principal amount" v={formatINR(e.principal)} />
-          <RowLine k="Interest type" v={e.interest_type === 'simple' ? 'Simple' : 'Compound'} />
+          <RowLine k="Interest type" v={e.interest_type === 'simple' ? 'Simple' : 'Compound (yearly)'} />
           <RowLine k="Rate" v={`${e.rate}${e.rate_mode === 'rupees' ? '₹/₹100' : '%'} · ${PERIOD_LABEL[e.period]}`} />
           <RowLine k="Interest amount" v={formatINR(c.interest)} />
+          <RowLine k="Interest counted for" v={basis} />
           <RowLine k="Total amount" v={formatINR(c.total)} bold />
           <RowLine k="Remaining" v={formatINR(e.remaining)} bold tone={e.remaining > 0 ? 'warn' : 'good'} />
           <RowLine k="Start date" v={fmtDate(e.start_date)} />
@@ -133,7 +142,7 @@ export default function LedgerDetail() {
             ))}
           </View>
         )}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );
@@ -144,6 +153,7 @@ function tlLabel(k: TimelineRow['kind']): string {
 }
 
 function Action({ icon, label, onPress, primary, danger }: { icon: keyof typeof Ionicons.glyphMap; label: string; onPress: () => void; primary?: boolean; danger?: boolean }) {
+  const { FIN, s } = useFinStyles(makeStyles);
   const color = danger ? FIN.bad : primary ? FIN.brandDeep : FIN.text;
   const bg = danger ? FIN.badSoft : primary ? FIN.brandSoft : FIN.card;
   return (
@@ -154,7 +164,7 @@ function Action({ icon, label, onPress, primary, danger }: { icon: keyof typeof 
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   body: { padding: 16 },
   contactRow: { flexDirection: 'row', alignItems: 'center', gap: 12, marginBottom: 14 },

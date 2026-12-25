@@ -64,6 +64,10 @@ let dest: LatLng | null = null;
 let opts: StartNavOpts | null = null;
 let last: { pos: LatLng; t: number } | null = null;
 let rerouting = false;
+// Bumped by every start and stop. Work that was awaiting something when the
+// session changed under it (a second start, a stop) must back out, not install
+// its route or its GPS watcher into a session that is no longer its own.
+let session = 0;
 
 const roadClassFor = (speed: number): RoadClass => (speed > 22 ? 'highway' : speed > 11 ? 'primary' : 'city');
 
@@ -86,14 +90,17 @@ function alongRoute(shape: LatLng[], pos: LatLng, nearIdx: number, toIdx: number
 
 async function reroute() {
   if (!dest || !opts || !last || rerouting) return;
+  const mine = session;
   rerouting = true; setBanner({ rerouting: true });
   playHaptic('reroute', opts.profile, { mode: opts.mode, custom: opts.custom });
   try {
-    route = await fetchRoute(last.pos, dest, opts.costing ?? 'auto');
+    const r = await fetchRoute(last.pos, dest, opts.costing ?? 'auto');
+    if (mine !== session) return;   // navigation ended (or restarted) meanwhile
+    route = r;
     maneuverIdx = 0; timeline = null;
     setGeo({ shape: route.shape });
   } catch { /* keep the old route; next fix retries via missed-turn */ }
-  finally { rerouting = false; setBanner({ rerouting: false }); }
+  finally { if (mine === session) { rerouting = false; setBanner({ rerouting: false }); } }
 }
 
 function onFix(loc: Location.LocationObject) {
@@ -149,7 +156,8 @@ function onFix(loc: Location.LocationObject) {
 
   // Banner state.
   const etaMs = now + (route.timeS ? (remaining / Math.max(1, route.lengthM)) * route.timeS * 1000 : 0);
-  const legStart = maneuverIdx > 0 ? route.maneuvers[maneuverIdx].lengthM : m.lengthM;
+  // maneuverIdx may have just moved past the last maneuver.
+  const legStart = (route.maneuvers[maneuverIdx] ?? m).lengthM;
   const progress = legStart > 0 ? Math.max(0, Math.min(1, 1 - distToManeuver / legStart)) : 0;
   setBanner({ active: true, event: m.event, instruction: m.instruction, roadName: m.roadName, distanceToManeuver: Math.round(distToManeuver), remainingM: Math.round(remaining), etaEpochMs: Math.round(etaMs), progress });
 }
@@ -158,25 +166,45 @@ function onFix(loc: Location.LocationObject) {
  *  first route, and watches GPS until stopNavigation(). */
 export async function startNavigation(o: StartNavOpts): Promise<void> {
   await stopNavigation();
+  const mine = session;
   const perm = await Location.requestForegroundPermissionsAsync();
   if (perm.status !== 'granted') throw new Error('Location permission is required for navigation.');
+  if (mine !== session) return;
 
-  opts = o; dest = o.to;
-  const from = o.from ?? (await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })).coords;
+  // A GPS fix can take forever indoors; don't leave "Starting…" up with it.
+  let limit: ReturnType<typeof setTimeout> | undefined;
+  const from = o.from ?? (await Promise.race([
+    Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }),
+    new Promise<never>((_, rej) => { limit = setTimeout(() => rej(new Error("Couldn't get your location. Check that location is on and try again.")), 12000); }),
+  ]).finally(() => clearTimeout(limit))).coords;
   const fromLL: LatLng = 'lat' in (from as any) ? (from as LatLng) : { lat: (from as any).latitude, lng: (from as any).longitude };
-  route = await fetchRoute(fromLL, o.to, o.costing ?? 'auto');
+  const first = await fetchRoute(fromLL, o.to, o.costing ?? 'auto');
+  // Overtaken by another start, or stopped, while the route was being fetched.
+  if (mine !== session) return;
+  opts = o; dest = o.to; route = first;
   maneuverIdx = 0; timeline = null; last = null;
   setBanner({ ...IDLE, active: true });
   setGeo({ shape: route.shape, dest: o.to, pos: fromLL, heading: 0 });
 
-  watcher = await Location.watchPositionAsync(
-    { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 4 },
-    onFix,
-  );
+  let sub: Location.LocationSubscription;
+  try {
+    sub = await Location.watchPositionAsync(
+      { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 4 },
+      onFix,
+    );
+  } catch (e) {
+    // No GPS watcher means no guidance: do not leave the banner saying "navigating".
+    if (mine === session) await stopNavigation();
+    throw e;
+  }
+  // A watcher nobody holds would keep GPS on and keep buzzing with no way to end it.
+  if (mine !== session) { try { sub.remove(); } catch {} return; }
+  watcher = sub;
 }
 
 /** End the session — stop GPS, stop any looping buzz, clear the banner. */
 export async function stopNavigation(): Promise<void> {
+  session++;
   try { watcher?.remove(); } catch {}
   watcher = null; route = null; timeline = null; dest = null; opts = null; last = null; rerouting = false;
   stopHaptics();

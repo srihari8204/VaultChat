@@ -9,7 +9,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { api } from './api';
 import { getGlobalSyncCursor, cacheMessages } from './localDb';
-import { hydrateMessages, type Message } from './chatService';
+import { hydrateMessages, normalizeMessageIds, type Message } from './chatService';
 import { markDeliveredDurable } from './receipts';
 import { notifyBatch } from './messageNotifications';
 import { onConnectionState } from './socket';
@@ -41,6 +41,7 @@ let running = false;
 // for mutations (edited/deleted rows carry the same shape).
 async function applyByChat(rows: (Message & { chatId: string })[]): Promise<Map<string, Message[]>> {
   const byChat = new Map<string, Message[]>();
+  normalizeMessageIds(rows);   // delta ids arrive as strings; the cache needs numbers
   for (const m of rows) { const c = (m as any).chatId; if (!c) continue; const a = byChat.get(c) ?? []; a.push(m); byChat.set(c, a); }
   for (const [chatId, list] of byChat) {
     const hydrated = await hydrateMessages(chatId, list);

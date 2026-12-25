@@ -11,12 +11,14 @@
 // hard: the person you most want in your circle is almost always already in
 // your chat list.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View, Text, TextInput, FlatList, TouchableOpacity, StyleSheet,
   ActivityIndicator, Alert, Share,
 } from 'react-native';
 import { useRouter, Stack, useLocalSearchParams } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -24,6 +26,7 @@ import { Avatar } from '../components/ui';
 import { listChats, addChatMembers, attachmentUrl } from '../lib/chatService';
 import { getAccessToken } from '../lib/api';
 import { circleInviteCode, circleMembers } from '../lib/family/circle';
+import { LoadError } from '../components/ui/LoadError';
 
 interface Pick { userId: string; name: string; photoURL: string | null }
 
@@ -31,6 +34,7 @@ export default function FamilyAddScreen() {
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { circleId, circleName } = useLocalSearchParams<{ circleId: string; circleName: string }>();
 
   const [people, setPeople] = useState<Pick[]>([]);
@@ -41,9 +45,12 @@ export default function FamilyAddScreen() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     let live = true;
+    setLoading(true);
+    setError(null);
     (async () => {
       try {
         const [chats, tok, members] = await Promise.all([
@@ -69,13 +76,13 @@ export default function FamilyAddScreen() {
         }
         setPeople(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
       } catch (e: any) {
-        if (live) setError(e?.message ?? 'Failed to load contacts');
+        if (live) setError(friendlyError(e, 'Failed to load contacts'));
       } finally {
         if (live) setLoading(false);
       }
     })();
     return () => { live = false; };
-  }, [circleId]);
+  }, [circleId, attempt]);
 
   const toggle = useCallback((id: string) => {
     if (already.has(id)) return;
@@ -98,7 +105,7 @@ export default function FamilyAddScreen() {
       await addChatMembers(String(circleId), Array.from(selected));
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not add', e?.message ?? 'Try again.');
+      Alert.alert('Could not add', friendlyError(e, 'Try again.'));
     } finally {
       setBusy(false);
     }
@@ -112,7 +119,7 @@ export default function FamilyAddScreen() {
         message: `Join my Family Space "${circleName || 'Family'}" on VaultChat.\nCode: ${code}`,
       });
     } catch (e: any) {
-      Alert.alert('Invite', e?.message ?? 'Could not create an invite.');
+      Alert.alert('Invite', friendlyError(e, 'Could not create an invite.'));
     }
   };
 
@@ -146,7 +153,7 @@ export default function FamilyAddScreen() {
 
   return (
     <View style={s.screen}>
-      <Stack.Screen options={{ title: 'Add family', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Add family', headerTitleAlign: 'center' }} />
 
       <View style={s.search}>
         <Ionicons name="search" size={17} color={colors.textDim} />
@@ -169,10 +176,11 @@ export default function FamilyAddScreen() {
         <Ionicons name="chevron-forward" size={16} color={colors.textDim} />
       </TouchableOpacity>
 
-      {!!error && <View style={s.errorBar}><Text style={s.errorTxt}>{error}</Text></View>}
-
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 40 }} />
+      ) : error ? (
+        // A failed load is not "you have no contacts".
+        <LoadError error={error} fallback="Couldn't load your contacts." onRetry={() => setAttempt((n) => n + 1)} />
       ) : people.length === 0 ? (
         <View style={s.empty}>
           <Ionicons name="people-outline" size={40} color={colors.textDim} />
@@ -199,11 +207,11 @@ export default function FamilyAddScreen() {
       <TouchableOpacity
         onPress={add}
         disabled={!selected.size || busy}
-        style={[s.cta, { backgroundColor: selected.size && !busy ? colors.primary : colors.border }]}
+        style={[s.cta, { backgroundColor: selected.size && !busy ? colors.primary : colors.border, marginBottom: 14 + insets.bottom }]}
       >
         {busy
           ? <ActivityIndicator color="#fff" />
-          : <Text style={s.ctaTxt}>
+          : <Text style={[s.ctaTxt, !selected.size && { color: colors.textDim }]}>
               {selected.size ? `Add ${selected.size} to Family Space` : 'Select contacts to add'}
             </Text>}
       </TouchableOpacity>
@@ -236,8 +244,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   checkSel: { backgroundColor: c.primary, borderColor: c.primary },
   empty: { alignItems: 'center', padding: 32, gap: 10 },
   emptyTxt: { color: c.textDim, fontSize: 13.5, textAlign: 'center', lineHeight: 19 },
-  errorBar: { backgroundColor: '#FF3C6E22', padding: 10, marginHorizontal: 14, borderRadius: 10 },
-  errorTxt: { color: '#FF3C6E', fontSize: 12.5 },
   codeRow: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
     paddingVertical: 14, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.border,

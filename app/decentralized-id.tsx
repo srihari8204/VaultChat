@@ -6,10 +6,13 @@
 // leaves the device; "verified" means we actually signed a fresh challenge and
 // verified it against the public key. No blockchain, no gas, no fabrication.
 
+import { friendlyError } from '../lib/friendlyError';
+import { StatusBar } from 'expo-status-bar';
 import { BRAND_ACCENT } from '../constants/theme';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Stack } from 'expo-router';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Alert, ScrollView, StyleSheet, Text, TextInput,
   TouchableOpacity, View,
@@ -20,7 +23,8 @@ import {
 } from '../lib/decentralizedId';
 
 const C = {
-  bg: '#FFFFFF', primary: '#4A9FFF', secondary: '#7C3AED',
+  // Dark in both themes. `bg` had been set to white under white text.
+  bg: '#0A0A0F', primary: '#4A9FFF', secondary: '#7C3AED',
   accent: BRAND_ACCENT, gold: '#F59E0B', text: '#fff',
   dim: 'rgba(255,255,255,0.5)', faint: 'rgba(255,255,255,0.2)',
   card: 'rgba(10,22,40,0.8)', border: 'rgba(255,255,255,0.06)',
@@ -38,43 +42,65 @@ export default function DecentralizedIDScreen() {
   const [displayName, setDisplayName] = useState('');
   const [creating, setCreating] = useState(false);
   const [verified, setVerified] = useState(false);
+  const insets = useSafeAreaInsets();
+  const busy = useRef(false);
 
   useEffect(() => {
+    let alive = true;
     (async () => {
-      const rec = await getDidRecord();
-      setDid(rec);
-      if (rec) setVerified(await proveControl());
+      try {
+        const rec = await getDidRecord();
+        // Proved before it is shown, so a good key never flashes "NOT VERIFIED".
+        const ok = rec ? await proveControl().catch(() => false) : false;
+        if (alive) { setDid(rec); setVerified(ok); }
+      } catch {
+        // Keystore unreadable: the create form stays, and creating reports its own error.
+      }
     })();
+    return () => { alive = false; };
   }, []);
 
   const generateDID = async () => {
+    if (busy.current) return;
     if (!displayName.trim()) { Alert.alert('Error', 'Enter a display name'); return; }
+    busy.current = true;
     setCreating(true);
     try {
       const rec = await createDid(displayName);
       setDid(rec);
-      setVerified(await proveControl());
+      setVerified(await proveControl().catch(() => false));
       Alert.alert('Identity created', 'Your Ed25519 keypair was generated on-device. The private key is sealed in your keystore.');
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not create identity');
+      Alert.alert('Error', friendlyError(e, 'Could not create identity'));
     } finally {
+      busy.current = false;
       setCreating(false);
     }
   };
 
   const copyDid = async () => {
     if (!did) return;
-    await copyAndAutoClear(did.did);
-    Alert.alert('Copied', 'Your DID was copied (clipboard auto-clears).');
+    try {
+      await copyAndAutoClear(did.did);
+      Alert.alert('Copied', 'Your DID was copied (clipboard auto-clears).');
+    } catch {
+      Alert.alert('Could not copy', 'Press and hold the DID to select it instead.');
+    }
   };
 
   const revokeDID = () => {
     Alert.alert('Delete this identity?', 'The private key will be erased from this device. This cannot be undone — anyone you shared the DID with can no longer verify you.', [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Delete', style: 'destructive', onPress: async () => {
-        await revokeDid();
+        try {
+          await revokeDid();
+        } catch (e) {
+          Alert.alert('Not deleted', friendlyError(e, 'The identity could not be deleted. It is still on this device.'));
+          return;
+        }
         setDid(null);
         setVerified(false);
+        setDisplayName('');
       }},
     ]);
   };
@@ -82,12 +108,16 @@ export default function DecentralizedIDScreen() {
   return (
     <>
       <Stack.Screen options={{
+        headerShown: true,
         title: 'Decentralised ID',
-        headerStyle: { backgroundColor: '#FFFFFF' },
-        headerTintColor: '#1F2937',
+        headerTitleAlign: 'center',
+        headerStyle: { backgroundColor: C.bg },
+        headerTintColor: C.text,
+        headerShadowVisible: false,
       }} />
       <View style={st.screen}>
-        <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+        <StatusBar style="light" />
+        <ScrollView contentContainerStyle={{ padding: 18, paddingBottom: 40 + insets.bottom }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
 
           {/* Hero */}
           <LinearGradient colors={['#7C3AED', '#4A9FFF']} style={st.hero}>

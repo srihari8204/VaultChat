@@ -6,9 +6,11 @@
 
 import { Tabs } from 'expo-router';
 import React from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { StyleSheet, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Aurora, SPACING } from '../../constants/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useTheme } from '../../lib/theme';
 import { AppText } from '../../components/ui/Text';
 import { useUnreadTotal } from '../../lib/unreadStore';
 
@@ -26,9 +28,10 @@ const ICONS: Record<string, { on: IoniconName; off: IoniconName }> = {
 
 // Prominent raised center button for Mini Apps (the eye-catcher).
 function MiniCenterIcon({ focused }: { focused: boolean }) {
+  const { colors: Aurora } = useTheme();
   return (
     <View style={styles.centerWrap} pointerEvents="none">
-      <View style={[styles.centerBtn, focused && styles.centerBtnActive]}>
+      <View style={[styles.centerBtn, { borderColor: Aurora.surfaceSolid }, focused && styles.centerBtnActive]}>
         <Ionicons name="grid" size={24} color="#fff" />
       </View>
       <AppText variant="tiny" color={focused ? Aurora.primary : Aurora.textDim} style={styles.centerLabel}>Apps</AppText>
@@ -38,6 +41,7 @@ function MiniCenterIcon({ focused }: { focused: boolean }) {
 
 function TabIcon({ tab, label, focused }: { tab: keyof typeof ICONS; label: string; focused: boolean }) {
   const g = ICONS[tab];
+  const { colors: Aurora } = useTheme();
   const color = focused ? Aurora.primary : Aurora.textDim;
   const unread = useUnreadTotal();
   const badge = tab === 'chats' && unread > 0;
@@ -57,11 +61,17 @@ function TabIcon({ tab, label, focused }: { tab: keyof typeof ICONS; label: stri
 }
 
 export default function TabLayout() {
+  // The bar follows the theme (it was dark in light mode) and sits above the
+  // system navigation area. Its height was fixed, so on Android edge-to-edge —
+  // worst with 3-button navigation — the system buttons covered the tabs.
+  const { colors: Aurora } = useTheme();
+  const insets = useSafeAreaInsets();
+  const pad = Math.max(insets.bottom, SPACING.sm);
   return (
     <Tabs
       screenOptions={{
         headerShown: false,
-        tabBarStyle: styles.tabBar,
+        tabBarStyle: [styles.tabBar, { backgroundColor: Aurora.surfaceSolid, borderTopColor: Aurora.border, height: 57 + pad, paddingBottom: pad }],
         tabBarShowLabel: false,
         tabBarActiveTintColor: Aurora.primary,
         tabBarInactiveTintColor: Aurora.textDim,
@@ -81,12 +91,8 @@ export default function TabLayout() {
 
 const styles = StyleSheet.create({
   tabBar: {
-    backgroundColor: Aurora.surfaceSolid,
     borderTopWidth: 1,
-    borderTopColor: Aurora.border,
-    height: Platform.OS === 'ios' ? 85 : 65,
     paddingTop: SPACING.sm,
-    paddingBottom: Platform.OS === 'ios' ? 24 : SPACING.sm,
     elevation: 12,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: -4 },
@@ -102,7 +108,7 @@ const styles = StyleSheet.create({
     backgroundColor: Aurora.primary,
     alignItems: 'center', justifyContent: 'center',
     marginTop: -22,                       // pop above the bar
-    borderWidth: 4, borderColor: Aurora.surfaceSolid,
+    borderWidth: 4,
     shadowColor: Aurora.primary, shadowOpacity: 0.55, shadowRadius: 10, shadowOffset: { width: 0, height: 4 },
     elevation: 10,
   },

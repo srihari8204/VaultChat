@@ -1,7 +1,8 @@
 // components/VoiceRecorder.tsx
 // Hold to record voice message
 
-import React, { useState, useRef } from 'react';
+import { friendlyError } from '../lib/friendlyError';
+import React, { useEffect, useState, useRef } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, ActivityIndicator, Alert } from 'react-native';
 import { Audio } from 'expo-av';
 
@@ -15,6 +16,13 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
   const [seconds,   setSeconds]     = useState(0);
   const [uploading, setUploading]   = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const recRef = useRef<Audio.Recording | null>(null);
+  // Closed mid-recording: stop the timer and let go of the microphone.
+  useEffect(() => () => {
+    if (timerRef.current) clearInterval(timerRef.current);
+    recRef.current?.stopAndUnloadAsync().catch(() => {});
+    recRef.current = null;
+  }, []);
 
   const startRecording = async () => {
     try {
@@ -25,10 +33,11 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
       const { recording: rec } = await Audio.Recording.createAsync(
         Audio.RecordingOptionsPresets.HIGH_QUALITY
       );
+      recRef.current = rec;
       setRecording(rec);
       setSeconds(0);
       timerRef.current = setInterval(() => setSeconds(s => s + 1), 1000);
-    } catch (e: any) { Alert.alert('Error', 'Could not start recording: ' + e.message); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e, 'Could not start recording.')); }
   };
 
   const stopAndSend = async () => {
@@ -40,8 +49,8 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
       await Audio.setAudioModeAsync({ allowsRecordingIOS: false });
       const uri = recording.getURI();
       if (uri) onSend(uri, seconds);
-    } catch (e: any) { Alert.alert('Error', e.message); }
-    finally { setUploading(false); setRecording(null); }
+    } catch (e: any) { Alert.alert('Error', friendlyError(e)); }
+    finally { recRef.current = null; setUploading(false); setRecording(null); }
   };
 
   const cancel = async () => {
@@ -49,6 +58,7 @@ export default function VoiceRecorder({ onSend, onCancel }: Props) {
     if (recording) {
       try { await recording.stopAndUnloadAsync(); } catch {}
     }
+    recRef.current = null;
     setRecording(null); setSeconds(0); onCancel();
   };
 

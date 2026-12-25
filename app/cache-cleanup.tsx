@@ -1,16 +1,21 @@
 // app/cache-cleanup.tsx — Application Cache Cleanup screen.
 //
-// A THIN renderer over the Node-tested planner (services/cache/cachePlan) and the
-// device manager (services/cache/cacheManager). It frees rebuildable cache only —
-// chats, saved media, document originals, backups, keys, settings, and offline
-// files are not cache categories and can never be selected here. Every clear
-// asks for confirmation and shows how much will be freed.
+// A renderer over the Node-tested planner (services/cache/cachePlan). It frees
+// rebuildable cache only — chats, saved media, document originals, backups,
+// keys, settings, and offline files are not cache categories and can never be
+// selected here. Every clear asks for confirmation and shows how much will be
+// freed.
+//
+// Sizes and deletion both come from services/cache/cacheManager, which walks
+// the real cache directory once for both, so what is shown is what is cleared.
+// (This screen used to keep its own scan, which also walked into, and deleted
+// from, folders that belong to libraries that are running.)
 
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
 import React, { useCallback, useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Alert, ScrollView, StyleSheet, Switch, Text, TouchableOpacity, View,
+  ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -18,12 +23,15 @@ import {
   CACHE_CATEGORIES, formatBytes, planCleanup, smartSelection, summarizeSizes,
   type CacheCategoryId,
 } from '../services/cache/cachePlan';
-import {
-  executeCleanup, getAutoCleanDays, getClearOnLogout,
-  getLastCleanAt, measureCacheSizes, setAutoCleanDays, setClearOnLogout,
-} from '../services/cache/cacheManager';
+import { executeCleanup, getLastCleanAt, measureCacheSizes } from '../services/cache/cacheManager';
 
-const AUTO_OPTIONS = [0, 7, 15, 30];
+// Categories the app keeps no cache files for: thumbnails are stored with the
+// media library, and there is no AI or search-index cache on disk.
+const NO_FILES: CacheCategoryId[] = ['thumbnail', 'ai', 'search'];
+const SHOWN_CATEGORIES = CACHE_CATEGORIES.filter((c) => !NO_FILES.includes(c.id));
+// Most of the cache has no file extension (dec_<id>, enc_*, mp_*), so it is
+// counted under "Temporary files" — say what that row really holds.
+const TEMP_DESCRIPTION = 'Decrypted media copies, interrupted uploads and other temporary files.';
 
 function useS() {
   const { colors } = useTheme();
@@ -39,16 +47,14 @@ export default function CacheCleanupScreen() {
   const [selected, setSelected] = useState<Set<CacheCategoryId>>(new Set(smartSelection()));
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [autoDays, setAutoDays] = useState(0);
-  const [clearLogout, setClearLogout] = useState(false);
   const [lastClean, setLastClean] = useState<number | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [s, days, logout, last] = await Promise.all([
-      measureCacheSizes(), getAutoCleanDays(), getClearOnLogout(), getLastCleanAt(),
+    const [measured, last] = await Promise.all([
+      measureCacheSizes().catch(() => ({} as Record<string, number>)), getLastCleanAt(),
     ]);
-    setSizes(s); setAutoDays(days); setClearLogout(logout); setLastClean(last);
+    setSizes(measured); setLastClean(last);
     setLoading(false);
   }, []);
 
@@ -91,9 +97,6 @@ export default function CacheCleanupScreen() {
   const onSmart = () => runCleanup(planCleanup(sizes, { smart: true }), 'safe cache (Smart)');
   const onSelected = () => runCleanup(selectedPlan, 'selected cache');
 
-  const chooseAutoDays = async (d: number) => { setAutoDays(d); await setAutoCleanDays(d); };
-  const toggleLogout = async (v: boolean) => { setClearLogout(v); await setClearOnLogout(v); };
-
   return (
     <View style={S.container}>
       <View style={S.header}>
@@ -124,7 +127,7 @@ export default function CacheCleanupScreen() {
           <View style={S.center}><ActivityIndicator color={colors.primary} /></View>
         ) : (
           <View style={S.card}>
-            {CACHE_CATEGORIES.map((c, i) => {
+            {SHOWN_CATEGORIES.map((c, i) => {
               const bytes = sizes[c.id] ?? 0;
               const on = selected.has(c.id);
               return (
@@ -133,11 +136,11 @@ export default function CacheCleanupScreen() {
                     <Ionicons name={on ? 'checkbox' : 'square-outline'} size={22} color={on ? colors.primary : colors.textFaint} />
                     <View style={{ flex: 1 }}>
                       <Text style={S.rowLabel}>{c.label}</Text>
-                      <Text style={S.rowDesc}>{c.description}</Text>
+                      <Text style={S.rowDesc}>{c.id === 'temp' ? TEMP_DESCRIPTION : c.description}</Text>
                     </View>
                     <Text style={S.rowSize}>{formatBytes(bytes)}</Text>
                   </TouchableOpacity>
-                  {i < CACHE_CATEGORIES.length - 1 && <View style={S.divider} />}
+                  {i < SHOWN_CATEGORIES.length - 1 && <View style={S.divider} />}
                 </View>
               );
             })}
@@ -149,27 +152,9 @@ export default function CacheCleanupScreen() {
           <Text style={[S.actClearText, { color: colors.danger }]}>Clear selected · {formatBytes(selectedPlan.totalBytes)}</Text>
         </TouchableOpacity>
 
-        <Text style={S.sectionTitle}>AUTOMATIC CLEANUP</Text>
-        <View style={S.card}>
-          <View style={S.settingRow}>
-            <Text style={S.rowLabel}>Auto-clear safe cache</Text>
-            <View style={S.chips}>
-              {AUTO_OPTIONS.map((d) => (
-                <TouchableOpacity key={d} onPress={() => chooseAutoDays(d)} style={[S.chip, autoDays === d && { backgroundColor: colors.primary, borderColor: colors.primary }]}>
-                  <Text style={[S.chipText, autoDays === d && { color: '#fff' }]}>{d === 0 ? 'Off' : `${d}d`}</Text>
-                </TouchableOpacity>
-              ))}
-            </View>
-          </View>
-          <View style={S.divider} />
-          <View style={S.settingRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={S.rowLabel}>Clear cache on logout</Text>
-              <Text style={S.rowDesc}>Removes cache (not your data) when you sign out.</Text>
-            </View>
-            <Switch value={clearLogout} onValueChange={toggleLogout} />
-          </View>
-        </View>
+        {/* "Auto-clear" and "Clear cache on logout" were here. Nothing runs the
+            automatic cleanup, and signing out now removes the cache whatever
+            the setting says, so neither switch would do anything. */}
 
         <View style={S.note}>
           <Text style={S.noteText}>
@@ -210,11 +195,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   rowLabel: { color: c.text, fontSize: 14.5, fontWeight: '700' },
   rowDesc: { color: c.textDim, fontSize: 12, marginTop: 2, lineHeight: 16 },
   rowSize: { color: c.textDim, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
-
-  settingRow: { flexDirection: 'row', alignItems: 'center', gap: 12, padding: 14 },
-  chips: { flexDirection: 'row', gap: 6 },
-  chip: { borderWidth: 1, borderColor: c.border, borderRadius: 9, paddingHorizontal: 10, paddingVertical: 5 },
-  chipText: { color: c.textDim, fontSize: 12.5, fontWeight: '700' },
 
   note: { marginHorizontal: 16, marginTop: 20, padding: 14, borderRadius: 12, borderWidth: 1, borderColor: c.border, backgroundColor: c.card },
   noteText: { color: c.textDim, fontSize: 12.5, lineHeight: 18 },

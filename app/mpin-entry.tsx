@@ -3,12 +3,13 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Animated, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { MpinInput } from '../components/auth/MpinInput';
 import { onboarding, verifyMpinRemote, onboardingError } from '../lib/onboarding';
+import { confirmAccountTakeover } from '../lib/accountData';
 
 export default function MpinEntry() {
   const { colors } = useTheme();
@@ -20,6 +21,10 @@ export default function MpinEntry() {
   const [error, setError] = useState<string | null>(null);
   const shake = useRef(new Animated.Value(0)).current;
 
+  // Opened without an account to sign in to: the PIN pad took digits and did
+  // nothing. Start from the landing screen, which finds the account.
+  useEffect(() => { if (!userId) router.replace('/onboard' as any); }, [userId, router]);
+
   const doShake = () => {
     shake.setValue(0);
     Animated.sequence([12, -12, 8, -8, 0].map(t =>
@@ -30,8 +35,13 @@ export default function MpinEntry() {
     if (busy || !userId) return;
     setBusy(true); setError(null);
     try {
+      // Another account's data is still on this phone → ask before it is erased.
+      if (!(await confirmAccountTakeover(userId))) { setMpin(''); return; }
       await verifyMpinRemote(userId, value);
       onboarding.reset();
+      // Drop the sign-in screens first: replace() swaps only this one and left
+      // the landing screen underneath, one Back press from the chat list.
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
       router.replace('/(tabs)/chats' as any);
     } catch (e: any) {
       setMpin('');

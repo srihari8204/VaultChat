@@ -3,9 +3,10 @@
 
 import { Stack } from 'expo-router';
 import React from 'react';
-import { FIN } from '../../constants/financeTheme';
+import { useFin } from '../../components/finance/ui';
 
 export default function FinanceLayout() {
+  const FIN = useFin();
   return (
     <Stack screenOptions={{ headerShown: false, contentStyle: { backgroundColor: FIN.bg } }}>
       <Stack.Screen name="index" />

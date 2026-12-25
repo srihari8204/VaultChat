@@ -3,9 +3,10 @@
 // banner, and once active the live map (NavMap) becomes the hero with the route,
 // destination, and a moving "you" dot. Real flow against self-hosted Valhalla.
 
-import React, { useState, useEffect } from 'react';
-import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Platform } from 'react-native';
+import React, { useState, useEffect, useRef } from 'react';
+import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Alert, ActivityIndicator, Platform, Linking } from 'react-native';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { geocodeSearch, type GeoHit } from '../lib/nav/geocode';
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
@@ -20,6 +21,12 @@ import NavMap from '../components/nav/NavMap';
 import { type NavProfile } from '../lib/nav/hapticLanguage';
 import { type DisplayMode } from '../lib/nav/hapticPlayer';
 import { type LatLng } from '../lib/nav/geo';
+import { friendlyError } from '../lib/friendlyError';
+import { getPosition } from '../lib/currentPosition';
+
+// A whole "lat, lng" entry — not any text that happens to contain "5, 12".
+const COORDS = /^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$/;
+const validCoords = (lat: number, lng: number) => Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
 
 const PROFILES: { key: NavProfile; label: string }[] = [
   { key: 'standard', label: 'Standard' }, { key: 'strong', label: 'Strong' },
@@ -35,6 +42,7 @@ const MODES: { key: DisplayMode; label: string }[] = [
 export default function NavigateScreen() {
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const s = useNavSettings();
   const banner = useNavBanner();
   const lock = useLockView();
@@ -44,7 +52,10 @@ export default function NavigateScreen() {
   const [dest, setDest] = useState<{ name: string; coords: LatLng } | null>(null);
   const [searching, setSearching] = useState(false);
   const [starting, setStarting] = useState(false);
+  const startingRef = useRef(false);
   const [preview, setPreview] = useState<NavGeo | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   useEffect(() => { loadNavSettings(); }, []);
 
@@ -56,10 +67,11 @@ export default function NavigateScreen() {
     let cancel = false;
     (async () => {
       let pos: LatLng | null = null;
-      try {
-        const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        pos = { lat: cur.coords.latitude, lng: cur.coords.longitude };
-      } catch { /* no permission/fix yet — still show the destination pin */ }
+      // No permission/fix yet (null) — still show the destination pin.
+      const fix = await getPosition({ accuracy: Location.Accuracy.Balanced });
+      // Only a current fix is drawn as "you"; an old one would put the dot, and
+      // the previewed route, somewhere you no longer are.
+      if (fix && !fix.stale) pos = { lat: fix.location.coords.latitude, lng: fix.location.coords.longitude };
       let shape: LatLng[] = [];
       if (pos) { try { shape = (await fetchRoute(pos, dest.coords, s.costing)).shape; } catch { /* route preview optional */ } }
       if (!cancel) setPreview({ shape, pos, dest: dest.coords, heading: 0 });
@@ -69,54 +81,94 @@ export default function NavigateScreen() {
   useEffect(() => {
     if (params.lat && params.lng) {
       const c = { lat: Number(params.lat), lng: Number(params.lng) };
-      if (Number.isFinite(c.lat) && Number.isFinite(c.lng)) setDest({ name: params.name || 'Destination', coords: c });
+      if (validCoords(c.lat, c.lng)) setDest({ name: params.name || 'Destination', coords: c });
     }
-  }, [params.lat, params.lng]);
+  }, [params.lat, params.lng, params.name]);
 
   // Type-ahead: debounced /nav/geocode suggestions (server-proxied Photon/OSM —
   // works on no-GMS where Location.geocodeAsync is dead). Coordinates still parse
   // instantly without any geocoder.
   const [sugs, setSugs] = useState<GeoHit[]>([]);
+  // The text a picked suggestion put in the box: not something to look up again.
+  const pickedRef = useRef('');
   useEffect(() => {
     const q = query.trim();
-    if (q.length < 3 || /(-?\d+(\.\d+)?)\s*,/.test(q)) { setSugs([]); return; }
+    // Coordinates being typed ("12.9, 77") need no suggestions.
+    if (q.length < 3 || q === pickedRef.current || /^-?\d+(\.\d*)?\s*(,\s*-?\d*(\.\d*)?)?$/.test(q)) { setSugs([]); return; }
+    let stale = false;   // a slower answer for older text must not replace a newer one
     const t = setTimeout(async () => {
       try {
         const near = await Location.getLastKnownPositionAsync().catch(() => null);
         const hits = await geocodeSearch(q, near ? { lat: near.coords.latitude, lng: near.coords.longitude } : null);
-        setSugs(hits);
-      } catch { setSugs([]); }
+        if (!stale) setSugs(hits);
+      } catch { if (!stale) setSugs([]); }
     }, 350);
-    return () => clearTimeout(t);
+    return () => { stale = true; clearTimeout(t); };
   }, [query]);
-  const pickSug = (h: GeoHit) => { setSugs([]); setQuery(h.label); setDest({ name: h.name || h.label, coords: { lat: h.lat, lng: h.lng } }); };
+  const pickSug = (h: GeoHit) => { pickedRef.current = h.label.trim(); setSugs([]); setQuery(h.label); setDest({ name: h.name || h.label, coords: { lat: h.lat, lng: h.lng } }); };
 
   const search = async () => {
     const q = query.trim();
-    if (!q) return;
+    if (!q || searching) return;
     // "lat, lng" works everywhere (no geocoder needed) — try it first.
-    const m = q.match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
-    if (m) { setDest({ name: q, coords: { lat: +m[1], lng: +m[2] } }); return; }
+    const m = q.match(COORDS);
+    if (m) {
+      if (!validCoords(+m[1], +m[2])) {
+        Alert.alert('Not a valid position', 'Latitude is between -90 and 90, longitude between -180 and 180.');
+        return;
+      }
+      setSugs([]); setDest({ name: q, coords: { lat: +m[1], lng: +m[2] } }); return;
+    }
     setSearching(true);
     try {
       const hits = await geocodeSearch(q).catch(() => [] as GeoHit[]);
+      if (!mounted.current) return;
       if (hits[0]) { pickSug(hits[0]); return; }
       const res = await Location.geocodeAsync(q);   // platform fallback (GMS devices)
+      if (!mounted.current) return;
       if (res[0]) setDest({ name: q, coords: { lat: res[0].latitude, lng: res[0].longitude } });
       else Alert.alert('Not found', 'No match — try a nearby landmark, or enter coordinates as "lat, lng".');
     } catch {
       Alert.alert('Search failed', 'Check your connection, or enter coordinates as "lat, lng".');
-    } finally { setSearching(false); }
+    } finally { if (mounted.current) setSearching(false); }
   };
 
   const start = async () => {
-    if (!dest) return;
+    if (!dest || startingRef.current) return;
+    startingRef.current = true;
     setStarting(true);
     try {
-      await startNavigation({ to: dest.coords, profile: s.profile, mode: s.mode, timing: s.timing, costing: s.costing, custom: s.custom });
+      // startNavigation() waits for a GPS fix with no time limit, which left this
+      // button spinning for good. Get the starting point here, bounded, and hand it over.
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.status !== 'granted') {
+        Alert.alert('Location permission needed', 'Allow location access for VaultChat to start navigation, then try again.', [
+          { text: 'Not now', style: 'cancel' },
+          { text: 'Open settings', onPress: () => { Linking.openSettings(); } },
+        ]);
+        return;
+      }
+      // The last known position is accepted as a starting point (the route is
+      // re-planned from the first live fix if you are not on it), but not one
+      // from long ago: that would plan a trip from somewhere else entirely.
+      const fix = await getPosition({ accuracy: Location.Accuracy.High, maxAgeMs: 10 * 60_000 });
+      if (!fix) {
+        Alert.alert("Couldn't get your location", 'Check that GPS / Location is turned on, then try again.', [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Try again', onPress: () => { start(); } },
+        ]);
+        return;
+      }
+      await startNavigation({
+        to: dest.coords, from: { lat: fix.location.coords.latitude, lng: fix.location.coords.longitude },
+        profile: s.profile, mode: s.mode, timing: s.timing, costing: s.costing, custom: s.custom,
+      });
     } catch (e: any) {
-      Alert.alert('Could not start', e?.message ?? 'Check location permission and that the routing engine is up.');
-    } finally { setStarting(false); }
+      Alert.alert('Could not start', friendlyError(e, "Couldn't start navigation. Check your connection and try again."));
+    } finally {
+      startingRef.current = false;
+      if (mounted.current) setStarting(false);
+    }
   };
 
   const Chip = ({ active, label, onPress }: { active: boolean; label: string; onPress: () => void }) => (
@@ -128,7 +180,7 @@ export default function NavigateScreen() {
 
   return (
     <View style={[st.screen, { backgroundColor: colors.bg }]}>
-      <Stack.Screen options={{ title: 'Navigate', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Navigate', headerTitleAlign: 'center' }} />
 
       {/* Live banner while navigating */}
       <NavBanner />
@@ -136,7 +188,7 @@ export default function NavigateScreen() {
       {banner.active ? (
         <View style={{ flex: 1 }}>
           <NavMap style={{ flex: 1 }} />
-          <View style={[st.sheet, { backgroundColor: colors.card, borderTopColor: colors.border }]}>
+          <View style={[st.sheet, { backgroundColor: colors.card, borderTopColor: colors.border, paddingBottom: 22 + insets.bottom }]}>
             <View style={{ flex: 1 }}>
               <Text numberOfLines={1} style={[st.sheetInstr, { color: colors.text }]}>
                 {banner.rerouting ? 'Rerouting…' : (banner.instruction || 'Continue')}
@@ -152,7 +204,7 @@ export default function NavigateScreen() {
           </View>
         </View>
       ) : (
-        <ScrollView contentContainerStyle={st.setup} keyboardShouldPersistTaps="handled">
+        <ScrollView contentContainerStyle={[st.setup, { paddingBottom: 48 + insets.bottom }]} keyboardShouldPersistTaps="handled">
           {/* Location Lock — geofence utility (openspec: location-lock) */}
           {LOCATION_LOCK && (
             <TouchableOpacity onPress={() => router.push('/location-lock')}
@@ -238,7 +290,7 @@ export default function NavigateScreen() {
           <TouchableOpacity disabled={!dest || starting} onPress={start}
             style={[st.startBtn, { backgroundColor: dest ? colors.primary : colors.border }]}>
             {starting ? <ActivityIndicator color="#fff" />
-              : <><Ionicons name="navigate" size={18} color="#fff" /><Text style={st.startTxt}>Start navigation</Text></>}
+              : <><Ionicons name="navigate" size={18} color={dest ? '#fff' : colors.textDim} /><Text style={[st.startTxt, !dest && { color: colors.textDim }]}>Start navigation</Text></>}
           </TouchableOpacity>
           {Platform.OS === 'ios' && <Text style={{ color: colors.text + '77', fontSize: 12, textAlign: 'center', marginTop: 10 }}>iOS plays intensity accents; Android plays the full vibration patterns.</Text>}
         </ScrollView>

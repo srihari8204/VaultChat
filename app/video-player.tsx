@@ -7,8 +7,7 @@ import {
   StatusBar, ActivityIndicator, Dimensions, Animated, PanResponder,
   Platform, Share,
 } from 'react-native';
-import { useTheme } from '../lib/theme';
-import { type Palette } from '../constants/theme';
+import { AuroraDark, type Palette } from '../constants/theme';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Video, ResizeMode, AVPlaybackStatus } from 'expo-av';
 import * as ScreenOrientation from 'expo-screen-orientation';
@@ -21,6 +20,15 @@ const BG = '#000000';
 const OVERLAY = 'rgba(0,0,0,0.55)';
 const SPEEDS = [0.5, 1, 1.25, 1.5, 2];
 
+// Where playback of this video was left. btoa() throws on any character
+// outside Latin-1, so a file with an accented or non-Latin name crashed the
+// screen as it opened; a plain hash has no such input.
+const positionKey = (uri: string) => {
+  let h = 5381;
+  for (let i = 0; i < uri.length; i++) h = ((h << 5) + h + uri.charCodeAt(i)) | 0;
+  return `vc_video_pos_${(h >>> 0).toString(36)}_${uri.length}`;
+};
+
 const formatTime = (ms: number) => {
   if (!ms || ms < 0) return '0:00';
   const totalSec = Math.floor(ms / 1000);
@@ -30,12 +38,12 @@ const formatTime = (ms: number) => {
 };
 
 function useS() {
-  const { colors } = useTheme();
+  // Always dark: the player surface is black in both themes.
+  const colors = AuroraDark;
   return useMemo(() => makeStyles(colors), [colors]);
 }
 
 export default function VideoPlayerScreen() {
-  const { colors } = useTheme();
   const styles = useS();
   const router = useRouter();
   const { uri, filename } = useLocalSearchParams();
@@ -65,8 +73,7 @@ export default function VideoPlayerScreen() {
   // Resume from last position
   useEffect(() => {
     if (!videoUri) return;
-    const key = `vc_video_pos_${btoa(videoUri).substring(0, 40)}`;
-    AsyncStorage.getItem(key).then(saved => {
+    AsyncStorage.getItem(positionKey(videoUri)).then(saved => {
       if (saved) {
         const pos = parseInt(saved, 10);
         if (pos > 1000 && videoRef.current) {
@@ -76,15 +83,24 @@ export default function VideoPlayerScreen() {
     }).catch(() => {});
   }, [videoUri]);
 
-  // Save position on unmount or pause
+  // Save the position when leaving. With positionMs as a dependency this ran
+  // on every progress tick (several storage writes a second, each one tick
+  // stale); the ref keeps the latest value for a single write.
+  const positionRef = useRef(0);
+  positionRef.current = positionMs;
   useEffect(() => {
     return () => {
-      if (videoUri && positionMs > 1000) {
-        const key = `vc_video_pos_${btoa(videoUri).substring(0, 40)}`;
-        AsyncStorage.setItem(key, String(positionMs)).catch(() => {});
+      if (videoUri && positionRef.current > 1000) {
+        AsyncStorage.setItem(positionKey(videoUri), String(positionRef.current)).catch(() => {});
       }
     };
-  }, [videoUri, positionMs]);
+  }, [videoUri]);
+
+  // Leaving by the Back gesture or button while in fullscreen left the whole
+  // app locked in landscape: only the close button restored portrait.
+  useEffect(() => () => {
+    ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP).catch(() => {});
+  }, []);
 
   // PiP state
   const [pipActive, setPipActive] = useState(false);
@@ -243,17 +259,21 @@ export default function VideoPlayerScreen() {
 
   const toggleMute = useCallback(async () => {
     if (!videoRef.current) return;
-    await videoRef.current.setIsMutedAsync(!isMuted);
-    setIsMuted(!isMuted);
+    try {
+      await videoRef.current.setIsMutedAsync(!isMuted);
+      setIsMuted(!isMuted);
+    } catch { /* not loaded yet */ }
   }, [isMuted]);
 
   const toggleFullscreen = useCallback(async () => {
-    if (isFullscreen) {
-      await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
-    } else {
-      await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT);
-    }
-    setIsFullscreen(!isFullscreen);
+    try {
+      if (isFullscreen) {
+        await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
+      } else {
+        await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT);
+      }
+      setIsFullscreen(!isFullscreen);
+    } catch { /* this device can't rotate (or refused): stay as we are */ }
   }, [isFullscreen]);
 
   const handleClose = useCallback(async () => {

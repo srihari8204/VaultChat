@@ -4,17 +4,20 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, SectionList, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 import { Avatar } from '../components/ui';
-import { attachmentUrl, listChats, type ChatSummary } from '../lib/chatService';
-import { searchAllMessages } from '../lib/localDb';
+import { attachmentUrl, listChats, looksEncrypted, type ChatSummary, type Message } from '../lib/chatService';
+import { getCachedMessagesByIds, searchAllMessages } from '../lib/localDb';
 import { setPendingJump } from '../lib/chatJump';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 
 function useS() {
   const { colors } = useTheme();
@@ -26,6 +29,37 @@ const titleOf = (c: ChatSummary) =>
 
 type MsgHit = { chatId: string; id: number; content: string; senderId: string | null; createdAt: string };
 
+// The on-device search matches the stored row as a string. That row can belong
+// to a locked or hidden chat, be view-once or already expired, or be a media
+// message whose stored content is JSON carrying the file's key next to its
+// caption. Only text the chat itself would show may appear as a result.
+async function visibleHits(rows: MsgHit[], q: string): Promise<MsgHit[]> {
+  const needle = q.toLowerCase();
+  const byChat = new Map<string, number[]>();
+  for (const r of rows) byChat.set(r.chatId, [...(byChat.get(r.chatId) ?? []), r.id]);
+  const shown = new Map<number, string>();
+  const now = Date.now();
+  for (const [chatId, ids] of byChat) {
+    if (await chatNeedsUnlock(chatId).catch(() => true)) continue;
+    const full: Message[] = await getCachedMessagesByIds(chatId, ids).catch(() => []);
+    for (const m of full) {
+      const c = m.content;
+      if (!c || m.deletedAt || m.meta?.viewOnce) continue;
+      if (m.expiresAt && new Date(m.expiresAt).getTime() <= now) continue;
+      if (looksEncrypted(c) || c.startsWith('🔒 unable to decrypt')) continue;
+      let text = c;
+      if (m.type !== 'text') {
+        try {
+          const j = JSON.parse(c);
+          if (j && typeof j === 'object') text = typeof j.t === 'string' ? j.t : '';
+        } catch { /* a plain caption */ }
+      }
+      if (text && text.toLowerCase().includes(needle)) shown.set(m.id, text);
+    }
+  }
+  return rows.filter(r => shown.has(r.id)).map(r => ({ ...r, content: shown.get(r.id)! }));
+}
+
 export default function SearchScreen() {
   const { colors } = useTheme();
   const S = useS();
@@ -34,31 +68,54 @@ export default function SearchScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [msgs, setMsgs] = useState<MsgHit[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);       // the chat list
+  const [searchError, setSearchError] = useState<unknown>(null);   // the message search
+  const [searching, setSearching] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const debounce = useRef<any>(null);
+  const cancelled = useRef(false);
+  const latestQuery = useRef('');
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [list, tok] = await Promise.all([listChats(), getAccessToken()]);
+      if (cancelled.current) return;
+      setChats(list);
+      setAuthHeader(tok ? `Bearer ${tok}` : null);
+      setLoadError(null);
+    } catch (e) {
+      if (!cancelled.current) setLoadError(e);
+    }
+    finally { if (!cancelled.current) setLoading(false); }
+  }, []);
 
   useEffect(() => {
-    let cancel = false;
-    (async () => {
-      try {
-        const [list, tok] = await Promise.all([listChats(), getAccessToken()]);
-        if (cancel) return;
-        setChats(list);
-        setAuthHeader(tok ? `Bearer ${tok}` : null);
-      } catch {}
-      finally { if (!cancel) setLoading(false); }
-    })();
-    return () => { cancel = true; };
+    cancelled.current = false;
+    load();
+    return () => { cancelled.current = true; };
+  }, [load]);
+
+  // A failure must not look like "no matches": keep it, so the screen can say
+  // the search failed. Results for a query the user has since changed are dropped.
+  const runSearch = useCallback((q: string) => {
+    setSearching(true);
+    searchAllMessages(q, 50)
+      .then(rows => visibleHits(rows, q))
+      .then(rows => { if (latestQuery.current === q) { setMsgs(rows); setSearchError(null); } })
+      .catch(e => { if (latestQuery.current === q) { setMsgs([]); setSearchError(e); } })
+      .finally(() => { if (latestQuery.current === q) setSearching(false); });
   }, []);
 
   // Debounced on-device message-content search.
   useEffect(() => {
     clearTimeout(debounce.current);
     const q = query.trim();
-    if (q.length < 2) { setMsgs([]); return; }
-    debounce.current = setTimeout(() => { searchAllMessages(q, 50).then(setMsgs).catch(() => setMsgs([])); }, 220);
+    latestQuery.current = q;
+    if (q.length < 2) { setMsgs([]); setSearchError(null); setSearching(false); return; }
+    debounce.current = setTimeout(() => runSearch(q), 220);
     return () => clearTimeout(debounce.current);
-  }, [query]);
+  }, [query, runSearch]);
 
   const chatTitle = useMemo(() => {
     const m = new Map<string, ChatSummary>();
@@ -78,6 +135,19 @@ export default function SearchScreen() {
     if (msgs.length) out.push({ title: 'Messages', kind: 'msg', data: msgs });
     return out;
   }, [filteredChats, msgs]);
+
+  // What went wrong, in words. The on-device search error is storage noise,
+  // not something to show, so it gets a fixed sentence.
+  const failure: string | null = loadError != null
+    ? friendlyError(loadError, "Couldn't load your chats.")
+    : searchError != null ? "Couldn't search your messages. Please try again."
+    : null;
+
+  const retry = () => {
+    if (loadError != null) load();
+    const q = query.trim();
+    if (searchError != null && q.length >= 2) runSearch(q);
+  };
 
   const openChat = (id: string, jumpTo?: number) => {
     if (jumpTo) setPendingJump(id, jumpTo);   // chat.tsx consumes this on focus → scrolls to the message
@@ -104,6 +174,10 @@ export default function SearchScreen() {
 
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 24 }} />
+      ) : sections.length === 0 && failure ? (
+        // With a query typed, a chat list that never loaded is a failed search
+        // too (filtering an empty list finds nothing) — say so, not "Nothing found".
+        <LoadError error={(query.trim() ? 'Search failed. ' : '') + failure} onRetry={retry} retrying={searching} />
       ) : sections.length === 0 ? (
         <View style={S.empty}>
           <Text style={S.emptyTitle}>{query.trim() ? 'Nothing found' : 'Search your chats'}</Text>
@@ -114,6 +188,8 @@ export default function SearchScreen() {
           sections={sections}
           keyExtractor={(item, i) => (item.id ?? '') + ':' + i}
           contentContainerStyle={{ paddingBottom: 40 }}
+          keyboardShouldPersistTaps="handled"
+          ListHeaderComponent={failure ? <LoadError compact error={failure} onRetry={retry} retrying={searching} /> : null}
           renderSectionHeader={({ section }) => <Text style={S.sectionLabel}>{section.title.toUpperCase()}</Text>}
           renderItem={({ item, section }) => {
             if (section.kind === 'chat') {

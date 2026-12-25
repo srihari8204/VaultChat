@@ -224,8 +224,16 @@ export async function getMedia(attachmentId: string, opts: MediaOpts & { cacheOn
   }).promise;
 
   if (res.statusCode && res.statusCode >= 400) {
+    // A refused download leaves the server's JSON error in the target file. A
+    // 410 carrying { revoked: true } is how a device that was offline when the
+    // sender revoked learns of it, so the key and local copies are destroyed
+    // here as on the encrypted download path.
+    let body: any = null;
+    if (res.statusCode === 410) { try { body = JSON.parse(await RNFS.readFile(path, 'utf8')); } catch {} }
     await RNFS.unlink(path).catch(() => {});
-    throw new Error(`attachment ${attachmentId} download failed (${res.statusCode})`);
+    let revoked = false;
+    try { revoked = await (await import('./protectedMedia')).handleFetchStatus(attachmentId, res.statusCode, body); } catch {}
+    throw Object.assign(new Error(`attachment ${attachmentId} download failed (${res.statusCode})`), { status: res.statusCode, revoked });
   }
   return `file://${path}`;
 }

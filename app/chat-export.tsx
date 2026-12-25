@@ -1,23 +1,52 @@
 // app/chat-export.tsx — Export Chat as Text/HTML (Postgres-backed).
 //
-// Pulls the full message history via GET /chats/:id/messages (keyset
-// pagination), formats it on-device, and shares via the system sheet.
-// Nothing leaves the device except through the user-initiated share.
+// Walks the message history via GET /chats/:id/messages (keyset pagination),
+// which is ciphertext, and fills in the text this device has ALREADY decrypted
+// (the local message store, then the per-message plaintext cache). Nothing is
+// decrypted here: bulk-decrypting old history advances the ratchet out of
+// order, tombstones what it cannot open and can reset the session with the
+// peer — not something an export may do. A message this device has never
+// opened is listed as unreadable; ciphertext and media keys are never written.
+// The file is formatted on-device and leaves only through the share sheet.
 
-import React, { useState , useMemo} from 'react';
+import React, { useEffect, useRef, useState , useMemo} from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, StatusBar, Alert, ActivityIndicator, Share,
+  View, Text, TouchableOpacity, StyleSheet, Alert, ActivityIndicator, Share,
 } from 'react-native';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as Sharing from 'expo-sharing';
 import { type Palette, BRAND_ACCENT } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { getMessages, type Message } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
+import { getChat, getMessages, looksEncrypted, type Message } from '../lib/chatService';
+import { getCachedMessagesByIds } from '../lib/localDb';
+import { unwrapPreview } from '../lib/linkPreview';
 import { getCurrentUserAsync } from './(constants)/authService';
 
 const PAGE = 200;
+const UNREADABLE = '[Encrypted message — not readable on this device]';
+// Exports are plain text. They are written to the cache directory (not backed
+// up, cleared by the OS and on account switch), and the previous one is removed
+// whenever this screen opens or a new export starts.
+const EXPORT_FILE = /^VaultChat_.*\.(txt|html)$/;
+
+async function removeOldExports(): Promise<void> {
+  // documentDirectory: where exports used to be written, and never removed.
+  for (const dir of [FileSystem.cacheDirectory, FileSystem.documentDirectory]) {
+    if (!dir) continue;
+    try {
+      for (const name of await FileSystem.readDirectoryAsync(dir)) {
+        if (EXPORT_FILE.test(name)) await FileSystem.deleteAsync(dir + name, { idempotent: true }).catch(() => {});
+      }
+    } catch { /* nothing to clean */ }
+  }
+}
+
+// One exported line. `text` is '' when there is nothing readable to print.
+interface ExportRow { m: Message; text: string; readable: boolean }
 
 function useS() {
   const { colors } = useTheme();
@@ -33,42 +62,87 @@ export default function ChatExportScreen() {
   const peerName = (params.peerName as string) || 'Chat';
 
   const [exporting, setExporting] = useState(false);
+  const inFlight = useRef(false);
   const [progress, setProgress] = useState('');
   const [msgCount, setMsgCount] = useState(0);
 
+  useEffect(() => { removeOldExports(); }, []);
+
+  // The readable text of a message, from what this device already holds.
+  // Returns null when it has never been decrypted here.
+  const plainOf = async (m: Message, local: Map<number, Message>): Promise<string | null> => {
+    const c = m.content;
+    if (!c) return '';
+    if (!looksEncrypted(c)) return unwrapPreview(c).text;            // pre-encryption history
+    const row = local.get(m.id);
+    if (row?.content && !looksEncrypted(row.content)) return unwrapPreview(row.content).text;
+    try {
+      const e2ee = await import('../services/crypto/e2eeSession.rn');
+      const pt = await e2ee.e2eeGetCached(chatId, m.id);
+      if (pt && pt !== e2ee.E2EE_UNDECRYPTABLE && !looksEncrypted(pt)) return unwrapPreview(pt).text;
+    } catch { /* no cached text */ }
+    return null;
+  };
+
+  // A media message's decrypted content is JSON that also carries the file's
+  // key. Only its caption may ever reach an export.
+  const captionOf = (plain: string): string => {
+    try {
+      const j = JSON.parse(plain);
+      if (j && typeof j === 'object') return typeof j.t === 'string' ? j.t : '';
+    } catch { /* a plain caption */ }
+    return plain;
+  };
+
+  const bodyOf = (m: Message, plain: string | null): { text: string; readable: boolean } => {
+    if (m.deletedAt) return { text: '[deleted]', readable: true };
+    // View-once media is listed, never described.
+    if (m.meta?.viewOnce) return { text: '[View-once media]', readable: true };
+    const label = (l: string, withCaption: boolean) => {
+      const cap = withCaption && plain ? captionOf(plain) : '';
+      return { text: cap ? `${l} ${cap}` : l, readable: true };
+    };
+    switch (m.type) {
+      case 'text':
+        if (plain == null) return { text: UNREADABLE, readable: false };
+        return { text: plain, readable: true };
+      case 'image': return label('[Image]', true);
+      case 'video': return label('[Video]', true);
+      case 'audio': return label('[Voice message]', false);
+      case 'file':
+      case 'vaultbeam': return label('[File]', m.type === 'file');
+      case 'location': return label('[Location]', false);
+      case 'sticker': return label('[Sticker]', false);
+      case 'poll': return label('[Poll]', true);
+      default: return { text: `[${m.type}]`, readable: true };
+    }
+  };
+
   // Fetch every message (oldest→newest) by walking the keyset cursor.
-  const fetchAll = async (): Promise<Message[]> => {
-    const all: Message[] = [];
+  const fetchAll = async (): Promise<{ rows: ExportRow[]; skipped: number }> => {
+    const rows: ExportRow[] = [];
+    let skipped = 0;
     let before: number | undefined;
     for (let i = 0; i < 500; i++) {
       const page = await getMessages(chatId, { before, limit: PAGE });
-      all.push(...page);
-      setMsgCount(all.length);
+      const local = new Map<number, Message>();
+      for (const r of await getCachedMessagesByIds(chatId, page.map(m => m.id)).catch(() => [] as Message[])) local.set(r.id, r);
+      for (const m of page) {
+        if (m.type === 'reaction') continue;                         // not a message of its own
+        // Disappearing messages are meant to go; a permanent copy defeats that.
+        if (m.expiresAt || m.vanishAfterRead) { skipped++; continue; }
+        const body = bodyOf(m, m.deletedAt ? '' : await plainOf(m, local));
+        rows.push({ m, ...body });
+      }
+      setMsgCount(rows.length);
       if (page.length < PAGE) break;
       before = page[page.length - 1].id; // oldest id in this (desc) page
     }
-    all.sort((a, b) => a.id - b.id);
-    return all;
+    rows.sort((a, b) => a.m.id - b.m.id);
+    return { rows, skipped };
   };
 
   const fmtTime = (iso: string) => { try { return new Date(iso).toLocaleString(); } catch { return ''; } };
-
-  const senderLabel = (m: Message, myId: string) => (m.senderId === myId ? 'You' : peerName);
-
-  const bodyOf = (m: Message): string => {
-    if (m.deletedAt) return '[deleted]';
-    switch (m.type) {
-      case 'text': return m.content || '';
-      case 'image': return '[Image]' + (m.content ? ' ' + m.content : '');
-      case 'video': return '[Video]' + (m.content ? ' ' + m.content : '');
-      case 'audio': return '[Voice message]';
-      case 'file': return '[File]' + (m.content ? ' ' + m.content : '');
-      case 'location': return '[Location]';
-      case 'sticker': return '[Sticker ' + (m.content || '') + ']';
-      case 'poll': return '[Poll] ' + (m.content || '');
-      default: return '[' + m.type + ']';
-    }
-  };
 
   const shareFile = async (filePath: string, mime: string, fallback: string) => {
     if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(filePath, { mimeType: mime });
@@ -76,44 +150,85 @@ export default function ChatExportScreen() {
   };
 
   const writeFile = async (ext: string, content: string) => {
-    const name = 'VaultChat_' + peerName.replace(/[^a-zA-Z0-9]/g, '_') + '_' + Date.now() + '.' + ext;
-    const filePath = FileSystem.documentDirectory + name;
+    const dir = FileSystem.cacheDirectory;
+    if (!dir) throw new Error('no cache directory');
+    const name = 'VaultChat_' + (peerName.replace(/[^a-zA-Z0-9]/g, '_').slice(0, 40) || 'Chat') + '_' + Date.now() + '.' + ext;
+    const filePath = dir + name;
     await FileSystem.writeAsStringAsync(filePath, content, { encoding: FileSystem.EncodingType.UTF8 });
     return filePath;
   };
 
-  const guard = async (fn: (msgs: Message[], myId: string) => Promise<void>) => {
-    if (!chatId) { Alert.alert('Export failed', 'Missing chat id.'); return; }
+  type Formatter = (x: { rows: ExportRow[]; skipped: number; unreadable: number; nameOf: (m: Message) => string; myId: string }) => Promise<void>;
+
+  const run = async (fn: Formatter) => {
+    if (inFlight.current) return;
+    if (!chatId) { Alert.alert('Export failed', 'Open this screen from a chat to export it.'); return; }
+    inFlight.current = true;
     setExporting(true);
     setProgress('Fetching messages…');
     setMsgCount(0);
     try {
       const me = await getCurrentUserAsync();
-      const msgs = await fetchAll();
-      setProgress('Formatting ' + msgs.length + ' messages…');
-      await fn(msgs, me?.id ?? '');
+      // Without knowing who "You" is, every line would be attributed to the peer.
+      if (!me?.id) throw new Error('not signed in');
+      await removeOldExports();
+      // Names for the sender column. In a group every other sender used to be
+      // printed under the group's own name.
+      const chat = await getChat(chatId);
+      const names = new Map<string, string>();
+      for (const mem of chat.members ?? []) names.set(mem.userId, mem.name || mem.email || '');
+      const nameOf = (m: Message) => m.senderId === me.id ? 'You'
+        : names.get(m.senderId) || (chat.type === 'group' ? 'Member' : peerName);
+
+      const { rows, skipped } = await fetchAll();
+      const unreadable = rows.filter(r => !r.readable).length;
+      setProgress('Formatting ' + rows.length + ' messages…');
+      await fn({ rows, skipped, unreadable, nameOf, myId: me.id });
       setProgress('');
     } catch (e: any) {
-      Alert.alert('Export failed', e?.message ?? 'Something went wrong');
+      Alert.alert('Export failed', friendlyError(e, "Couldn't export this chat. Please try again."));
     } finally {
+      inFlight.current = false;
       setExporting(false);
     }
   };
 
-  const exportAsText = () => guard(async (msgs, myId) => {
+  // Said before any file is written, not only in the small print below.
+  const guard = (fn: Formatter) => {
+    if (exporting) return;
+    Alert.alert(
+      'Export without encryption?',
+      'The exported file is plain text. Anyone who gets it — through the app you share it to, a backup or the device itself — can read this chat.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Export', style: 'destructive', onPress: () => { run(fn); } },
+      ],
+    );
+  };
+
+  const notes = (skipped: number, unreadable: number): string[] => {
+    const out: string[] = [];
+    if (unreadable) out.push(`${unreadable} encrypted message${unreadable === 1 ? ' has' : 's have'} not been opened on this device and could not be included.`);
+    if (skipped) out.push(`${skipped} disappearing message${skipped === 1 ? ' was' : 's were'} left out.`);
+    return out;
+  };
+
+  const exportAsText = () => guard(async ({ rows, skipped, unreadable, nameOf }) => {
     let text = 'VaultChat Export - ' + peerName + '\n';
     text += 'Exported: ' + new Date().toLocaleString() + '\n';
-    text += 'Messages: ' + msgs.length + '\n' + '='.repeat(50) + '\n\n';
-    for (const m of msgs) {
-      text += '[' + fmtTime(m.createdAt) + '] ' + senderLabel(m, myId) + ': ' + bodyOf(m) + '\n';
-      if (m.editedAt) text += '  (edited)\n';
+    text += 'Messages: ' + rows.length + '\n';
+    for (const n of notes(skipped, unreadable)) text += n + '\n';
+    text += '='.repeat(50) + '\n\n';
+    for (const { m, text: body } of rows) {
+      text += '[' + fmtTime(m.createdAt) + '] ' + nameOf(m) + ': ' + body + '\n';
+      if (m.editedAt && !m.deletedAt) text += '  (edited)\n';
     }
     setProgress('Saving file…');
     const filePath = await writeFile('txt', text);
     await shareFile(filePath, 'text/plain', text);
   });
 
-  const exportAsHTML = () => guard(async (msgs, myId) => {
+  const exportAsHTML = () => guard(async ({ rows, skipped, unreadable, nameOf, myId }) => {
     const esc = (str: string) => str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     let html = '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">';
     html += '<title>VaultChat Export</title><style>';
@@ -128,14 +243,16 @@ export default function ChatExportScreen() {
     html += '.meta{color:#777;font-size:10px;font-style:italic}';
     html += '</style></head><body>';
     html += '<div class="header"><h1>VaultChat</h1><p>Chat with ' + esc(peerName) + '</p>';
-    html += '<p>' + msgs.length + ' messages | Exported ' + new Date().toLocaleString() + '</p></div>';
-    for (const m of msgs) {
+    html += '<p>' + rows.length + ' messages | Exported ' + esc(new Date().toLocaleString()) + '</p>';
+    for (const n of notes(skipped, unreadable)) html += '<p>' + esc(n) + '</p>';
+    html += '</div>';
+    for (const { m, text: body } of rows) {
       const isMine = m.senderId === myId;
       html += '<div class="msg ' + (isMine ? 'mine' : 'peer') + '">';
-      if (!isMine) html += '<div class="sender">' + esc(senderLabel(m, myId)) + '</div>';
-      html += '<div>' + esc(bodyOf(m)).replace(/\n/g, '<br>') + '</div>';
-      html += '<div class="time">' + fmtTime(m.createdAt) + '</div>';
-      if (m.editedAt) html += '<div class="meta">(edited)</div>';
+      if (!isMine) html += '<div class="sender">' + esc(nameOf(m)) + '</div>';
+      html += '<div>' + esc(body).replace(/\n/g, '<br>') + '</div>';
+      html += '<div class="time">' + esc(fmtTime(m.createdAt)) + '</div>';
+      if (m.editedAt && !m.deletedAt) html += '<div class="meta">(edited)</div>';
       html += '</div>';
     }
     html += '</body></html>';
@@ -144,10 +261,13 @@ export default function ChatExportScreen() {
     await shareFile(filePath, 'text/html', 'VaultChat export');
   });
 
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(chatId);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
+
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" />
 
       <View style={s.header}>
         <TouchableOpacity onPress={() => router.back()} style={s.backBtn} hitSlop={10}>
@@ -162,7 +282,7 @@ export default function ChatExportScreen() {
           <Ionicons name="share-outline" size={26} color={colors.primary} />
           <View style={{ flex: 1, marginLeft: 12 }}>
             <Text style={s.infoTitle}>Export {peerName}</Text>
-            <Text style={s.infoDesc}>Save your conversation as a file you can share or keep as backup.</Text>
+            <Text style={s.infoDesc}>Save the messages this device can read as a file you can share or keep.</Text>
           </View>
         </View>
 
@@ -192,7 +312,7 @@ export default function ChatExportScreen() {
 
         <View style={s.noteBox}>
           <Text style={s.noteTitle}>Privacy Note</Text>
-          <Text style={s.noteDesc}>Exported files are NOT encrypted. Only export chats you&apos;re comfortable saving in plain text. The export happens entirely on your device.</Text>
+          <Text style={s.noteDesc}>Exported files are NOT encrypted. Only export chats you&apos;re comfortable saving in plain text. The file is put together on your device from messages it has already decrypted; photos, videos and files are listed but not included, and disappearing messages are left out. A copy stays in the app&apos;s temporary storage until you open this screen or export again.</Text>
         </View>
       </View>
     </View>
@@ -217,5 +337,5 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   progressCount: { color: c.textFaint, fontSize: 11, marginTop: 4 },
   noteBox: { marginTop: 24, backgroundColor: c.surface, borderRadius: 12, padding: 14, borderWidth: 1, borderColor: c.border },
   noteTitle: { color: c.danger, fontSize: 12, fontWeight: '800', marginBottom: 4 },
-  noteDesc: { color: c.textDim, fontSize: 11, lineHeight: 18 },
+  noteDesc: { color: c.textDim, fontSize: 12, lineHeight: 18 },
 });

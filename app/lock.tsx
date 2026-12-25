@@ -112,87 +112,80 @@ export default function LockScreen() {
     return () => loop.stop();
   }, [ringRotate]);
 
-  // Auto-trigger biometric
-  useEffect(() => {
-    const handleFailInEffect = () => {
-      const next = fails + 1;
-      setFails(next);
-      if (next >= 5) {
-        setStage("locked");
-        setError("Too many attempts. Locked for 30 minutes.");
-      }
-    };
-    const handleBiometric = async () => {
-      if (Platform.OS === 'web') { setStage("code"); return; }
-      setStage("scanning");
-      setError("");
-      try {
-        const supported = await LocalAuthentication.hasHardwareAsync();
-        const enrolled = await LocalAuthentication.isEnrolledAsync();
-        if (!supported || !enrolled) {
-          setStage("code");
-          return;
-        }
+  const mounted = useRef(true);
+  const prompting = useRef(false);
+  const verifying = useRef(false);
+  const failsRef = useRef(0);
+  const inputRef = useRef<TextInput>(null);
 
-        const result = await LocalAuthentication.authenticateAsync({
-          promptMessage: "Scan your face to open VaultChat",
-          fallbackLabel: "Use Secret Code",
-          cancelLabel: "Cancel",
-          disableDeviceFallback: false,
-        });
-
-        if (result.success) {
-          await recordAuthTime();
-          router.replace("/(tabs)/chats");
-        } else if ((result as any).error === "user_fallback") {
-          setStage("code");
-        } else {
-          handleFailInEffect();
-        }
-      } catch {
-        setStage("code");
-      }
-    };
-    setTimeout(() => handleBiometric(), 400);
-  }, [fails]);
+  const handleFail = () => {
+    const next = ++failsRef.current;
+    setFails(next);
+    if (next >= 5) {
+      setStage("locked");
+      setError("Too many failed attempts.");
+    }
+  };
 
   const handleBiometric = async () => {
     if (Platform.OS === 'web') { setStage("code"); return; }
+    if (prompting.current) return;   // one system prompt at a time
+    prompting.current = true;
     setStage("scanning");
     setError("");
     try {
       const supported = await LocalAuthentication.hasHardwareAsync();
       const enrolled = await LocalAuthentication.isEnrolledAsync();
+      if (!mounted.current) return;
       if (!supported || !enrolled) {
         setStage("code");
         return;
       }
 
       const result = await LocalAuthentication.authenticateAsync({
-        promptMessage: "Scan your face to open VaultChat",
+        promptMessage: "Unlock VaultChat",
         fallbackLabel: "Use Secret Code",
         cancelLabel: "Cancel",
         disableDeviceFallback: false,
       });
+      if (!mounted.current) return;
 
+      const why = (result as any).error;
       if (result.success) {
         await recordAuthTime();
         router.replace("/(tabs)/chats");
-      } else if ((result as any).error === "user_fallback") {
+      } else if (why === "user_fallback") {
         setStage("code");
+      } else if (why === "user_cancel" || why === "system_cancel" || why === "app_cancel") {
+        // Dismissing the prompt is not a failed attempt.
       } else {
         handleFail();
       }
     } catch {
-      setStage("code");
+      if (mounted.current) setStage("code");
+    } finally {
+      prompting.current = false;
     }
   };
 
+  // Ask once, when the screen opens. This used to run again after every failed
+  // or dismissed prompt, so cancelling brought the prompt straight back and
+  // five cancels ended on the "locked" page.
+  const promptRef = useRef(handleBiometric);
+  promptRef.current = handleBiometric;
+  useEffect(() => {
+    mounted.current = true;
+    const t = setTimeout(() => { promptRef.current(); }, 400);
+    return () => { mounted.current = false; clearTimeout(t); };
+  }, []);
+
   const handleCodeVerify = async () => {
     if (code.length < 4) {
-      setError("Enter your secret code (4-8 digits)");
+      setError("Enter your PIN or secret code (4-8 characters)");
       return;
     }
+    if (verifying.current) return;
+    verifying.current = true;
     try {
       // Check PIN first (4-6 digits)
       const { verifyPIN } = await import("./(constants)/authService");
@@ -231,15 +224,8 @@ export default function LockScreen() {
       setError("Wrong code. Try again.");
     } catch {
       setError("Verification failed. Try again.");
-    }
-  };
-
-  const handleFail = () => {
-    const next = fails + 1;
-    setFails(next);
-    if (next >= 5) {
-      setStage("locked");
-      setError("Too many attempts. Locked for 30 minutes.");
+    } finally {
+      verifying.current = false;
     }
   };
 
@@ -267,7 +253,7 @@ export default function LockScreen() {
       >
         {/* Time Display */}
         <View style={S.clockWrap}>
-          <Text style={S.clock}>{time}</Text>
+          <Text style={S.clock} numberOfLines={1} adjustsFontSizeToFit>{time}</Text>
           <Text style={S.date}>{today}</Text>
         </View>
 
@@ -311,7 +297,7 @@ export default function LockScreen() {
             </TouchableOpacity>
 
             <Text style={S.appName}>VaultChat</Text>
-            <Text style={S.hint}>Scan face to unlock</Text>
+            <Text style={S.hint}>Use Face ID or fingerprint to unlock</Text>
 
             <View style={S.actionGroup}>
               {/* Fingerprint button */}
@@ -321,7 +307,7 @@ export default function LockScreen() {
                 activeOpacity={0.7}
               >
                 <View style={S.fingerprintCircle}>
-                  <Text style={S.fingerprintIcon}>Use Fingerprint</Text>
+                  <Text style={S.fingerprintIcon}>Unlock with biometrics</Text>
                 </View>
               </TouchableOpacity>
 
@@ -341,10 +327,11 @@ export default function LockScreen() {
         {stage === "code" && (
           <View style={S.codeSection}>
             <Text style={S.appName}>VaultChat</Text>
-            <Text style={S.codeLabel}>Enter 8-digit Secret Code</Text>
+            <Text style={S.codeLabel}>Enter your PIN or secret code</Text>
 
-            {/* Dot indicators */}
-            <View style={S.dotsRow}>
+            {/* Dot indicators. Tapping them brings the keyboard back after it
+                was dismissed — the real input is invisible. */}
+            <TouchableOpacity style={S.dotsRow} activeOpacity={1} onPress={() => inputRef.current?.focus()}>
               {Array(8)
                 .fill(0)
                 .map((_, i) => (
@@ -365,9 +352,10 @@ export default function LockScreen() {
                     />
                   </View>
                 ))}
-            </View>
+            </TouchableOpacity>
 
             <TextInput
+              ref={inputRef}
               style={S.hiddenInput}
               value={code}
               onChangeText={(t) => {
@@ -389,9 +377,9 @@ export default function LockScreen() {
 
             {/* Verify Button */}
             <TouchableOpacity
-              style={[S.verifyBtn, code.length < 8 && S.verifyOff]}
+              style={[S.verifyBtn, code.length < 4 && S.verifyOff]}
               onPress={handleCodeVerify}
-              disabled={code.length < 8}
+              disabled={code.length < 4}
               activeOpacity={0.85}
             >
               <Text style={S.verifyTxt}>Verify</Text>
@@ -407,7 +395,7 @@ export default function LockScreen() {
               activeOpacity={0.7}
               style={S.backBtn}
             >
-              <Text style={S.backTxt}>Back to Face Scan</Text>
+              <Text style={S.backTxt}>Back to biometrics</Text>
             </TouchableOpacity>
           </View>
         )}
@@ -420,8 +408,15 @@ export default function LockScreen() {
                 <Text style={S.lockedX}>X</Text>
               </View>
             </View>
-            <Text style={[S.appName, { color: CLR.red }]}>Account Locked</Text>
+            <Text style={[S.appName, { color: CLR.red }]}>Locked</Text>
             <Text style={S.hint}>{error}</Text>
+            <TouchableOpacity
+              onPress={() => (router.canGoBack() ? router.back() : router.replace("/"))}
+              activeOpacity={0.7}
+              style={S.backBtn}
+            >
+              <Text style={S.backTxt}>Close</Text>
+            </TouchableOpacity>
           </View>
         )}
 

@@ -17,6 +17,8 @@ import { type Palette, brandAlpha } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
 import { Avatar } from '../../components/ui';
 import { getAccessToken } from '../../lib/api';
+import { friendlyError } from '../../lib/friendlyError';
+import { LoadError } from '../../components/ui/LoadError';
 import {
   archiveChat, attachmentUrl, listChats, listStoriesFeed, muteChat, pinChat, setHidden,
   type ChatSummary,
@@ -79,6 +81,7 @@ export default function ChatsScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [listFailed, setListFailed] = useState(false);   // the last list load failed (vs. a pin/mute error)
   const [refreshing, setRefreshing] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [folder, setFolder] = useState<FolderId>('all');
@@ -116,10 +119,12 @@ export default function ChatsScreen() {
         syncAllHistory(list.filter(c => !c.archived).map(c => c.id)).then(() => getLastMessagePerChat().then(setLastMsgs).catch(() => {})).catch(() => {});
       }
       setError(null);
+      setListFailed(false);
       // Publish total unread (non-archived) so the Chats tab can badge it.
       setUnreadTotal(list.reduce((n, c) => n + (c.archived ? 0 : (c.unreadCount > 0 ? 1 : 0)), 0));
     } catch (e: any) {
-      setError(e?.message ?? 'Failed to load chats');
+      setError(friendlyError(e, "Couldn't load your chats."));
+      setListFailed(true);
     }
   }, []);
 
@@ -181,6 +186,7 @@ export default function ChatsScreen() {
       try {
         if (await AsyncStorage.getItem('vc_restore_prompted')) return;
         const meta = await cloudBackupMeta();
+        if (meta.unknown) return;   // couldn't check (offline): ask again next launch, don't record "asked"
         await AsyncStorage.setItem('vc_restore_prompted', '1');
         if (meta.exists) {
           Alert.alert(
@@ -203,6 +209,7 @@ export default function ChatsScreen() {
     (async () => {
       try {
         const s = await getSocket();
+        if (cancelled) return;                     // unmounted while connecting: attach nothing
         const refresh = () => scheduleRefresh();   // P1.2: coalesced, history-free refetch
         const onPresence = (e: { userId: string; online: boolean; lastSeenAt: string | null }) => {
           if (!e?.userId) return;
@@ -227,12 +234,17 @@ export default function ChatsScreen() {
         s.on('presence_changed', onPresence);
         s.on('typing_start', onTyping);
         s.on('typing_stop', onTypingStop);
-        if (!cancelled) off = () => {
+        off = () => {
           s.off('new_message', refresh); s.off('message_deleted', refresh);
           s.off('message_edited', refresh); s.off('presence_changed', onPresence);
           s.off('typing_start', onTyping); s.off('typing_stop', onTypingStop);
         };
-      } catch (e: any) { if (!cancelled) setError(e?.message ?? 'Realtime unavailable'); }
+        if (cancelled) off();
+      } catch {
+        // The socket being down is ConnectionBanner's to report. Putting it in
+        // the list error showed a red bar over a list that had loaded fine, and
+        // nothing cleared it when the socket came back.
+      }
     })();
     return () => { cancelled = true; if (off) off(); };
   }, [scheduleRefresh]);
@@ -266,19 +278,19 @@ export default function ChatsScreen() {
     const next = !chat.pinned;
     patch(chat.id, { pinned: next });
     try { await pinChat(chat.id, next); await fetchList(); }
-    catch (e: any) { patch(chat.id, { pinned: !next }); setError(e?.message ?? 'Pin failed'); }
+    catch (e: any) { patch(chat.id, { pinned: !next }); setError(friendlyError(e, 'Pin failed')); }
   };
   const doMute = async (chat: ChatSummary) => {
     const next = !chat.muted;
     patch(chat.id, { muted: next });
     try { await muteChat(chat.id, next); await fetchList(); }
-    catch (e: any) { patch(chat.id, { muted: !next }); setError(e?.message ?? 'Mute failed'); }
+    catch (e: any) { patch(chat.id, { muted: !next }); setError(friendlyError(e, 'Mute failed')); }
   };
   const doArchive = async (chat: ChatSummary) => {
     const next = !chat.archived;
     patch(chat.id, { archived: next });
     try { await archiveChat(chat.id, next); await fetchList(); }
-    catch (e: any) { patch(chat.id, { archived: !next }); setError(e?.message ?? 'Archive failed'); }
+    catch (e: any) { patch(chat.id, { archived: !next }); setError(friendlyError(e, 'Archive failed')); }
   };
   const doDelete = (chat: ChatSummary) => {
     Alert.alert(
@@ -290,7 +302,7 @@ export default function ChatsScreen() {
           text: 'Delete', style: 'destructive', onPress: async () => {
             setChats(prev => prev.filter(c => c.id !== chat.id));
             try { await setHidden(chat.id, true); await fetchList(); }
-            catch (e: any) { setError(e?.message ?? 'Delete failed'); fetchList(); }
+            catch (e: any) { setError(friendlyError(e, 'Delete failed')); fetchList(); }
           },
         },
       ],
@@ -311,8 +323,12 @@ export default function ChatsScreen() {
   const bulkRun = async (fn: (id: string) => Promise<any>) => {
     const ids = [...selected];
     exitSelect();
-    for (const id of ids) { try { await fn(id); } catch {} }
-    fetchList();
+    let failed = 0;
+    for (const id of ids) { try { await fn(id); } catch { failed++; } }
+    // The reload puts back whatever the server refused; say so rather than
+    // letting those rows silently snap back.
+    await fetchList();
+    if (failed) setError(`Couldn't update ${failed} of ${ids.length} chat${ids.length > 1 ? 's' : ''}. Please try again.`);
   };
   const bulkPin     = () => bulkRun(id => { patch(id, { pinned: true });   return pinChat(id, true); });
   const bulkMute    = () => bulkRun(id => { patch(id, { muted: true });    return muteChat(id, true); });
@@ -324,8 +340,10 @@ export default function ChatsScreen() {
       { text: 'Delete', style: 'destructive', onPress: async () => {
         exitSelect();
         setChats(prev => prev.filter(c => !ids.includes(c.id)));
-        for (const id of ids) { try { await setHidden(id, true); } catch {} }
-        fetchList();
+        let failed = 0;
+        for (const id of ids) { try { await setHidden(id, true); } catch { failed++; } }
+        await fetchList();
+        if (failed) setError(`Couldn't delete ${failed} of ${ids.length} chat${ids.length > 1 ? 's' : ''}. Please try again.`);
       } },
     ]);
   };
@@ -388,7 +406,7 @@ export default function ChatsScreen() {
 
       <ConnectionBanner />
 
-      {error && <View style={S.errorBar}><Text style={S.errorTxt}>{error}</Text></View>}
+      {error && !(listFailed && chats.length === 0) && <View style={S.errorBar}><Text style={S.errorTxt}>{error}</Text></View>}
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={S.folderScroll} contentContainerStyle={S.folderRow}>
         {FOLDERS.map(f => {
@@ -407,7 +425,10 @@ export default function ChatsScreen() {
         })}
       </ScrollView>
 
-      {chats.length === 0 ? (
+      {chats.length === 0 && listFailed ? (
+        // Nothing saved and the load failed: that is not "No chats yet".
+        <LoadError style={{ flex: 1 }} error={error} fallback="Couldn't load your chats." onRetry={onRefresh} retrying={refreshing} />
+      ) : chats.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No chats yet</Text>
           <Text style={S.emptySub}>Tap the button below to start one.</Text>
@@ -511,7 +532,7 @@ export default function ChatsScreen() {
                   )}
                   <TouchableOpacity style={S.avActionBtn} onPress={() => go(() => isDirect
                     ? router.push({ pathname: '/contact-info' as any, params: { chatId: av.id, peerUid, peerName: avTitle } })
-                    : router.push({ pathname: '/group-info' as any, params: { chatId: av.id } }))}>
+                    : router.push({ pathname: '/group-info' as any, params: { id: av.id } }))}>
                     <Ionicons name="information-circle" size={22} color={colors.primary} /><Text style={S.avActionTxt}>Info</Text>
                   </TouchableOpacity>
                 </View>
@@ -619,7 +640,7 @@ const ChatRow = memo(function ChatRow({
             <Text style={S.rowName} numberOfLines={1}>{title}</Text>
             {chat.muted && <Ionicons name="volume-mute" size={15} color={colors.textFaint} style={{ marginLeft: 2 }} />}
             {chat.pinned && <Ionicons name="pin" size={14} color={colors.textFaint} style={{ marginLeft: 2 }} />}
-            <Text style={[S.rowTime, chat.unreadCount > 0 && { color: colors.primary, fontWeight: '700' }]}>{time}</Text>
+            <Text style={[S.rowTime, chat.unreadCount > 0 && { color: colors.primary, fontWeight: '700' }]} numberOfLines={1}>{time}</Text>
           </View>
           <View style={S.rowBottom}>
             {isTyping ? (
@@ -727,7 +748,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   rowPin: { fontSize: 11 },
   rowName: { color: c.text, fontSize: 16, fontWeight: '700', flexShrink: 1 },
   rowMuted: { fontSize: 12 },
-  rowTime: { color: c.textFaint, fontSize: 12, marginLeft: 'auto' },
+  rowTime: { color: c.textFaint, fontSize: 12, marginLeft: 'auto', flexShrink: 0 },
   rowBottom: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' },
   rowPreview: { color: c.textDim, fontSize: 14, flex: 1 },
   rowPreviewUnread: { color: c.text, fontWeight: '600' },

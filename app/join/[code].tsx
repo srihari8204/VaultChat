@@ -1,17 +1,19 @@
 // app/join/[code].tsx — redeem a group invite link and join.
 //
-// Reached two ways:
+// Reached three ways:
 //   1. Deep link  vaultchat://join/CODE  (and the https://vaultchat.app/join/CODE
 //      universal link once domain verification is live) — Expo Router maps the
 //      path straight here.
 //   2. In-app paste-to-join from /new-chat, which pushes /join/<code>.
+//   3. The in-app QR scanner (/qr-contact) reading an invite QR.
 //
 // Backed by POST /chats/join/:code (real redeem: atomic uses++, approval queue).
 // On success we land in the chat; if the group needs admin approval we tell the
 // user their request was sent.
 
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
-import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity, StatusBar } from 'react-native';
+import { friendlyError } from '../../lib/friendlyError';
+import React, { useState, useMemo, useCallback, useRef } from 'react';
+import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../../constants/theme';
@@ -19,6 +21,7 @@ import { useTheme } from '../../lib/theme';
 import { joinViaInvite } from '../../lib/chatService';
 
 type Phase =
+  | { kind: 'confirm' }
   | { kind: 'joining' }
   | { kind: 'pending' }
   | { kind: 'error'; message: string };
@@ -28,11 +31,16 @@ export default function JoinScreen() {
   const s = useS();
   const router = useRouter();
   const { code } = useLocalSearchParams<{ code: string }>();
-  const [phase, setPhase] = useState<Phase>({ kind: 'joining' });
+  // Start on a confirmation: opening a link must never join a group by itself
+  // (anyone can send one, and joining shows your name to the group).
+  const [phase, setPhase] = useState<Phase>({ kind: 'confirm' });
 
+  const redeeming = useRef(false);   // one redeem per tap: a second one spends another use of the link
   const redeem = useCallback(async () => {
+    if (redeeming.current) return;
     const clean = String(code ?? '').trim();
     if (!clean) { setPhase({ kind: 'error', message: 'This invite link is missing its code.' }); return; }
+    redeeming.current = true;
     setPhase({ kind: 'joining' });
     try {
       const res = await joinViaInvite(clean);
@@ -41,19 +49,32 @@ export default function JoinScreen() {
       // screen so Back doesn't bounce through the redeem flow.
       router.replace({ pathname: '/chat', params: { id: res.chatId } } as any);
     } catch (e: any) {
-      setPhase({ kind: 'error', message: e?.message ?? 'This link is invalid, expired, or revoked.' });
+      setPhase({ kind: 'error', message: friendlyError(e, 'This link is invalid, expired, or revoked.') });
+    } finally {
+      redeeming.current = false;
     }
   }, [code, router]);
-
-  useEffect(() => { redeem(); }, [redeem]);
 
   const goHome = () => router.replace('/(tabs)/chats' as any);
 
   return (
     <View style={s.container}>
       <Stack.Screen options={{ headerShown: false }} />
-      <StatusBar barStyle="light-content" />
       <View style={s.body}>
+        {phase.kind === 'confirm' && (
+          <>
+            <Ionicons name="people-outline" size={56} color={colors.primary} />
+            <Text style={s.title}>Join this group?</Text>
+            <Text style={s.sub}>You opened a group invite link. If you join, the members will see your name and profile photo.</Text>
+            <TouchableOpacity style={[s.cta, { backgroundColor: colors.primary }]} onPress={redeem} activeOpacity={0.85}>
+              <Text style={s.ctaTxt}>Join group</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={s.ghost} onPress={goHome} activeOpacity={0.7}>
+              <Text style={s.ghostTxt}>Not now</Text>
+            </TouchableOpacity>
+          </>
+        )}
+
         {phase.kind === 'joining' && (
           <>
             <ActivityIndicator size="large" color={colors.primary} />

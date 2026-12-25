@@ -14,6 +14,7 @@
 
 import { Platform } from 'react-native';
 import DeviceInfo from 'react-native-device-info';
+import * as Device from 'expo-device';
 import type { SecuritySignal, SecuritySignalType } from './riskEngine';
 import type { CollectorResult, Platform as PlatformKind } from './orchestrator';
 
@@ -40,19 +41,19 @@ export async function collectJsSignals(platform: PlatformKind): Promise<Collecto
   // Jailbreak (iOS) requires the native module; on Android it's not applicable.
   pending.add('JAILBREAK_DETECTED');
 
-  // ── Root (Android first pass via DeviceInfo) ─────────────────────
+  // ── Root (Android first pass) ────────────────────────────────────
+  // This used to call DeviceInfo.isRooted() / isAdbEnabled(), which the
+  // installed react-native-device-info does not have — both threw every time,
+  // so neither was ever checked without the native module. expo-device has a
+  // real (if coarse) root probe; USB debugging has no JS API at all and is
+  // reported by the native VaultShield scan only.
   if (platform === 'android') {
+    pending.add('ROOT_DETECTED');
+    pending.add('USB_DEBUGGING_ON');
     try {
-      const rooted = await (DeviceInfo as any).isRooted();
+      const rooted = await Device.isRootedExperimentalAsync();
       evaluated.push('ROOT_DETECTED');
-      if (rooted) signals.push({ type: 'ROOT_DETECTED', detail: 'DeviceInfo reported root indicators' });
-    } catch { /* leave ROOT_DETECTED unlisted → stays pending */ }
-
-    // ── USB debugging (ADB enabled) ────────────────────────────────
-    try {
-      const adb = await (DeviceInfo as any).isAdbEnabled();
-      evaluated.push('USB_DEBUGGING_ON');
-      if (adb) signals.push({ type: 'USB_DEBUGGING_ON', detail: 'ADB debugging is enabled' });
+      if (rooted) signals.push({ type: 'ROOT_DETECTED', detail: 'The device shows root indicators' });
     } catch { /* stays pending */ }
   } else {
     // Root/USB are Android concepts; on iOS they're handled by jailbreak/native.

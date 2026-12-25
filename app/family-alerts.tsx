@@ -90,7 +90,7 @@ export default function FamilyAlertsScreen() {
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
       <Stack.Screen options={{
-        title: 'Alerts', headerTitleAlign: 'center',
+        headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Alerts', headerTitleAlign: 'center',
         headerRight: () => (
           <TouchableOpacity onPress={confirmClear} style={{ paddingHorizontal: 8 }}>
             <Ionicons name="trash-outline" size={19} color={colors.textDim} />
@@ -136,7 +136,7 @@ export default function FamilyAlertsScreen() {
             })}
             style={[st.row, { borderColor: colors.border, backgroundColor: item.read ? 'transparent' : brandAlpha(0.05) }]}
           >
-            <View style={[st.icon, { backgroundColor: tint(item) + '22' }]}>
+            <View style={[st.icon, { backgroundColor: item.sev === 'critical' ? colors.danger + '22' : item.sev === 'important' ? brandAlpha(0.14) : colors.surface }]}>
               <Ionicons name={ICON_FOR[item.kind] ?? 'notifications'} size={17} color={tint(item)} />
             </View>
             <View style={{ flex: 1 }}>

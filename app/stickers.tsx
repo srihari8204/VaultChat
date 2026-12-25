@@ -11,21 +11,22 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useState , useMemo} from 'react';
+import { useCallback, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
   Dimensions,
   ScrollView,
-  StatusBar,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { sendMessage } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
 
 const { width: SW } = Dimensions.get('window');
 // 8 stickers per row, with padding/gaps factored in
@@ -55,14 +56,19 @@ export default function StickerPickerScreen() {
   const S = useS();
   const router = useRouter();
   const { chatId, peerName } = useLocalSearchParams<{ chatId?: string; peerName?: string }>();
+  const insets = useSafeAreaInsets();
   const [sending, setSending] = useState(false);
+  // The tiles are disabled by `sending` only after the next render; a second
+  // tile tapped before that sent a second sticker.
+  const sendingRef = useRef(false);
 
   const onPick = useCallback(async (emoji: string, packId: string) => {
     if (!chatId) {
       Alert.alert('No chat context', 'Open this picker from a chat.');
       return;
     }
-    if (sending) return;
+    if (sendingRef.current) return;
+    sendingRef.current = true;
     setSending(true);
     try {
       await sendMessage(chatId, emoji, 'sticker', {
@@ -70,16 +76,16 @@ export default function StickerPickerScreen() {
       });
       router.back();
     } catch (e: any) {
-      Alert.alert('Send failed', e?.message ?? 'Try again');
+      Alert.alert('Send failed', friendlyError(e, 'Couldn’t send this sticker.'));
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
-  }, [chatId, router, sending]);
+  }, [chatId, router]);
 
   return (
     <View style={S.screen}>
-      <StatusBar barStyle="light-content" />
-      <View style={S.header}>
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -90,7 +96,7 @@ export default function StickerPickerScreen() {
         {sending && <ActivityIndicator color={colors.primary} />}
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 + insets.bottom }}>
         {PACKS.map(pack => (
           <View key={pack.id} style={S.packBlock}>
             <Text style={S.packName}>{pack.name}</Text>
@@ -117,7 +123,7 @@ export default function StickerPickerScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   screen:       { flex: 1, backgroundColor: c.bg },
-  header:       { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
+  header:       { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
   backBtn:      { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   backTxt:      { color: c.text, fontSize: 26, fontWeight: '600' },
   title:        { color: c.text, fontSize: 22, fontWeight: '800' },

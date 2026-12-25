@@ -18,6 +18,7 @@ import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system/legacy';
 import { sendMediaMessage, type MediaType } from './sendMedia';
 import { type Message } from './chatService';
+import { getAccessToken } from './api';
 
 const STORAGE_KEY = 'vc_media_outbox_v1';
 const OUTBOX_DIR = (FileSystem as any).documentDirectory + 'outbox/';
@@ -65,6 +66,29 @@ async function load(): Promise<MediaOutboxItem[]> {
 }
 async function save(q: MediaOutboxItem[]): Promise<void> { try { await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(q)); } catch {} }
 
+// Every read-modify-write of the stored outbox goes through this chain (same as
+// messageQueue). Without it, a photo enqueued while another finished uploading
+// was overwritten by the stale snapshot and never sent — or a sent one came
+// back and sat "uploading" forever.
+let storeChain: Promise<unknown> = Promise.resolve();
+function mutate(fn: (q: MediaOutboxItem[]) => MediaOutboxItem[] | void): Promise<MediaOutboxItem[]> {
+  const run = storeChain.then(async () => {
+    const q = await load();
+    const next: MediaOutboxItem[] = fn(q) || q;
+    await save(next);
+    return next;
+  });
+  storeChain = run.catch(() => {});
+  return run;
+}
+
+// Only ever delete our own copy. When the copy could not be made the item
+// points at the file the user picked, which is not ours to remove.
+async function dropCopy(path: string): Promise<void> {
+  if (!path.startsWith(OUTBOX_DIR)) return;
+  await FileSystem.deleteAsync(path, { idempotent: true }).catch(() => {});
+}
+
 const inFlight = new Set<string>();
 const aborters = new Map<string, AbortController>();
 
@@ -93,7 +117,7 @@ export async function enqueueMedia(
     filename: file.filename, mime: file.mime, caption: opts.caption, viewOnce: opts.viewOnce,
     metaExtra: opts.metaExtra, attempts: 0, createdAt: Date.now(), lastError: null, state: 'pending',
   };
-  const q = await load(); q.push(item); await save(q);
+  await mutate(q => { q.push(item); });
   flush().catch(() => {});
   return item;
 }
@@ -106,20 +130,24 @@ export async function pendingForChat(chatId: string): Promise<MediaOutboxItem[]>
 /** User cancel: abort any in-flight upload (frees R2), delete the copy, drop it. */
 export async function cancelMedia(tempId: string): Promise<void> {
   aborters.get(tempId)?.abort();
-  const q = await load();
-  const item = q.find(m => m.tempId === tempId);
-  if (item) await FileSystem.deleteAsync(item.srcPath, { idempotent: true }).catch(() => {});
-  await save(q.filter(m => m.tempId !== tempId));
+  let item: MediaOutboxItem | undefined;
+  await mutate(q => {
+    item = q.find(m => m.tempId === tempId);
+    return q.filter(m => m.tempId !== tempId);
+  });
+  if (item) await dropCopy(item.srcPath);
 }
 
 /** Force a retry of a failed item. */
 export async function retryMedia(tempId: string): Promise<void> {
-  const q = await load();
-  const m = q.find(x => x.tempId === tempId);
-  if (!m) return;
-  m.attempts = 0; m.lastError = null; m.state = 'pending';
-  await save(q);
-  flush().catch(() => {});
+  let found = false;
+  await mutate(q => {
+    const m = q.find(x => x.tempId === tempId);
+    if (!m) return;
+    found = true;
+    m.attempts = 0; m.lastError = null; m.state = 'pending';
+  });
+  if (found) flush().catch(() => {});
 }
 
 // ── flush loop ──
@@ -130,10 +158,22 @@ export async function flush(): Promise<void> {
   if (flushing) return;
   flushing = true;
   try {
+    // Signed out: nothing can be sent, and every attempt would fail the same way.
+    if (!(await getAccessToken().catch(() => null))) return;
     const q = await load();
     let anyRetry = false;
+    const markFailed = async (item: MediaOutboxItem, error: string) => {
+      await mutate(cur => { const it = cur.find(m => m.tempId === item.tempId); if (it) { it.state = 'failed'; it.lastError = error; } });
+      emit('failed', { tempId: item.tempId, chatId: item.chatId, error });
+    };
     for (const item of q) {
       if (inFlight.has(item.tempId) || item.state === 'failed') continue;
+      // Cancelled since the snapshot above was read.
+      if (!(await load()).some(m => m.tempId === item.tempId)) continue;
+      // The bytes are gone (storage cleared, or the picker's file was evicted
+      // before a copy could be made): no retry can ever succeed.
+      const src: any = item.srcPath.startsWith('file:') ? await FileSystem.getInfoAsync(item.srcPath).catch(() => null) : null;
+      if (src && !src.exists) { await markFailed(item, 'The file for this message is no longer on this device.'); continue; }
       inFlight.add(item.tempId);
       const ac = new AbortController();
       aborters.set(item.tempId, ac);
@@ -144,20 +184,21 @@ export async function flush(): Promise<void> {
           { caption: item.caption, viewOnce: item.viewOnce, metaExtra: item.metaExtra, signal: ac.signal, clientId: item.clientId },
         );
         // Success → drop it + delete the durable copy.
-        await FileSystem.deleteAsync(item.srcPath, { idempotent: true }).catch(() => {});
-        await save((await load()).filter(m => m.tempId !== item.tempId));
+        await dropCopy(item.srcPath);
+        await mutate(cur => cur.filter(m => m.tempId !== item.tempId));
         emit('sent', { tempId: item.tempId, chatId: item.chatId, real });
       } catch (err: any) {
         if (ac.signal.aborted) { /* cancelMedia already removed it */ }
         else if (isPermanent(err?.status)) {
           // "Not sent" — mark failed (tap-to-retry), keep the copy for the retry.
-          const cur = await load(); const it = cur.find(m => m.tempId === item.tempId);
-          if (it) { it.state = 'failed'; it.lastError = err?.message ?? 'failed'; await save(cur); }
-          emit('failed', { tempId: item.tempId, chatId: item.chatId, error: err?.message ?? 'failed' });
+          await markFailed(item, err?.message ?? 'failed');
         } else {
           // Transient (offline / 5xx) → clock, retry forever.
-          const cur = await load(); const it = cur.find(m => m.tempId === item.tempId);
-          if (it) { it.attempts++; it.lastError = err?.message ?? null; await save(cur); anyRetry = true; }
+          const cur = await mutate(list => {
+            const it = list.find(m => m.tempId === item.tempId);
+            if (it) { it.attempts++; it.lastError = err?.message ?? null; }
+          });
+          if (cur.some(m => m.tempId === item.tempId)) anyRetry = true;
         }
       } finally { inFlight.delete(item.tempId); aborters.delete(item.tempId); }
     }

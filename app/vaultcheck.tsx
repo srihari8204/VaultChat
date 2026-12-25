@@ -9,26 +9,31 @@
 // what was checked, what was NOT checked, and the limits of the answer — every
 // time, not only when the news is bad.
 
+import { friendlyError } from '../lib/friendlyError';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View, Text, ScrollView, StyleSheet, ActivityIndicator, TouchableOpacity, Share, Alert,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import { getMedia } from '../lib/mediaStore';
 import { verifyMedia, formatReport, type VaultCheckReport } from '../lib/vaultcheck';
 
-const VERDICT_STYLE: Record<string, { icon: any; color: string; label: string }> = {
-  'likely-authentic': { icon: 'shield-checkmark', color: '#00D4AA', label: 'LIKELY AUTHENTIC' },
-  'unknown':          { icon: 'help-circle',      color: '#FFC53D', label: 'NOT VERIFIED' },
-  'likely-fake':      { icon: 'alert-circle',     color: '#FF3C6E', label: 'ALTERED' },
+// `color` suits the dark theme; `onLight` is a darker tone of the same hue —
+// the bright ones wash out on a light card (amber was ~1.3:1).
+const VERDICT_STYLE: Record<string, { icon: any; color: string; onLight: string; label: string }> = {
+  'likely-authentic': { icon: 'shield-checkmark', color: '#00D4AA', onLight: '#047857', label: 'LIKELY AUTHENTIC' },
+  'unknown':          { icon: 'help-circle',      color: '#FFC53D', onLight: '#B45309', label: 'NOT VERIFIED' },
+  'likely-fake':      { icon: 'alert-circle',     color: '#FF3C6E', onLight: '#BE123C', label: 'ALTERED' },
 };
 
 export default function VaultCheckScreen() {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();
   const { attachmentId, uri, msgType, mime, filename, isMine } = useLocalSearchParams();
 
   const kind: 'image' | 'video' = msgType === 'video' ? 'video' : 'image';
@@ -54,7 +59,7 @@ export default function VaultCheckScreen() {
         const r = await verifyMedia(local, kind);
         if (!cancelled) setReport(r);
       } catch (e: any) {
-        if (!cancelled) setError(e?.message || 'Verification failed');
+        if (!cancelled) setError(friendlyError(e, 'Verification failed'));
       }
     })();
     return () => { cancelled = true; };
@@ -66,12 +71,13 @@ export default function VaultCheckScreen() {
     catch { Alert.alert('Could not share', 'Try again.'); }
   }, [report]);
 
-  const v = report ? VERDICT_STYLE[report.verdict] : null;
+  const vs = report ? VERDICT_STYLE[report.verdict] : null;
+  const v = vs ? { ...vs, color: scheme === 'light' ? vs.onLight : vs.color } : null;
 
   return (
     <>
-      <Stack.Screen options={{ title: 'Verify media', headerBackTitle: 'Back' }} />
-      <ScrollView style={S.page} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Verify media', headerTitleAlign: 'center', headerBackTitle: 'Back' }} />
+      <ScrollView style={S.page} contentContainerStyle={{ padding: 16, paddingBottom: 40 + insets.bottom }}>
         {!report && !error && (
           <View style={S.loading}>
             <ActivityIndicator color={colors.primary} size="large" />
@@ -153,7 +159,7 @@ export default function VaultCheckScreen() {
             )}
 
             <TouchableOpacity style={S.shareBtn} onPress={onShare} activeOpacity={0.85}>
-              <Ionicons name="share-outline" size={16} color="#000" />
+              <Ionicons name="share-outline" size={16} color="#fff" />
               <Text style={S.shareTxt}>Share this report</Text>
             </TouchableOpacity>
 
@@ -208,6 +214,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
     backgroundColor: c.primary, borderRadius: 14, paddingVertical: 14, marginTop: 4,
   },
-  shareTxt: { color: '#000', fontSize: 14, fontWeight: '800' },
+  shareTxt: { color: '#fff', fontSize: 14, fontWeight: '800' },
   disclaimer: { color: c.textDim, fontSize: 11, lineHeight: 16, textAlign: 'center', marginTop: 14 },
 });

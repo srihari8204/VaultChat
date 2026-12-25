@@ -8,16 +8,21 @@
 import { Stack, useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Image, KeyboardAvoidingView, Platform,
+  ActivityIndicator, Alert, Image,
   ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { EmailAccountPicker } from '../components/auth/EmailAccountPicker';
 import { PhoneField, toE164 } from '../components/auth/PhoneField';
-import { lookupUser, onboarding, sendEmailOtp, onboardingError } from '../lib/onboarding';
+import { lookupUser, onboarding, sendEmailOtp } from '../lib/onboarding';
+import { friendlyError } from '../lib/friendlyError';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+// The server honours a confirmed email for 15 minutes; reuse it for the first 10
+// so there is still time to finish (the last step asks again if it runs out).
+const CONFIRMATION_REUSE_MS = 10 * 60_000;
 
 export default function OnboardLanding() {
   const { colors } = useTheme();
@@ -38,20 +43,34 @@ export default function OnboardLanding() {
     setBusy(true);
     try {
       const cleanEmail = email.trim().toLowerCase();
-      onboarding.set({ email: cleanEmail, phone: e164 });
+      // Came back here mid sign-up (to fix the mobile number, say) with this
+      // email confirmed minutes ago: that confirmation still stands. Asking for
+      // a new code every time ran into the server's three-codes-an-hour limit.
+      const prev = onboarding.get();
+      const confirmed = !!prev.emailTicket && prev.email === cleanEmail
+        && Date.now() - prev.emailTicketAt < CONFIRMATION_REUSE_MS;
+      onboarding.set({ email: cleanEmail, phone: e164, ...(confirmed ? {} : { emailTicket: '', emailTicketAt: 0 }) });
+      const signUp = async () => {
+        if (confirmed) { router.push('/onboard-profile' as any); return; }
+        await sendEmailOtp(cleanEmail);
+        router.push('/email-verify' as any);
+      };
       const r = await lookupUser(cleanEmail, e164);
-      if (r.exists && r.userId) {
+      // An account whose sign-up was never finished has no MPIN to enter:
+      // it goes back through sign-up, which picks that account up again.
+      if (r.exists && r.userId && r.onboardingComplete !== false) {
         router.push({ pathname: '/mpin-entry', params: { userId: r.userId } } as any);
+      } else if (r.exists) {
+        await signUp();
       } else if (r.conflict === 'phone') {
         Alert.alert('Mobile already registered', 'This mobile number is already registered with another email account. Use that email, or a different mobile number.');
       } else if (r.conflict === 'email') {
         Alert.alert('Email already registered', 'This email is already registered with another mobile number. Use that mobile number, or a different email.');
       } else {
-        await sendEmailOtp(cleanEmail);
-        router.push('/email-verify' as any);
+        await signUp();
       }
     } catch (e: any) {
-      Alert.alert('Could not continue', onboardingError(e, 'Please try again'));
+      Alert.alert('Could not continue', friendlyError(e, 'Please try again.'));
     } finally {
       setBusy(false);
     }
@@ -60,7 +79,7 @@ export default function OnboardLanding() {
   return (
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
           <View style={s.logoWrap}>
             <Image source={require('../assets/images/icon.png')} style={s.logo} />
@@ -89,7 +108,7 @@ export default function OnboardLanding() {
 
           <Text style={s.note}>We’ll text nothing — a one-time code goes to your email to confirm it’s you.</Text>
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

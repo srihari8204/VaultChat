@@ -33,7 +33,16 @@ export async function markViewedOnce(id: string): Promise<void> {
   const s = await load();
   if (s.has(id)) return;
   s.add(id);
+  for (const fn of [...listeners]) { try { fn(id); } catch {} }
   try { await AsyncStorage.setItem(KEY, JSON.stringify([...s])); } catch {}
+}
+
+const listeners = new Set<(id: string) => void>();
+/** Told the moment a message is marked viewed. The full-screen viewer marks it,
+ *  once the media is really on screen; the bubble behind it listens here. */
+export function onViewedOnce(fn: (id: string) => void): () => void {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
 }
 
 export default {};

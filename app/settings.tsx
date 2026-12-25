@@ -8,11 +8,13 @@
 //
 // No Firebase, no Firestore — pure Postgres + JWT.
 
+import { VB_AUTODOWNLOAD } from '../constants/flags';
 import * as FileSystem from 'expo-file-system/legacy';
-import { useRouter } from 'expo-router';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Sharing from 'expo-sharing';
 import { isMfaEnabled, enableMfa, disableMfa } from '../lib/mfa';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -25,10 +27,13 @@ import {
   View,
 } from 'react-native';
 import { logoutUser } from './(constants)/authService';
-import { api, getAccessToken } from '../lib/api';
+import { api, getAccessToken, getCachedUser } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { readCache } from '../lib/localCache';
+import { LoadError } from '../components/ui/LoadError';
 import { getAutoDownload, setAutoDownload, type AutoDownloadPolicy } from '../lib/mediaPrefs';
 import { useTheme, type ThemePref } from '../lib/theme';
-import { type Palette, brandAlpha } from '../constants/theme';
+import { type Palette } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 
 /** Memoized themed stylesheet for this screen. */
@@ -52,12 +57,20 @@ import { disconnect as disconnectSocket } from '../lib/socket';
 
 export default function SettingsScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const S = useS();
+  // `?section=blocked` (from the privacy dashboard) opens at the Blocked users list.
+  const { section } = useLocalSearchParams<{ section?: string }>();
+  const scrollRef = useRef<ScrollView>(null);
+  const jumpedToSection = useRef(false);
 
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [blocks,   setBlocks]   = useState<BlockedUser[]>([]);
   const [loading,  setLoading]  = useState(true);
+  const [settingsErr, setSettingsErr] = useState<unknown>(null);
+  const [blocksErr,   setBlocksErr]   = useState<unknown>(null);
+  const [retrying,    setRetrying]    = useState(false);
   const [saving,   setSaving]   = useState<null | keyof UserSettings>(null);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [profile, setProfile] = useState<{ name?: string; email?: string; status?: string; photoURL?: string } | null>(null);
@@ -65,52 +78,73 @@ export default function SettingsScreen() {
   useEffect(() => { getAutoDownload().then(setAutoDl); }, []);
   const autoDlLabel = (p: AutoDownloadPolicy) => p === 'never' ? 'Never' : p === 'wifi' ? 'Wi-Fi only' : 'Wi-Fi & mobile data';
 
-  // Initial fetch — settings + blocks in parallel + auth header + profile
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      try {
-        const [s, b, tok, p] = await Promise.all([
-          getSettings(), listBlocks(), getAccessToken(),
-          api<{ name?: string; email?: string; status?: string; photoURL?: string }>('/user/profile').catch(() => null),
-        ]);
-        if (cancel) return;
-        setSettings(s);
-        setBlocks(b);
-        setAuthHeader(tok ? `Bearer ${tok}` : null);
-        setProfile(p);
-      } catch (e: any) {
-        Alert.alert('Could not load settings', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
-      }
-    })();
-    return () => { cancel = true; };
+  // Fetch settings + blocks + auth header + profile in parallel. Each call
+  // fails on its own: one bad request must not blank the whole screen, so the
+  // rest (profile card, static rows) still renders and only the section that
+  // could not load shows a retry.
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    let sErr: unknown = null, bErr: unknown = null;
+    try {
+      const [s, b, tok, p] = await Promise.all([
+        getSettings().catch((e) => { sErr = e; return null; }),
+        listBlocks().catch((e) => { bErr = e; return null; }),
+        getAccessToken().catch(() => null),
+        api<{ name?: string; email?: string; status?: string; photoURL?: string }>('/user/profile').catch(() => null),
+      ]);
+      // Profile request failed → last profile the Profile tab cached, else the signed-in user.
+      const who = p ?? (await readCache<{ name?: string; email?: string; status?: string; photoURL?: string }>('my-profile'))
+        ?? (await getCachedUser().catch(() => null));
+      if (!alive.current) return;
+      if (s) setSettings(s);
+      if (b) setBlocks(b);
+      setSettingsErr(s ? null : sErr);
+      setBlocksErr(b ? null : bErr);
+      setAuthHeader(tok ? `Bearer ${tok}` : null);
+      if (who) setProfile(who);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, []);
+  useEffect(() => { load(); }, [load]);
+  const retryLoad = useCallback(() => { setRetrying(true); load(); }, [load]);
 
-  // Toggle one flag — optimistic, with rollback on failure.
+  // Toggle one flag — optimistic, with rollback on failure. One save at a time
+  // (a ref: two taps in the same frame both see the old `saving` state), and a
+  // rollback puts back only the keys that save touched, so it cannot undo a
+  // different setting that was saved meanwhile.
+  const savingRef = useRef(false);
   const toggle = useCallback(async (key: keyof UserSettings) => {
-    if (!settings || saving) return;
-    const next = { ...settings, [key]: !settings[key] };
-    setSettings(next);
+    if (!settings || savingRef.current) return;
+    savingRef.current = true;
+    const was = settings[key];
+    setSettings(cur => (cur ? { ...cur, [key]: !was } : cur));
     setSaving(key);
     try {
-      await updateSettings({ [key]: next[key] });
+      await updateSettings({ [key]: !was });
     } catch (e: any) {
-      setSettings(settings); // rollback
-      Alert.alert('Save failed', e?.message ?? 'Try again');
+      if (alive.current) setSettings(cur => (cur ? { ...cur, [key]: was } : cur));
+      Alert.alert('Save failed', friendlyError(e, "Couldn't save that setting."));
     } finally {
-      setSaving(null);
+      savingRef.current = false;
+      if (alive.current) setSaving(null);
     }
-  }, [settings, saving]);
+  }, [settings]);
 
   // Non-boolean settings (group-add policy, default timer) — optimistic save.
   const savePref = useCallback(async (patch: Partial<UserSettings>) => {
-    if (!settings) return;
-    const prev = settings;
-    setSettings({ ...settings, ...patch });
+    if (!settings || savingRef.current) return;
+    savingRef.current = true;
+    const was: Partial<UserSettings> = {};
+    for (const k of Object.keys(patch) as (keyof UserSettings)[]) (was as any)[k] = settings[k];
+    setSettings(cur => (cur ? { ...cur, ...patch } : cur));
     try { await updateSettings(patch); }
-    catch (e: any) { setSettings(prev); Alert.alert('Save failed', e?.message ?? 'Try again'); }
+    catch (e: any) {
+      if (alive.current) setSettings(cur => (cur ? { ...cur, ...was } : cur));
+      Alert.alert('Save failed', friendlyError(e, "Couldn't save that setting."));
+    }
+    finally { savingRef.current = false; }
   }, [settings]);
 
   const groupAddLabel = (p?: string) => p === 'nobody' ? 'Nobody' : p === 'contacts' ? 'My contacts' : 'Everyone';
@@ -122,9 +156,12 @@ export default function SettingsScreen() {
   // Device MFA (biometric / device PIN) — local + server mirror.
   const [mfaOn,   setMfaOn]   = useState(false);
   const [mfaBusy, setMfaBusy] = useState(false);
+  const mfaBusyRef = useRef(false);
   useEffect(() => { isMfaEnabled().then(setMfaOn); }, []);
   const toggleMfa = useCallback(async () => {
-    if (mfaBusy) return;
+    // A ref, so a double tap cannot start two changes (and two system prompts).
+    if (mfaBusyRef.current) return;
+    mfaBusyRef.current = true;
     setMfaBusy(true);
     try {
       if (mfaOn) { await disableMfa(); setMfaOn(false); }
@@ -133,9 +170,14 @@ export default function SettingsScreen() {
         if (ok) setMfaOn(true);
         else Alert.alert('Could not enable', 'No device biometrics/PIN found, or the prompt was dismissed.');
       }
-    } catch { Alert.alert('Error', 'Could not update MFA.'); }
-    finally { setMfaBusy(false); }
-  }, [mfaOn, mfaBusy]);
+    } catch (e) {
+      // enableMfa/disableMfa throw when the change did not go through. Show
+      // what this device really has now rather than what was tapped.
+      setMfaOn(await isMfaEnabled());
+      Alert.alert('Could not update MFA', friendlyError(e, "Couldn't change device MFA."));
+    }
+    finally { mfaBusyRef.current = false; setMfaBusy(false); }
+  }, [mfaOn]);
 
   // GDPR export → write to cache → share sheet (user picks where to save).
   const onExport = useCallback(async () => {
@@ -143,8 +185,17 @@ export default function SettingsScreen() {
     setExporting(true);
     try {
       const json = await exportMyData();
+      const dir   = (FileSystem as any).cacheDirectory as string;
+      // An export is a copy of the account in a plain file. It cannot be deleted
+      // the moment the share sheet closes (the app it went to may still be
+      // reading it), so at least never leave more than the latest one behind.
+      try {
+        for (const f of await FileSystem.readDirectoryAsync(dir)) {
+          if (/^vaultchat-export-\d+\.json$/.test(f)) await FileSystem.deleteAsync(dir + f, { idempotent: true });
+        }
+      } catch {}
       const fname = `vaultchat-export-${Date.now()}.json`;
-      const dest  = `${(FileSystem as any).cacheDirectory}${fname}`;
+      const dest  = `${dir}${fname}`;
       await (FileSystem as any).writeAsStringAsync(dest, json, { encoding: 'utf8' });
       if (await Sharing.isAvailableAsync()) {
         await Sharing.shareAsync(dest, { mimeType: 'application/json', dialogTitle: 'Save your VaultChat data' });
@@ -152,7 +203,7 @@ export default function SettingsScreen() {
         Alert.alert('Saved', `Export saved to ${dest}`);
       }
     } catch (e: any) {
-      Alert.alert('Export failed', e?.message ?? 'Try again');
+      Alert.alert('Export failed', friendlyError(e, "Couldn't export your data."));
     } finally {
       setExporting(false);
     }
@@ -182,7 +233,7 @@ export default function SettingsScreen() {
                       router.replace('/onboard' as any);
                     } catch (e: any) {
                       setDeleting(false);
-                      Alert.alert('Delete failed', e?.message ?? 'Try again');
+                      Alert.alert('Delete failed', friendlyError(e, "Couldn't delete your account."));
                     }
                   }
                 },
@@ -202,24 +253,44 @@ export default function SettingsScreen() {
             await unblockUser(u.userId);
             setBlocks(prev => prev.filter(x => x.userId !== u.userId));
           } catch (e: any) {
-            Alert.alert('Could not unblock', e?.message ?? 'Try again');
+            Alert.alert('Could not unblock', friendlyError(e, "Couldn't unblock this user."));
           }
         }
       },
     ]);
   }, []);
 
-  if (loading || !settings) {
+  if (loading) {
+    // Keep the way out on screen while the first load is still running.
     return (
-      <View style={[S.screen, S.center]}>
-        <ActivityIndicator color={colors.primary} size="large" />
+      <View style={S.screen}>
+        <View style={[S.header, { paddingTop: insets.top + 12 }]}>
+          <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn} activeOpacity={0.7}>
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={S.title}>Settings</Text>
+        </View>
+        <View style={[S.center, { flex: 1 }]}>
+          <ActivityIndicator color={colors.primary} size="large" />
+        </View>
       </View>
     );
   }
 
   return (
-    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 }}>
-      <View style={S.header}>
+    <ScrollView
+      ref={scrollRef}
+      style={S.screen}
+      contentContainerStyle={{ paddingBottom: 64 + insets.bottom }}
+      onContentSizeChange={() => {
+        // Blocked users is the last section, so the end of the list is where it is.
+        if (section === 'blocked' && !jumpedToSection.current) {
+          jumpedToSection.current = true;
+          scrollRef.current?.scrollToEnd({ animated: false });
+        }
+      }}
+    >
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn} activeOpacity={0.7}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
@@ -232,7 +303,7 @@ export default function SettingsScreen() {
           {profile?.photoURL && authHeader ? (
             <Image source={{ uri: attachmentUrl(profile.photoURL), headers: { Authorization: authHeader } }} style={S.profileAvatarImg} />
           ) : (
-            <Text style={S.profileAvatarTxt}>{(profile?.name || profile?.email || '?').trim()[0].toUpperCase()}</Text>
+            <Text style={S.profileAvatarTxt}>{(profile?.name?.trim() || profile?.email?.trim() || '?')[0].toUpperCase()}</Text>
           )}
         </View>
         <View style={{ flex: 1 }}>
@@ -270,6 +341,9 @@ export default function SettingsScreen() {
       <View style={S.section}>
         <Text style={S.label}>PRIVACY</Text>
 
+        {!settings ? (
+          <LoadError compact error={settingsErr} fallback="Couldn't load your privacy settings." onRetry={retryLoad} retrying={retrying} />
+        ) : (<>
         <ToggleRow
           title="Discoverable by phone"
           sub="Allow others who have your number to find your VaultChat account when they tap Contacts."
@@ -291,13 +365,9 @@ export default function SettingsScreen() {
           busy={saving === 'readReceipts'}
           onValueChange={() => toggle('readReceipts')}
         />
-        <ToggleRow
-          title="Show profile photo to everyone"
-          sub="When off, only people you've chatted with see your photo."
-          value={settings.profilePhotoVisible}
-          busy={saving === 'profilePhotoVisible'}
-          onValueChange={() => toggle('profilePhotoVisible')}
-        />
+        {/* No "Show profile photo" switch: the server stores that flag but
+            nothing reads it when photos are served, so it would promise a
+            privacy the app does not give. */}
         <TouchableOpacity style={S.prefRow} activeOpacity={0.7} onPress={() => Alert.alert('Who can add me to groups', undefined, [
           { text: 'Everyone', onPress: () => savePref({ groupAddPolicy: 'everyone' }) },
           { text: 'My contacts', onPress: () => savePref({ groupAddPolicy: 'contacts' }) },
@@ -323,6 +393,7 @@ export default function SettingsScreen() {
           </View>
           <Ionicons name="chevron-forward" size={18} color={colors.textDim} />
         </TouchableOpacity>
+        </>)}
       </View>
 
       <View style={S.section}>
@@ -339,11 +410,11 @@ export default function SettingsScreen() {
       <View style={S.section}>
         <Text style={S.label}>PRIVACY & SECURITY</Text>
         <View style={S.linkCard}>
-          <LinkRow icon="shield-checkmark-outline" title="Vault features" sub="Screenshot alerts, disappearing messages, incognito keyboard" onPress={() => router.push('/vault-features' as any)} />
+          <LinkRow icon="shield-checkmark-outline" title="Vault features" sub="Temp chat codes, disappearing messages, decoy PIN" onPress={() => router.push('/vault-features' as any)} />
           <LinkRow icon="speedometer-outline" title="Privacy dashboard" sub="Your privacy score and what is protecting you" onPress={() => router.push('/privacy-dashboard' as any)} />
           <LinkRow icon="checkmark-done-outline" title="Read receipts" sub="Control who sees when you have read a message" onPress={() => router.push('/receipt-control' as any)} />
-          <LinkRow icon="time-outline" title="Last seen & online" sub="Who can see when you were last active" onPress={() => router.push('/last-seen-privacy' as any)} />
-          <LinkRow icon="flame-outline" title="Memory Shield" sub="Panic wipe, auto-destruct, failed-login limit" onPress={() => router.push('/memoryshield' as any)} last />
+          <LinkRow icon="time-outline" title="Last seen & privacy" sub="Last seen, read receipts, who can find you" onPress={() => router.push('/last-seen-privacy' as any)} />
+          <LinkRow icon="flame-outline" title="Memory Shield" sub="Erase VaultChat from this phone" onPress={() => router.push('/memoryshield' as any)} last />
         </View>
       </View>
 
@@ -353,13 +424,13 @@ export default function SettingsScreen() {
           <LinkRow icon="notifications-outline" title="Notifications & Sounds" sub="Message tones, ringtone, vibration" onPress={() => router.push('/notification-sounds' as any)} />
           <LinkRow icon="call-outline" title="Call reliability" sub="Make calls ring when the app is closed" onPress={() => router.push('/call-reliability' as any)} />
           <LinkRow icon="cloud-upload-outline" title="Chat backup" sub="Encrypted backup to cloud or file" onPress={() => router.push('/chat-backup' as any)} />
-          <LinkRow icon="cube-outline" title="VaultBeam auto-download" sub="Auto-accept incoming files by network, sender & size" onPress={() => router.push('/vaultbeam-settings' as any)} />
+          {VB_AUTODOWNLOAD && <LinkRow icon="cube-outline" title="VaultBeam auto-download" sub="Auto-accept incoming files by network, sender & size" onPress={() => router.push('/vaultbeam-settings' as any)} />}
           <LinkRow icon="time-outline" title="Scheduled messages" sub="Messages waiting to send later" onPress={() => router.push('/scheduled' as any)} />
           <LinkRow icon="bookmark-outline" title="Bookmarks" sub="Messages you've saved across chats" onPress={() => router.push('/bookmarks' as any)} />
           <LinkRow icon="alarm-outline" title="Message reminders" sub="Notifications you've scheduled" onPress={() => router.push('/message-reminder' as any)} />
           <LinkRow icon="eye-off-outline" title="Hidden chats" sub="PIN-gated chats, hidden from the list" onPress={() => router.push('/hidden-chats' as any)} />
+          <LinkRow icon="lock-closed-outline" title="Chat locks" sub="Lock individual chats with fingerprint or PIN" onPress={() => router.push('/app-lock-chats' as any)} />
           <LinkRow icon="desktop-outline" title="Active devices" sub="Where you're signed in" onPress={() => router.push('/login-history' as any)} />
-          <LinkRow icon="mail-unread-outline" title="Message requests" sub="Messages from people you have not accepted" onPress={() => router.push('/msgrequests' as any)} />
           <LinkRow icon="pie-chart-outline" title="Storage & data" sub="What is using space on this device" onPress={() => router.push('/storage-manager' as any)} />
           <LinkRow icon="cloud-offline-outline" title="Offline mode" sub="What works without a connection, and the pending queue" onPress={() => router.push('/offline-mode' as any)} />
           <LinkRow icon="glasses-outline" title="Ghost Mode contacts" sub="Hidden online, typing, read, last-seen" onPress={() => router.push('/ghost-mode' as any)} />
@@ -380,8 +451,10 @@ export default function SettingsScreen() {
 
       <View style={S.section}>
         <Text style={S.label}>BLOCKED USERS</Text>
-        {blocks.length === 0 ? (
-          <Text style={S.emptySub}>You haven't blocked anyone. To block someone, open their chat → menu → Block.</Text>
+        {blocksErr ? (
+          <LoadError compact error={blocksErr} fallback="Couldn't load your blocked users." onRetry={retryLoad} retrying={retrying} />
+        ) : blocks.length === 0 ? (
+          <Text style={S.emptySub}>You haven&apos;t blocked anyone. To block someone, open their chat → menu → Block.</Text>
         ) : (
           blocks.map(u => (
             <View key={u.userId} style={S.blockRow}>
@@ -392,7 +465,7 @@ export default function SettingsScreen() {
                     style={S.blockAvatarImg}
                   />
                 ) : (
-                  <Text style={S.blockAvatarTxt}>{(u.name || u.email || '?').trim()[0].toUpperCase()}</Text>
+                  <Text style={S.blockAvatarTxt}>{(u.name?.trim() || u.email?.trim() || '?')[0].toUpperCase()}</Text>
                 )}
               </View>
               <View style={{ flex: 1 }}>
@@ -507,7 +580,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.bg },
   center:        { justifyContent: 'center', alignItems: 'center' },
 
-  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingTop: 56, paddingBottom: 12, gap: 8 },
+  header:        { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 12, paddingBottom: 12, gap: 8 },
   backBtn:       { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },

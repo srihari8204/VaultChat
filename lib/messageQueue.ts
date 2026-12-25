@@ -18,7 +18,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import NetInfo from '@react-native-community/netinfo';
 import * as Crypto from 'expo-crypto';
-import { api } from './api';
+import { api, getAccessToken } from './api';
 import { encryptForChat, cacheOwnPlaintext, editMessage, deleteMessage, type Message } from './chatService';
 import { wrapWithPreview } from './linkPreview';
 import { type MsgState } from './messageState';
@@ -64,14 +64,15 @@ export interface QueuedMessage {
   attempts:  number;
   createdAt: number;
   lastError: string | null;
-  state?:    MsgState;               // QUEUED | WAITING_KEYS (clock in both cases)
+  state?:    MsgState;               // QUEUED | WAITING_KEYS (clock in both cases) | FAILED (server refused it)
 }
 
 // ─── Tiny event bus (avoids a dependency) ─────────────────────
 type QueueEvents = {
   pending: { msg: QueuedMessage };
   sent:    { tempId: string; chatId: string; real: Message | null }; // null = delete (no row)
-  failed:  { tempId: string; chatId: string; error: string };
+  // op/targetId let the screen undo an optimistic edit or delete the server refused.
+  failed:  { tempId: string; chatId: string; error: string; op: 'send' | 'edit' | 'delete'; targetId: number | null };
   retry:   { tempId: string; chatId: string; attempt: number };
 };
 type Listener<T> = (data: T) => void;
@@ -98,6 +99,21 @@ async function save(q: QueuedMessage[]): Promise<void> {
   try { await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(q)); } catch {}
 }
 
+// Every read-modify-write of the stored queue goes through this chain. Without
+// it, an enqueue() that lands while flush() is awaiting a POST is overwritten
+// when flush saves its (stale) snapshot — the message is silently lost.
+let storeChain: Promise<unknown> = Promise.resolve();
+function mutate(fn: (q: QueuedMessage[]) => QueuedMessage[] | void): Promise<QueuedMessage[]> {
+  const run = storeChain.then(async () => {
+    const q = await load();
+    const next: QueuedMessage[] = fn(q) || q;
+    await save(next);
+    return next;
+  });
+  storeChain = run.catch(() => {});
+  return run;
+}
+
 function newTempId(): string {
   return 'temp_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
 }
@@ -122,9 +138,7 @@ function baseItem(chatId: string): QueuedMessage {
 }
 
 async function enqueue(msg: QueuedMessage): Promise<QueuedMessage> {
-  const q = await load();
-  q.push(msg);
-  await save(q);
+  await mutate(q => { q.push(msg); });
   emit('pending', { msg });
   flush().catch(() => {});   // background — don't make the caller wait
   return msg;
@@ -174,22 +188,26 @@ export async function enqueueDelete(
 
 /** Cancel a pending or failed message. */
 export async function cancel(tempId: string): Promise<void> {
-  const q = await load();
-  await save(q.filter(m => m.tempId !== tempId));
+  await mutate(q => q.filter(m => m.tempId !== tempId));
 }
 
 /** Force a retry on a specific tempId (e.g. user tapped Retry on a failed bubble). */
 export async function retry(tempId: string): Promise<void> {
-  const q = await load();
-  const m = q.find(x => x.tempId === tempId);
-  if (!m) return;
-  m.attempts = 0;
-  m.lastError = null;
-  await save(q);
-  flush().catch(() => {});
+  let found = false;
+  await mutate(q => {
+    const m = q.find(x => x.tempId === tempId);
+    if (!m) return;
+    found = true;
+    m.attempts = 0;
+    m.lastError = null;
+    m.state = 'QUEUED';                  // a FAILED item is skipped by flush until this
+  });
+  if (found) flush().catch(() => {});
 }
 
 /** Pending 'send' entries for a chat (text + reaction) for initial-render restore.
+ *  Includes messages the server refused (state 'FAILED') so their bubble, and
+ *  the text in it, is still there to retry or delete after a restart.
  *  edit/delete ops mutate an existing row by id and carry no bubble, so they're
  *  excluded here — they still flush from the queue in the background.
  *  ponytail: a pending edit/delete isn't re-applied optimistically after a cold
@@ -204,6 +222,7 @@ export async function pendingForChat(chatId: string): Promise<QueuedMessage[]> {
 // ─── Flush loop ───────────────────────────────────────────────
 
 let flushing = false;
+let flushAgain = false;   // an enqueue/retry arrived mid-flush
 let flushScheduled: any = null;
 
 async function postOnce(item: QueuedMessage): Promise<Message | null> {
@@ -261,44 +280,69 @@ async function postOnce(item: QueuedMessage): Promise<Message | null> {
 
 /**
  * Attempt to send every queued message. Each entry tries once per flush
- * call. On transient failure, scheduleNextFlush() arranges a retry with
- * backoff. On 5 failures the entry is marked failed and emitted.
+ * call. A transient failure is retried with backoff for as long as it takes;
+ * only a refusal by the server marks the entry failed.
  */
 export async function flush(): Promise<void> {
-  if (flushing) return;
+  if (flushing) { flushAgain = true; return; }
   flushing = true;
   try {
-    const q = await load();
-    if (q.length === 0) return;
-
-    const remaining: QueuedMessage[] = [];
-    for (const item of q) {
-      try {
-        const real = await postOnce(item);
-        emit('sent', { tempId: item.tempId, chatId: item.chatId, real });
-      } catch (err: any) {
-        item.lastError = err?.message ?? 'unknown error';
-        if (isPermanent(err?.status)) {
-          // "Not sent" — the only case WhatsApp turns a message red. Drop from
-          // the queue; the UI keeps a failed bubble with tap-to-retry.
-          item.state = 'FAILED';
-          emit('failed', { tempId: item.tempId, chatId: item.chatId, error: item.lastError });
-          continue;
+    // Loop so anything enqueued while a POST was in flight is picked up by this
+    // same run (its own flush() call returned early at the guard above).
+    const tried = new Set<string>();
+    let worstAttempts = 0;
+    // Signed out: nothing can be sent, and every attempt would fail the same way.
+    if (!(await getAccessToken().catch(() => null))) return;
+    for (;;) {
+      flushAgain = false;
+      const batch = (await load()).filter(m => !tried.has(m.tempId) && m.state !== 'FAILED');
+      if (batch.length === 0) break;
+      for (const item of batch) {
+        tried.add(item.tempId);
+        try {
+          const real = await postOnce(item);
+          // Remove only this item — never overwrite the stored queue wholesale.
+          await mutate(q => q.filter(m => m.tempId !== item.tempId));
+          emit('sent', { tempId: item.tempId, chatId: item.chatId, real });
+        } catch (err: any) {
+          const lastError = err?.message ?? 'unknown error';
+          if (isPermanent(err?.status)) {
+            // "Not sent" — the only case WhatsApp turns a message red. A message
+            // stays in the store as FAILED: the queue also runs with no chat
+            // open, where nothing hears the event below, and dropping the item
+            // lost the text and left the bubble's Retry with nothing to retry.
+            // Edits, deletes and reactions have no bubble of their own; they go.
+            const keep = (item.op ?? 'send') === 'send' && item.type !== 'reaction';
+            await mutate(q => {
+              if (!keep) return q.filter(m => m.tempId !== item.tempId);
+              const m = q.find(x => x.tempId === item.tempId);
+              if (m) { m.state = 'FAILED'; m.lastError = lastError; }
+            });
+            emit('failed', { tempId: item.tempId, chatId: item.chatId, error: lastError,
+              op: item.op ?? 'send', targetId: item.targetId ?? null });
+            continue;
+          }
+          // Transient (offline / 5xx / timeout) or WAITING_KEYS → clock stays,
+          // retry forever. attempts only drives the backoff cadence, never a fail.
+          let attempts = item.attempts + 1;
+          await mutate(q => {
+            const m = q.find(x => x.tempId === item.tempId);
+            if (!m) return;                      // cancelled while in flight
+            m.lastError = lastError;
+            m.state = isKeysError(lastError) ? 'WAITING_KEYS' : 'QUEUED';
+            m.attempts = (m.attempts ?? 0) + 1;
+            attempts = m.attempts;
+          });
+          worstAttempts = Math.max(worstAttempts, attempts);
+          emit('retry', { tempId: item.tempId, chatId: item.chatId, attempt: attempts });
         }
-        // Transient (offline / 5xx / timeout) or WAITING_KEYS → clock stays,
-        // retry forever. attempts only drives the backoff cadence, never a fail.
-        item.state = isKeysError(item.lastError) ? 'WAITING_KEYS' : 'QUEUED';
-        item.attempts++;
-        emit('retry', { tempId: item.tempId, chatId: item.chatId, attempt: item.attempts });
-        remaining.push(item);
       }
+      if (!flushAgain) break;
     }
-    await save(remaining);
 
-    // Backoff off the worst attempt (all remaining items have attempts ≥ 1),
-    // capped at 60s then held — the periodic + reconnect flush keep it alive.
-    if (remaining.length > 0) {
-      const worstAttempts = Math.max(...remaining.map(m => m.attempts));
+    // Backoff off the worst attempt, capped at 60s then held — the periodic +
+    // reconnect flush keep it alive.
+    if (worstAttempts > 0) {
       const delay = BACKOFF_MS[Math.min(worstAttempts - 1, BACKOFF_MS.length - 1)];
       if (flushScheduled) clearTimeout(flushScheduled);
       flushScheduled = setTimeout(() => { flushScheduled = null; flush(); }, delay);

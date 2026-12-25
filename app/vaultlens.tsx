@@ -4,7 +4,7 @@
 // run only: one plain-language consent + a selfie. Reuses the VaultChat design
 // system (AppText/Button/Header, SPACING/RADIUS/TYPOGRAPHY, theme tokens).
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, ScrollView, TouchableOpacity, Image, Text, Modal, StyleSheet, Alert, Pressable } from 'react-native';
 import { useRouter, useFocusEffect, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -13,6 +13,9 @@ import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import * as Haptics from 'expo-haptics';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as FileSystem from 'expo-file-system/legacy';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { getLocalDb } from '../lib/localDb';
 import Animated, { FadeIn, FadeInDown } from 'react-native-reanimated';
 import { useTheme } from '../lib/theme';
 import { SPACING, RADIUS, ELEVATION, BRAND_ACCENT, brandAlpha, avatarColor } from '../constants/theme';
@@ -21,6 +24,8 @@ import { Shimmer } from '../components/vaultlens/Shimmer';
 import { getCatalog, previewUrl, uploadFace, deleteFaceData, type VLPack, type VLStyle } from '../lib/vaultlens/api';
 import { useQuota, refreshQuota, ensureListeners, startGeneration, getHistory, retryPending, type VLGen } from '../lib/vaultlens/store';
 import { getStrings } from '../lib/vaultlens/strings';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 const CONSENT_KEY = 'vaultlens.consent.v1';
 const FACE_KEY    = 'vaultlens.face.thumb';
@@ -34,6 +39,8 @@ export default function VaultLensHome() {
 
   const [tab, setTab] = useState<'create' | 'history'>('create');
   const [packs, setPacks] = useState<VLPack[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(true);
+  const [catalogErr, setCatalogErr] = useState<unknown>(null);
   const [activePack, setActivePack] = useState<string | null>(null);
   const [faceThumb, setFaceThumb] = useState<string | null>(null);
   const [consented, setConsented] = useState(false);
@@ -44,34 +51,47 @@ export default function VaultLensHome() {
   const [pendingStyle, setPendingStyle] = useState<VLStyle | null>(null); // style tapped before a face existed
 
   // ── boot ──────────────────────────────────────────────────────────
+  // The style grid shows placeholder tiles only while this is in flight; a
+  // failed (or empty) catalog shows a retry instead of shimmering forever.
+  const loadCatalog = useCallback(() => {
+    setCatalogLoading(true);
+    getCatalog()
+      .then((c) => { setPacks(c.packs); setActivePack(c.packs[0]?.id ?? null); setCatalogErr(null); })
+      .catch((e) => setCatalogErr(e ?? true))
+      .finally(() => setCatalogLoading(false));
+  }, []);
   useEffect(() => {
     ensureListeners();
     refreshQuota();
-    getCatalog().then((c) => { setPacks(c.packs); setActivePack(c.packs[0]?.id ?? null); }).catch(() => {});
+    loadCatalog();
     AsyncStorage.multiGet([CONSENT_KEY, FACE_KEY]).then(([[, c], [, f]]) => {
       setConsented(c === '1'); setFaceThumb(f || null);
-    });
-  }, []);
+    }).catch(() => {});
+  }, [loadCatalog]);
   useFocusEffect(useCallback(() => { retryPending(); if (tab === 'history') getHistory().then(setHistory); }, [tab]));
 
   const hasFace = !!faceThumb;
 
   // ── selfie capture + upload (compress ≤1024 / q80) ────────────────
+  const picking = useRef(false);
   const captureFace = useCallback(async () => {
-    const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { Alert.alert('Permission needed', 'Allow photo access to add your selfie.'); return false; }
-    const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 1 });
-    if (res.canceled || !res.assets?.[0]) return false;
-    setBusyFace(true);
+    if (picking.current) return false;
+    picking.current = true;
     try {
+      const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) { Alert.alert('Permission needed', 'Allow photo access to add your selfie.'); return false; }
+      const res = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ['images'], allowsEditing: true, aspect: [1, 1], quality: 1 });
+      if (res.canceled || !res.assets?.[0]) return false;
+      setBusyFace(true);
       const m = await ImageManipulator.manipulateAsync(res.assets[0].uri, [{ resize: { width: 1024 } }],
         { compress: 0.8, format: ImageManipulator.SaveFormat.JPEG });
       await uploadFace(m.uri);
-      await AsyncStorage.setItem(FACE_KEY, m.uri);
+      // The upload is what matters; the thumbnail is only remembered for the row above.
+      await AsyncStorage.setItem(FACE_KEY, m.uri).catch(() => {});
       setFaceThumb(m.uri);
       return true;
-    } catch (e: any) { Alert.alert('Could not add photo', e?.message ?? 'Try again'); return false; }
-    finally { setBusyFace(false); }
+    } catch (e: any) { Alert.alert('Could not add photo', friendlyError(e, "Couldn't upload your photo.")); return false; }
+    finally { picking.current = false; setBusyFace(false); }
   }, []);
 
   // First-run gate: consent → selfie, then continue with the tapped style.
@@ -81,19 +101,32 @@ export default function VaultLensHome() {
     return captureFace();
   }, [hasFace, consented, captureFace]);
 
-  const onAgree = useCallback(async () => {
-    await AsyncStorage.setItem(CONSENT_KEY, '1');
-    setConsented(true); setShowConsent(false);
-    const ok = await captureFace();
-    if (ok && pendingStyle) { const s = pendingStyle; setPendingStyle(null); fire(s); }
-  }, [pendingStyle, captureFace]);
-
   // ── generate ──────────────────────────────────────────────────────
+  // startGeneration waits for the server, so a second tap on a tile could land
+  // before the result screen opens. Each one would spend a look from the quota.
+  const firing = useRef(false);
   const fire = useCallback(async (style: VLStyle) => {
+    if (firing.current) return;
     if (quota && quota.remaining <= 0) { Alert.alert(t.title, t.quotaReached); return; }
-    const id = await startGeneration({ id: style.id, name: style.name, pack: style.pack });
-    router.push({ pathname: '/vaultlens-result', params: { id } } as any);
+    firing.current = true;
+    try {
+      const id = await startGeneration({ id: style.id, name: style.name, pack: style.pack });
+      router.push({ pathname: '/vaultlens-result', params: { id } } as any);
+    } finally { firing.current = false; }
   }, [quota, router, t]);
+
+  const agreeing = useRef(false);
+  const onAgree = useCallback(async () => {
+    if (agreeing.current) return;
+    agreeing.current = true;
+    try {
+      // Kept for this visit even if it can't be stored; it is then asked again next time.
+      await AsyncStorage.setItem(CONSENT_KEY, '1').catch(() => {});
+      setConsented(true); setShowConsent(false);
+      const ok = await captureFace();
+      if (ok && pendingStyle) { const s = pendingStyle; setPendingStyle(null); fire(s); }
+    } finally { agreeing.current = false; }
+  }, [pendingStyle, captureFace, fire]);
 
   const onTapStyle = useCallback(async (style: VLStyle) => {
     haptic();
@@ -105,14 +138,27 @@ export default function VaultLensHome() {
     setShowSettings(false);
     try {
       await deleteFaceData();
-      await AsyncStorage.multiRemove([FACE_KEY, CONSENT_KEY]);
-      setFaceThumb(null); setConsented(false); setHistory([]);
+      // The server copies are gone. Remove what this phone kept as well: the
+      // History rows (they would come back on the next visit, pointing at
+      // deleted images) and the results downloaded for saving or sharing.
+      await AsyncStorage.multiRemove([FACE_KEY, CONSENT_KEY]).catch(() => {});
+      try { const db = await getLocalDb(); await db.runAsync('DELETE FROM vaultlens_history'); } catch { /* table not created yet */ }
+      try {
+        const dir = FileSystem.cacheDirectory;
+        if (dir) {
+          for (const f of await FileSystem.readDirectoryAsync(dir)) {
+            if (f.startsWith('vaultlens_')) await FileSystem.deleteAsync(dir + f, { idempotent: true });
+          }
+        }
+      } catch { /* cache files are cleared by the system anyway */ }
+      setFaceThumb(null); setConsented(false); setHistory([]); setPendingStyle(null);
       Alert.alert(t.title, t.deleted);
-    } catch (e: any) { Alert.alert(t.title, e?.message ?? 'Failed'); }
+    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't delete your photo data.")); }
   }, [t]);
 
   const pack = packs.find((p) => p.id === activePack);
   const s = styles(colors);
+  const insets = useSafeAreaInsets();
 
   return (
     <View style={s.screen}>
@@ -132,7 +178,7 @@ export default function VaultLensHome() {
       </View>
 
       {tab === 'create' ? (
-        <ScrollView contentContainerStyle={s.body} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={[s.body, { paddingBottom: SPACING.xxxl + insets.bottom }]} showsVerticalScrollIndicator={false}>
           {/* Selfie + quota row */}
           <View style={s.topRow}>
             <TouchableOpacity style={s.faceWrap} onPress={() => (hasFace ? captureFace() : ensureFace())} activeOpacity={0.85}>
@@ -180,7 +226,9 @@ export default function VaultLensHome() {
                 </TouchableOpacity>
               </Animated.View>
             ))}
-            {!pack && [0, 1, 2, 3].map((i) => <View key={i} style={s.tileWrap}><Shimmer width="100%" height={160} radius={RADIUS.lg} /></View>)}
+            {!pack && (catalogLoading
+              ? [0, 1, 2, 3].map((i) => <View key={i} style={s.tileWrap}><Shimmer width="100%" height={160} radius={RADIUS.lg} /></View>)
+              : <LoadError style={{ width: '100%' }} error={catalogErr} fallback="Couldn't load the styles." onRetry={loadCatalog} />)}
           </View>
         </ScrollView>
       ) : (

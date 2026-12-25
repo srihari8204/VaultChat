@@ -5,6 +5,7 @@
 // it into a chat as a file attachment. Recent docs are the real PDFs produced on
 // this device. No fake OCR, no fabricated "AES-256" claim, no simulated progress.
 
+import { friendlyError } from '../lib/friendlyError';
 import { Ionicons } from '@expo/vector-icons';
 import { brandAlpha } from '../constants/theme';
 import * as ImagePicker from 'expo-image-picker';
@@ -17,6 +18,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState, useMemo } from 'react';
 import { Alert, Animated, Image, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -48,6 +50,7 @@ function DocScannerContent() {
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId } = useLocalSearchParams<{ chatId?: string }>();
 
   const [step, setStep] = useState<'pick' | 'type' | 'processing' | 'preview'>('pick');
@@ -85,7 +88,9 @@ function DocScannerContent() {
         setStep('type');
       }
     } catch (e: any) {
-      Alert.alert('Scanner unavailable', e?.message ?? 'The document scanner needs Google Play Services.');
+      Alert.alert('Scanner unavailable', friendlyError(e, Platform.OS === 'android'
+        ? 'The document scanner needs Google Play Services. You can still pick photos from the gallery.'
+        : "The document scanner isn't available on this device. You can still pick photos from the gallery."));
     }
   };
 
@@ -147,12 +152,23 @@ function DocScannerContent() {
       setProcessingProgress(100);
       setStep('preview');
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not build the PDF.');
+      Alert.alert('Error', friendlyError(e, 'Could not build the PDF.'));
       setStep('type');
     }
   };
 
+  // Recent PDFs live in the cache, which the system (or "Clear cache") may
+  // empty. A missing file used to make the row do nothing at all when tapped.
+  const stillThere = async (doc: ScannedDoc): Promise<boolean> => {
+    const info = await FileSystem.getInfoAsync(doc.pdfUri).catch(() => null);
+    if (info?.exists) return true;
+    Alert.alert('File no longer available', `${doc.title} has been cleared from this device. Scan it again to share it.`);
+    await persistRecent(recentDocs.filter(d => d.id !== doc.id));
+    return false;
+  };
+
   const sharePdf = async (doc: ScannedDoc) => {
+    if (!(await stillThere(doc))) return;
     if (!(await Sharing.isAvailableAsync())) { Alert.alert('Unavailable', 'Sharing is not available on this device.'); return; }
     try { await Sharing.shareAsync(doc.pdfUri, { mimeType: 'application/pdf', dialogTitle: doc.title }); }
     catch { /* user dismissed */ }
@@ -160,13 +176,14 @@ function DocScannerContent() {
 
   const sendToChat = async (doc: ScannedDoc) => {
     if (!chatId) { sharePdf(doc); return; }
+    if (busy || !(await stillThere(doc))) return;
     setBusy(true);
     try {
       await sendMediaMessage(chatId, 'file', { uri: doc.pdfUri, filename: `${doc.title}.pdf`, mime: 'application/pdf' });
       Alert.alert('Sent', 'Document sent to the chat.');
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not send', e?.message ?? 'Try again');
+      Alert.alert('Could not send', friendlyError(e, 'Try again'));
     } finally { setBusy(false); }
   };
 
@@ -195,9 +212,8 @@ function DocScannerContent() {
 
   return (
     <View style={S.container}>
-      <LinearGradient colors={['#FFFFFF', '#040F20', '#060F24']} style={StyleSheet.absoluteFillObject} />
       <Animated.View style={{ flex: 1, opacity: fadeIn }}>
-        <View style={S.header}>
+        <View style={[S.header, { paddingTop: insets.top + 10 }]}>
           <TouchableOpacity onPress={() => step === 'pick' ? router.back() : resetScanner()} style={S.backBtn}>
             <Ionicons name="arrow-back" size={24} color={colors.primary} />
           </TouchableOpacity>
@@ -207,14 +223,14 @@ function DocScannerContent() {
           </View>
         </View>
 
-        <ScrollView contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={{ paddingHorizontal: 18, paddingBottom: 40 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
 
           {/* STEP 1: Pick photo */}
           {step === 'pick' && (
             <View style={{ gap: 16 }}>
               <View style={{ flexDirection: 'row', gap: 12 }}>
                 <TouchableOpacity onPress={scanDoc} style={{ flex: 1 }}>
-                  <LinearGradient colors={[colors.primary, colors.textDim]} style={S.sourceBtn}>
+                  <LinearGradient colors={[colors.primary, colors.purple]} style={S.sourceBtn}>
                     <Text style={{ fontSize: 40 }}>📄</Text>
                     <Text style={{ color: '#fff', fontSize: 14, fontWeight: '900', marginTop: 8 }}>Scan Document</Text>
                     <Text style={{ color: 'rgba(255,255,255,0.6)', fontSize: 11, marginTop: 4, textAlign: 'center' }}>Auto edge-detect, crop & multi-page</Text>
@@ -283,7 +299,7 @@ function DocScannerContent() {
                 <TextInput value={customTitle} onChangeText={setCustomTitle} placeholder="e.g. Invoice #2024-041" placeholderTextColor={colors.textFaint} style={S.input} />
               </View>
               <TouchableOpacity onPress={processToPdf}>
-                <LinearGradient colors={[colors.primary, colors.textDim]} style={{ borderRadius: 18, paddingVertical: 18, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 10 }}>
+                <LinearGradient colors={[colors.primary, colors.purple]} style={{ borderRadius: 18, paddingVertical: 18, alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 10 }}>
                   <Text style={{ fontSize: 20 }}>⚡</Text>
                   <Text style={{ color: '#fff', fontSize: 16, fontWeight: '900' }}>Convert to PDF</Text>
                 </LinearGradient>
@@ -296,7 +312,7 @@ function DocScannerContent() {
             <View style={{ gap: 20, alignItems: 'center', paddingTop: 30 }}>
               <Text style={{ fontSize: 56 }}>📄</Text>
               <View style={{ width: '100%', gap: 10 }}>
-                <View style={{ height: 6, backgroundColor: 'rgba(255,255,255,0.06)', borderRadius: 3, overflow: 'hidden' }}>
+                <View style={{ height: 6, backgroundColor: colors.border, borderRadius: 3, overflow: 'hidden' }}>
                   <View style={{ width: (processingProgress + '%') as any, height: 6, backgroundColor: colors.primary, borderRadius: 3 }} />
                 </View>
                 <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
@@ -328,11 +344,15 @@ function DocScannerContent() {
                 <TouchableOpacity onPress={() => sharePdf(currentDoc)} style={{ flex: 1, backgroundColor: colors.accent + '18', borderRadius: 16, paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: colors.accent + '44' }}>
                   <Text style={{ color: colors.accent, fontWeight: '800', fontSize: 13 }}>📤 Share PDF</Text>
                 </TouchableOpacity>
-                <TouchableOpacity onPress={() => sendToChat(currentDoc)} disabled={busy} style={{ flex: 1 }}>
-                  <LinearGradient colors={[colors.primary, colors.textDim]} style={{ borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}>
-                    <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>{chatId ? '📨 Send in Chat' : '💾 Save'}</Text>
-                  </LinearGradient>
-                </TouchableOpacity>
+                {/* Only from a chat. Without one this button read "Save" and opened
+                    the same share sheet as the button beside it. */}
+                {!!chatId && (
+                  <TouchableOpacity onPress={() => sendToChat(currentDoc)} disabled={busy} style={{ flex: 1, opacity: busy ? 0.6 : 1 }}>
+                    <LinearGradient colors={[colors.primary, colors.purple]} style={{ borderRadius: 16, paddingVertical: 14, alignItems: 'center' }}>
+                      <Text style={{ color: '#fff', fontWeight: '800', fontSize: 13 }}>{busy ? 'Sending…' : '📨 Send in Chat'}</Text>
+                    </LinearGradient>
+                  </TouchableOpacity>
+                )}
               </View>
               <TouchableOpacity onPress={resetScanner} style={{ alignItems: 'center', paddingVertical: 8 }}>
                 <Text style={{ color: colors.textFaint, fontSize: 13 }}>Scan another document</Text>
@@ -360,16 +380,16 @@ export default function DocScannerScreen() {
 }
 
 const makeStyles = (c: Palette) => StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#FFFFFF' },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingTop: 50, paddingBottom: 14, gap: 10 },
-  title: { color: '#fff', fontSize: 20, fontWeight: '900' },
-  backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: 'rgba(10,22,40,0.8)', justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)' },
-  sectionLabel: { color: 'rgba(255,255,255,0.22)', fontSize: 9, fontWeight: '800', letterSpacing: 2, marginBottom: 8 },
+  container: { flex: 1, backgroundColor: c.bg },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingBottom: 14, gap: 10 },
+  title: { color: c.text, fontSize: 20, fontWeight: '900' },
+  backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: c.card, justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: c.border },
+  sectionLabel: { color: c.textFaint, fontSize: 9, fontWeight: '800', letterSpacing: 2, marginBottom: 8 },
   sourceBtn: { borderRadius: 20, paddingVertical: 28, alignItems: 'center', paddingHorizontal: 16 },
-  tipsCard: { backgroundColor: 'rgba(10,22,40,0.8)', borderRadius: 16, padding: 16, borderWidth: 1, borderColor: 'rgba(74,159,255,0.12)' },
-  docRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: 'rgba(10,22,40,0.8)', borderRadius: 14, padding: 14, gap: 12, borderWidth: 1, borderColor: 'rgba(255,255,255,0.06)' },
-  typeCard: { width: '30%', flex: 1, minWidth: 100, backgroundColor: 'rgba(10,22,40,0.8)', borderRadius: 16, padding: 14, alignItems: 'center', borderWidth: 1.5, borderColor: 'rgba(255,255,255,0.06)' },
-  input: { backgroundColor: 'rgba(6,14,34,0.9)', borderRadius: 14, padding: 15, color: '#fff', fontSize: 14, borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)' },
+  tipsCard: { backgroundColor: c.card, borderRadius: 16, padding: 16, borderWidth: 1, borderColor: c.border },
+  docRow: { flexDirection: 'row', alignItems: 'center', backgroundColor: c.card, borderRadius: 14, padding: 14, gap: 12, borderWidth: 1, borderColor: c.border },
+  typeCard: { width: '30%', flex: 1, minWidth: 100, backgroundColor: c.card, borderRadius: 16, padding: 14, alignItems: 'center', borderWidth: 1.5, borderColor: c.border },
+  input: { backgroundColor: c.surfaceSolid, borderRadius: 14, padding: 15, color: c.text, fontSize: 14, borderWidth: 1, borderColor: c.border },
   successBanner: { flexDirection: 'row', alignItems: 'center', backgroundColor: brandAlpha(0.1), borderRadius: 16, padding: 16, gap: 14, borderWidth: 1, borderColor: brandAlpha(0.25) },
-  docPreviewLarge: { height: 320, borderRadius: 16, borderWidth: 1, borderColor: 'rgba(74,159,255,0.2)', overflow: 'hidden', backgroundColor: 'rgba(2,11,24,0.9)' },
+  docPreviewLarge: { height: 320, borderRadius: 16, borderWidth: 1, borderColor: c.border, overflow: 'hidden', backgroundColor: c.surfaceSolid },
 });

@@ -12,7 +12,6 @@ import { useEffect } from "react";
 import { ActivityIndicator, StyleSheet, View } from "react-native";
 import * as SplashScreen from "expo-splash-screen";
 import { getAccessToken } from "../lib/api";
-import { isMfaEnabled } from "../lib/mfa";
 
 export default function IndexScreen() {
   useEffect(() => {
@@ -20,10 +19,12 @@ export default function IndexScreen() {
       try {
         // Read the token and the MFA flag in parallel (both are SecureStore reads)
         // so the launch decision costs one round-trip, not two serial ones.
-        const [token, mfaOn] = await Promise.all([getAccessToken(), isMfaEnabled()]);
+        const token = await getAccessToken();
         if (!token) { router.replace("/onboard" as any); return; }
-        // Logged in → if device MFA is on, gate the launch (biometric or MPIN).
-        router.replace((mfaOn ? "/app-lock" : "/(tabs)/chats") as any);
+        // Logged in → straight to chats. If device MFA is on, AppLockGate (root
+        // layout) covers the screen until the user unlocks — the lock is not a
+        // route any more, so nothing can be pushed on top of it.
+        router.replace("/(tabs)/chats" as any);
       } catch {
         router.replace("/onboard" as any);
       } finally {

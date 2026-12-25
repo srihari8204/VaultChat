@@ -21,17 +21,22 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  Easing,
   Image,
+  Platform,
   Pressable,
+  ScrollView,
   StatusBar,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { useTheme } from '../lib/theme';
-import { type Palette } from '../constants/theme';
+import * as FileSystem from 'expo-file-system/legacy';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AuroraDark, type Palette } from '../constants/theme';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import {
   attachmentUrl,
   deleteStory,
@@ -47,28 +52,40 @@ import { putMediaKey, getMediaKey } from '../lib/mediaKeyStore';
 import { unwrapStoryKey } from '../lib/storyKeys';
 
 const IMAGE_DURATION_MS = 5_000;
+// A video story runs for its own length once that is known (VIDEO_DURATION_MS
+// until then), capped so one long clip cannot hold the viewer indefinitely.
 const VIDEO_DURATION_MS = 15_000;
+const MAX_VIDEO_DURATION_MS = 60_000;
 
-function useS() {
-  const { colors } = useTheme();
-  return useMemo(() => makeStyles(colors), [colors]);
-}
+type StoryId = StoryFeedEntry['stories'][number]['id'];
 
 export default function StoryViewerScreen() {
-  const { colors } = useTheme();
-  const S = useS();
+  // Always dark: stories are full-bleed media on black with white chrome. With
+  // the light palette the author name and the close button were dark-on-dark
+  // over the media, and the white progress bars sat on a pale background.
+  const colors = AuroraDark;
+  const S = STYLES;
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { userId, userName } = useLocalSearchParams<{ userId?: string; userName?: string }>();
 
   const [entry,      setEntry]      = useState<StoryFeedEntry | null>(null);
   const [index,      setIndex]      = useState(0);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [paused,     setPaused]     = useState(false);
-  const [loaded,     setLoaded]     = useState(false);   // media actually rendered?
+  // "Loaded", the media source and the video length are each stored WITH the
+  // story they belong to. As plain values they were still the previous story's
+  // for one render after moving on, and in that render the new story was marked
+  // viewed (and its timer started) before any of its media had arrived.
+  const [loadedId,   setLoadedId]   = useState<StoryId | null>(null);   // story whose media rendered (or gave up)
+  const [videoLen,   setVideoLen]   = useState<{ id: StoryId; ms: number } | null>(null);
   const [error,      setError]      = useState<string | null>(null);
 
   // Progress bar animation per active story. Re-runs on `index` change.
   const progress = useRef(new Animated.Value(0)).current;
+  // How far through the active story the bar has got (0–1), so releasing a
+  // press-and-hold carries on from there instead of starting the story again.
+  const progressAt = useRef(0);
 
   // ── Initial load ──────────────────────────────────────────
   useEffect(() => {
@@ -89,23 +106,49 @@ export default function StoryViewerScreen() {
         setEntry(match);
         setAuthHeader(tok ? `Bearer ${tok}` : null);
       } catch (e: any) {
-        if (!cancel) setError(e?.message ?? 'Failed to load');
+        if (!cancel) setError(friendlyError(e, "Couldn't load this story."));
       }
     })();
     return () => { cancel = true; };
   }, [userId]);
 
   const current = entry?.stories[index] ?? null;
+  // Text stories have no media to wait for, so they're ready immediately.
+  const loaded = !!current && (current.mediaType === 'text' || loadedId === current.id);
+  const videoMs = current && videoLen?.id === current.id ? videoLen.ms : null;
 
   // W7: resolve the renderable media source for the active story. Encrypted
   // stories fetch this viewer's wrapped key, unwrap it to the content key, and
   // decrypt the media to a local file. Plaintext stories use the auth'd URL.
-  const [mediaSrc, setMediaSrc] = useState<{ uri: string; headers?: Record<string, string> } | null>(null);
+  const [resolved, setResolved] = useState<{ id: StoryId; uri: string; headers?: Record<string, string> } | null>(null);
+  const mediaSrc = current && resolved?.id === current.id ? resolved : null;
   useEffect(() => {
     let cancel = false;
-    setMediaSrc(null);
     if (!current) return;
     if (current.mediaType === 'text') return;   // text status has no attachment
+    const id = current.id;
+    // A typed copy made for iOS (below); removed when the story changes.
+    let typedCopy: string | null = null;
+    const dropTyped = () => { if (typedCopy) FileSystem.deleteAsync(typedCopy, { idempotent: true }).catch(() => {}); };
+    const show = async (r: { uri: string; headers?: Record<string, string> }) => {
+      let uri = r.uri;
+      // Both local media caches write files with no extension (dec_<id>,
+      // media_<id>), and iOS will not play a video it cannot type by name.
+      if (Platform.OS === 'ios' && current.mediaType === 'video' && !/^https?:/i.test(uri) && !/\.[A-Za-z0-9]{1,5}$/.test(uri)) {
+        const dest = `${FileSystem.cacheDirectory}vv_story_${current.attachmentId}.mp4`;
+        try {
+          await FileSystem.deleteAsync(dest, { idempotent: true });
+          await FileSystem.copyAsync({ from: uri, to: dest });
+          typedCopy = dest;
+          uri = dest;
+        } catch { /* play the original; it may still work */ }
+      }
+      if (cancel) { dropTyped(); return; }
+      setResolved({ id, uri, headers: r.headers });
+    };
+    // Nothing to show (not in the audience, key or download failed): stop the
+    // spinner so the viewer can say so and move on.
+    const giveUp = () => { if (!cancel) setLoadedId(id); };
     (async () => {
       if (current.encrypted) {
         try {
@@ -114,32 +157,31 @@ export default function StoryViewerScreen() {
           const haveKey = await getMediaKey(current.attachmentId).catch(() => null);
           if (!haveKey) {
             const wrapped = await getStoryKey(current.id);
-            if (!wrapped || !entry) return;                     // not in audience → leave blank
+            if (!wrapped || !entry) { giveUp(); return; }       // not in audience
             const mk = await unwrapStoryKey(entry.userId, wrapped);
-            if (!mk) return;
+            if (!mk) { giveUp(); return; }
             await putMediaKey(current.attachmentId, mk);        // feed the standard media-decrypt path
           }
-          const r = await getDecryptedAttachmentUri(current.attachmentId);
-          if (!cancel) setMediaSrc(r);
-        } catch { /* leave blank on failure */ }
+          await show(await getDecryptedAttachmentUri(current.attachmentId));
+        } catch { giveUp(); }
       } else {
         // Both images AND video: download to a local file (self-authenticated)
         // and render file:// — reliable. The old image path used a raw remote
         // URL gated on authHeader, which left a black screen when the token was
         // slow or the Image's onLoad never fired.
         try {
-          const uri = await getAttachmentLocalUri(current.attachmentId);
-          if (!cancel) setMediaSrc({ uri });
-        } catch { if (!cancel) setLoaded(true); /* let the timer advance past a failed story */ }
+          await show({ uri: await getAttachmentLocalUri(current.attachmentId) });
+        } catch { giveUp(); /* let the timer advance past a failed story */ }
       }
     })();
-    return () => { cancel = true; };
+    return () => { cancel = true; dropTyped(); };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, current?.encrypted, current?.attachmentId, entry?.userId, authHeader]);
 
-  // Reset the "loaded" gate whenever the current story changes. Text stories
-  // have no media to wait for, so they're ready immediately.
+  // A new story starts its bar from zero.
   useEffect(() => {
-    setLoaded(current?.mediaType === 'text');
+    progressAt.current = 0;
+    progress.setValue(0);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id]);
 
@@ -147,8 +189,10 @@ export default function StoryViewerScreen() {
   // forever — treat it as loaded after a max wait so the timer can run/advance.
   useEffect(() => {
     if (!current || loaded) return;
-    const t = setTimeout(() => setLoaded(true), 12000);
+    const id = current.id;
+    const t = setTimeout(() => setLoadedId(id), 12000);
     return () => clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.id, loaded]);
 
   // ── Per-story side effects: mark viewed, run progress, auto-advance.
@@ -164,22 +208,37 @@ export default function StoryViewerScreen() {
       markStoryViewed(current.id).catch(() => {});
     }
 
-    progress.setValue(0);
+    const total = current.mediaType === 'video'
+      ? Math.min(videoMs || VIDEO_DURATION_MS, MAX_VIDEO_DURATION_MS)
+      : IMAGE_DURATION_MS;
+    // Run only what is left of the story. Linear, so the fraction shown is the
+    // fraction of time elapsed and the remaining time below is exact.
     const anim = Animated.timing(progress, {
       toValue:  1,
-      duration: current.mediaType === 'video' ? VIDEO_DURATION_MS : IMAGE_DURATION_MS,
+      duration: total * (1 - progressAt.current),
+      easing:   Easing.linear,
       useNativeDriver: false,
     });
     anim.start(({ finished }) => {
       if (finished) advance(+1);
     });
-    return () => anim.stop();
-  // intentional: re-runs when *index* changes, on pause/resume, once loaded, or
-  // when the media source resolves (so mark-viewed sees a non-null mediaSrc).
+    // Remember where the bar stopped; the reset for a new story is the effect
+    // above, so a pause no longer sends it back to zero.
+    return () => progress.stopAnimation(v => { progressAt.current = v; });
+  // intentional: re-runs when *index* changes, on pause/resume, once loaded,
+  // when the media source resolves (so mark-viewed sees a non-null mediaSrc),
+  // or when the video reports its length.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id, paused, loaded, mediaSrc]);
+  }, [current?.id, paused, loaded, mediaSrc, videoMs]);
 
-  const close = useCallback(() => router.back(), [router]);
+  // Once: the last story's timer and a tap can both ask to close in the same
+  // moment, and two back() calls popped the screen underneath as well.
+  const closedRef = useRef(false);
+  const close = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    router.back();
+  }, [router]);
 
   const advance = useCallback((step: 1 | -1) => {
     if (!entry) return;
@@ -197,21 +256,31 @@ export default function StoryViewerScreen() {
   // Author bar: show "👁️ N views" for my own stories, tap → viewer list.
   const isMyStory = entry?.isMine && current;
   const [viewers,     setViewers]     = useState<StoryViewer[] | null>(null);
+  const [viewersErr,  setViewersErr]  = useState<string | null>(null);
   const [viewersOpen, setViewersOpen] = useState(false);
+  // Which request the sheet is waiting for: an answer that comes back after the
+  // sheet was closed (or reopened on another story) is dropped.
+  const viewersReq = useRef(0);
   const openViewers = useCallback(async () => {
     if (!current) return;
+    const req = ++viewersReq.current;
     setPaused(true);
+    setViewers(null);
+    setViewersErr(null);
     setViewersOpen(true);
     try {
       const v = await listStoryViews(current.id);
-      setViewers(v);
+      if (viewersReq.current === req) setViewers(v);
     } catch (e: any) {
-      Alert.alert('Could not load viewers', e?.message ?? 'Try again');
+      // Shown in the sheet with a retry; it used to sit on "Loading…" for good.
+      if (viewersReq.current === req) setViewersErr(friendlyError(e, "Couldn't load who viewed this."));
     }
   }, [current]);
   const closeViewers = useCallback(() => {
+    viewersReq.current++;
     setViewersOpen(false);
     setViewers(null);
+    setViewersErr(null);
     setPaused(false);
   }, []);
 
@@ -231,7 +300,7 @@ export default function StoryViewerScreen() {
               setEntry({ ...entry!, stories: next });
               setIndex(Math.min(index, next.length - 1));
             } catch (e: any) {
-              Alert.alert('Delete failed', e?.message ?? 'Try again');
+              Alert.alert('Delete failed', friendlyError(e, "Couldn't delete this story. Please try again."));
             }
           }
         },
@@ -284,18 +353,30 @@ export default function StoryViewerScreen() {
             shouldPlay={!paused && loaded}
             isLooping={false}
             useNativeControls={false}
-            onLoad={() => setLoaded(true)}
-            onError={() => setLoaded(true)}
+            onLoad={(st) => {
+              if (st.isLoaded && st.durationMillis) setVideoLen({ id: current.id, ms: st.durationMillis });
+              setLoadedId(current.id);
+            }}
+            onError={() => setLoadedId(current.id)}
           />
         ) : (
           <Image
             source={mediaSrc}
             style={S.media}
             resizeMode="contain"
-            onLoad={() => setLoaded(true)}
-            onError={() => setLoaded(true)}
+            onLoad={() => setLoadedId(current.id)}
+            onError={() => setLoadedId(current.id)}
           />
         )
+      )}
+
+      {/* The media could not be fetched or decrypted: say so rather than show a
+          black screen for the length of the story. */}
+      {current.mediaType !== 'text' && loaded && !mediaSrc && (
+        <View style={[S.media, S.center]} pointerEvents="none">
+          <Ionicons name="cloud-offline-outline" size={36} color="rgba(255,255,255,0.6)" />
+          <Text style={S.unavailableTxt}>This story couldn&apos;t be loaded.</Text>
+        </View>
       )}
 
       {/* Spinner while the media (or its decrypt/download) is still loading. */}
@@ -320,7 +401,7 @@ export default function StoryViewerScreen() {
       />
 
       {/* Top: per-story progress bars + author + close */}
-      <View style={S.topBar} pointerEvents="box-none">
+      <View style={[S.topBar, { top: insets.top + 12 }]} pointerEvents="box-none">
         <View style={S.progressRow} pointerEvents="none">
           {entry.stories.map((s, i) => (
             <View key={s.id} style={S.progressTrack}>
@@ -359,7 +440,7 @@ export default function StoryViewerScreen() {
 
       {/* Bottom: caption */}
       {current.caption && (
-        <View style={S.captionBar} pointerEvents="none">
+        <View style={[S.captionBar, { bottom: 40 + insets.bottom }]} pointerEvents="none">
           <Text style={S.captionTxt} numberOfLines={3}>{current.caption}</Text>
         </View>
       )}
@@ -367,34 +448,47 @@ export default function StoryViewerScreen() {
       {/* Viewers sheet */}
       {viewersOpen && (
         <Pressable style={S.viewersBackdrop} onPress={closeViewers}>
-          <Pressable style={S.viewersSheet} onPress={(e) => e.stopPropagation()}>
+          <Pressable style={[S.viewersSheet, { paddingBottom: 32 + insets.bottom }]} onPress={(e) => e.stopPropagation()}>
             <Text style={S.viewersTitle}>
-              {viewers ? `${viewers.length} ${viewers.length === 1 ? 'viewer' : 'viewers'}` : 'Loading…'}
+              {viewers ? `${viewers.length} ${viewers.length === 1 ? 'viewer' : 'viewers'}` : viewersErr ? 'Viewers' : 'Loading…'}
             </Text>
-            {viewers === null ? (
+            {viewersErr ? (
+              <View style={{ alignItems: 'center', paddingVertical: 16, gap: 14 }}>
+                <Text style={S.viewersEmpty}>{viewersErr}</Text>
+                <TouchableOpacity onPress={openViewers} style={S.closeBtn}>
+                  <Text style={S.closeBtnTxt}>Try again</Text>
+                </TouchableOpacity>
+              </View>
+            ) : viewers === null ? (
               <ActivityIndicator color="#fff" style={{ marginTop: 24 }} />
             ) : viewers.length === 0 ? (
               <Text style={S.viewersEmpty}>No one has viewed this yet.</Text>
-            ) : viewers.map(v => (
-              <View key={v.userId} style={S.viewerRow}>
-                <View style={S.viewerAvatar}>
-                  {v.photoURL && authHeader ? (
-                    <Image
-                      source={{ uri: attachmentUrl(v.photoURL), headers: { Authorization: authHeader } }}
-                      style={S.viewerAvatarImg}
-                    />
-                  ) : (
-                    <Text style={S.viewerAvatarTxt}>
-                      {(v.name ?? v.email ?? '?').trim()[0].toUpperCase()}
+            ) : (
+              // Scrolls inside the sheet's maxHeight — as a plain list, viewers
+              // past the first screenful were cut off and unreachable.
+              <ScrollView>
+                {viewers.map(v => (
+                  <View key={v.userId} style={S.viewerRow}>
+                    <View style={S.viewerAvatar}>
+                      {v.photoURL && authHeader ? (
+                        <Image
+                          source={{ uri: attachmentUrl(v.photoURL), headers: { Authorization: authHeader } }}
+                          style={S.viewerAvatarImg}
+                        />
+                      ) : (
+                        <Text style={S.viewerAvatarTxt}>
+                          {(v.name?.trim() || v.email?.trim() || '?')[0].toUpperCase()}
+                        </Text>
+                      )}
+                    </View>
+                    <Text style={S.viewerName} numberOfLines={1}>
+                      {v.name?.trim() || v.email?.trim() || v.userId.slice(0, 8)}
                     </Text>
-                  )}
-                </View>
-                <Text style={S.viewerName} numberOfLines={1}>
-                  {v.name ?? v.email ?? v.userId.slice(0, 8)}
-                </Text>
-                <Text style={S.viewerWhen}>{formatAgo(v.viewedAt)}</Text>
-              </View>
-            ))}
+                    <Text style={S.viewerWhen}>{formatAgo(v.viewedAt)}</Text>
+                  </View>
+                ))}
+              </ScrollView>
+            )}
           </Pressable>
         </Pressable>
       )}
@@ -422,7 +516,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   tapLeft:       { left: 0 },
   tapRight:      { right: 0, width: '60%' },
 
-  topBar:        { position: 'absolute', top: 56, left: 12, right: 12, gap: 8 },
+  topBar:        { position: 'absolute', left: 12, right: 12, gap: 8 },
   progressRow:   { flexDirection: 'row', gap: 3 },
   progressTrack: { flex: 1, height: 2, backgroundColor: 'rgba(255,255,255,0.25)', borderRadius: 1, overflow: 'hidden' },
   progressFill:  { height: 2, backgroundColor: '#fff', borderRadius: 1 },
@@ -432,15 +526,16 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   iconBtn:       { width: 32, height: 32, alignItems: 'center', justifyContent: 'center' },
   iconBtnTxt:    { color: c.text, fontSize: 18 },
 
-  captionBar:    { position: 'absolute', left: 16, right: 16, bottom: 40, backgroundColor: 'rgba(0,0,0,0.55)', padding: 12, borderRadius: 12 },
+  captionBar:    { position: 'absolute', left: 16, right: 16, backgroundColor: 'rgba(0,0,0,0.55)', padding: 12, borderRadius: 12 },
   captionTxt:    { color: c.text, fontSize: 14, lineHeight: 20 },
 
-  errorTxt:      { color: c.text, fontSize: 14, marginBottom: 16 },
+  errorTxt:      { color: c.text, fontSize: 14, marginBottom: 16, textAlign: 'center', paddingHorizontal: 24 },
+  unavailableTxt:{ color: 'rgba(255,255,255,0.7)', fontSize: 14, marginTop: 10 },
   closeBtn:      { backgroundColor: '#fff', paddingHorizontal: 20, paddingVertical: 10, borderRadius: 20 },
   closeBtnTxt:   { color: '#000', fontWeight: '700' },
 
   viewersBackdrop:  { ...StyleSheet.absoluteFillObject, backgroundColor: 'rgba(0,0,0,0.55)', justifyContent: 'flex-end' },
-  viewersSheet:     { backgroundColor: '#161A22', borderTopLeftRadius: 16, borderTopRightRadius: 16, padding: 16, paddingBottom: 32, maxHeight: '70%' },
+  viewersSheet:     { backgroundColor: '#161A22', borderTopLeftRadius: 16, borderTopRightRadius: 16, padding: 16, maxHeight: '70%' },
   viewersTitle:     { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 12 },
   viewersEmpty:     { color: c.textDim, fontSize: 13, textAlign: 'center', paddingVertical: 24 },
   viewerRow:        { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: c.border },
@@ -450,3 +545,5 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   viewerName:       { color: c.text, fontSize: 14, flex: 1 },
   viewerWhen:       { color: c.textDim, fontSize: 11 },
 });
+
+const STYLES = makeStyles(AuroraDark);

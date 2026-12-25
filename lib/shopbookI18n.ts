@@ -333,11 +333,16 @@ const listeners = new Set<() => void>();
 
 function deviceLang(): SBLang {
   try {
-    const tag: string =
+    // The native constants are not always exposed (new architecture); the JS
+    // engine's own locale is the fallback before giving up on English.
+    const native: unknown =
       Platform.OS === 'ios'
         ? NativeModules.SettingsManager?.settings?.AppleLocale ??
-          NativeModules.SettingsManager?.settings?.AppleLanguages?.[0] ?? 'en'
-        : NativeModules.I18nManager?.localeIdentifier ?? 'en';
+          NativeModules.SettingsManager?.settings?.AppleLanguages?.[0]
+        : NativeModules.I18nManager?.localeIdentifier;
+    const tag = typeof native === 'string' && native
+      ? native
+      : Intl.DateTimeFormat().resolvedOptions().locale || 'en';
     const code = tag.slice(0, 2).toLowerCase();
     return (CATALOGS as Record<string, Catalog>)[code] ? (code as SBLang) : 'en';
   } catch {

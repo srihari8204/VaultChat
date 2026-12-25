@@ -4,9 +4,9 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ActivityIndicator, Alert, Animated, KeyboardAvoidingView, Platform,
+  ActivityIndicator, Alert, Animated,
   ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { type Palette } from '../constants/theme';
@@ -16,14 +16,19 @@ import { MpinInput } from '../components/auth/MpinInput';
 import {
   getRecoveryQuestions, verifyRecoveryAnswers, recoverMpin, onboarding, onboardingError,
 } from '../lib/onboarding';
+import { confirmAccountTakeover, wouldEraseOtherAccount } from '../lib/accountData';
+import { unlockWithPin } from '../services/security/duressVault';
 
+import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 export default function MpinRecover() {
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
   const { userId } = useLocalSearchParams<{ userId: string }>();
 
-  const [phase, setPhase] = useState<'loading' | 'answer' | 'setmpin'>('loading');
+  const [phase, setPhase] = useState<'loading' | 'failed' | 'answer' | 'setmpin'>('loading');
+  // Why the questions could not be shown, and whether trying again can help.
+  const [failure, setFailure] = useState<{ text: string; retry: boolean } | null>(null);
   const [questions, setQuestions] = useState<string[]>([]);
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [ticket, setTicket] = useState('');
@@ -40,15 +45,33 @@ export default function MpinRecover() {
     Animated.sequence([12, -12, 8, -8, 0].map(t => Animated.timing(shake, { toValue: t, duration: 55, useNativeDriver: true }))).start();
   };
 
-  useEffect(() => {
-    (async () => {
-      try {
-        const qs = await getRecoveryQuestions(userId);
-        if (!qs.length) { Alert.alert('No questions', 'No security questions are set for this account.'); router.back(); return; }
-        setQuestions(qs); setPhase('answer');
-      } catch (e: any) { Alert.alert('Error', onboardingError(e, 'Could not load')); router.back(); }
-    })();
+  const leave = () => { if (router.canGoBack()) router.back(); else router.replace('/onboard' as any); };
+
+  // Each outcome ends in a state the user can act on. This used to alert and
+  // call router.back(), which with nothing to go back to — or no account id at
+  // all — left the spinner turning for ever.
+  const load = useCallback(async () => {
+    if (!userId) {
+      setFailure({ text: 'We don’t know which account to reset. Go back and enter your mobile number and email again.', retry: false });
+      setPhase('failed');
+      return;
+    }
+    setPhase('loading'); setFailure(null);
+    try {
+      const qs = await getRecoveryQuestions(userId);
+      if (!qs.length) {
+        setFailure({ text: 'This account has no security questions, so its MPIN can’t be reset here.', retry: false });
+        setPhase('failed');
+        return;
+      }
+      setQuestions(qs); setPhase('answer');
+    } catch (e: any) {
+      setFailure({ text: onboardingError(e, 'Couldn’t load your security questions.'), retry: true });
+      setPhase('failed');
+    }
   }, [userId]);
+
+  useEffect(() => { load(); }, [load]);
 
   const filled = questions.filter(q => (answers[q] ?? '').trim().length >= 2).length;
 
@@ -66,30 +89,68 @@ export default function MpinRecover() {
     } finally { setBusy(false); }
   };
 
-  const isWeak = (m: string) => !/^\d{6}$/.test(m) || /^(\d)\1{5}$/.test(m) || '0123456789'.includes(m) || '9876543210'.includes(m) || ['123456', '654321', '000000', '121212', '112233'].includes(m);
+  // Same rule as the server (authIsWeakMpin in routes/auth.go) and onboard-mpin.
+  const isWeak = (m: string) => !/^\d{6}$/.test(m) || /^(\d)\1{5}$/.test(m) || '0123456789'.includes(m) || '9876543210'.includes(m) || ['123456', '654321', '123123', '121212', '112233', '098765', '012345'].includes(m);
 
   const onSet = (v: string) => { if (isWeak(v)) { setError('That MPIN is too easy to guess.'); setFirst(''); doShake(); return; } setError(null); setMpinPhase('confirm'); };
   const onConfirm = async (v: string) => {
+    if (busy) return;
     if (v !== first) { setError('PINs don’t match.'); setConfirm(''); setFirst(''); setMpinPhase('set'); doShake(); return; }
-    setBusy(true);
+    setBusy(true); setError(null);
     try {
+      // A new MPIN equal to this account's duress PIN would open only the decoy
+      // at the app lock from then on. (Checked on the device; skipped when the
+      // phone holds a different account's data.)
+      if (!(await wouldEraseOtherAccount(userId))) {
+        const d = await unlockWithPin(v).catch(() => null);
+        if (d?.kind === 'decoy') {
+          setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm(''); doShake();
+          setError('That is already your duress PIN. Choose a different MPIN.');
+          return;
+        }
+      }
+      if (!(await confirmAccountTakeover(userId))) { setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm(''); return; }
       await recoverMpin(userId, ticket, v);
       onboarding.reset();
+      // Drop the screens underneath (sign-in landing, or the locked app) first.
+      try { if (router.canDismiss()) router.dismissAll(); } catch {}
       router.replace('/(tabs)/chats' as any);
     } catch (e: any) {
       setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm('');
-      Alert.alert('Could not reset', onboardingError(e, 'Try again'));
+      if (e?.status === 401) {
+        // The answers are honoured for 15 minutes. After that every new PIN was
+        // refused with no way on from this step — ask for the answers again.
+        setTicket(''); setAnswers({}); setPhase('answer');
+        setError('That took a little too long. Please answer your questions again.');
+        return;
+      }
+      Alert.alert('Could not reset', onboardingError(e, 'Please try again.'));
     }
   };
 
   return (
     <View style={s.screen}>
       <Stack.Screen options={{ headerShown: false }} />
-      <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <KeyboardAvoid style={{ flex: 1 }}>
         <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
-          <TouchableOpacity onPress={() => router.back()} style={s.back}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
+          <TouchableOpacity onPress={leave} style={s.back} accessibilityRole="button" accessibilityLabel="Back"><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
 
           {phase === 'loading' && <ActivityIndicator color={colors.primary} style={{ marginTop: 80 }} />}
+
+          {phase === 'failed' && (
+            <View style={{ paddingTop: 48 }}>
+              <Text style={s.title}>Can’t reset the MPIN right now</Text>
+              <Text style={[s.sub, { textAlign: 'left' }]}>{failure?.text}</Text>
+              {failure?.retry && (
+                <TouchableOpacity style={[s.cta, { marginTop: 28 }]} onPress={load} activeOpacity={0.85}>
+                  <Text style={s.ctaTxt}>Try again</Text>
+                </TouchableOpacity>
+              )}
+              <TouchableOpacity style={{ marginTop: 20, alignSelf: 'center', padding: 8 }} onPress={leave}>
+                <Text style={{ color: colors.primary, fontSize: 14, fontWeight: '700' }}>Go back</Text>
+              </TouchableOpacity>
+            </View>
+          )}
 
           {phase === 'answer' && (
             <>
@@ -130,7 +191,7 @@ export default function MpinRecover() {
             </View>
           )}
         </ScrollView>
-      </KeyboardAvoidingView>
+      </KeyboardAvoid>
     </View>
   );
 }

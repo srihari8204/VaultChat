@@ -2,6 +2,7 @@
 // View ANY file without leaving the app: images, videos, PDFs, Office docs,
 // code/text files, audio — all rendered inline with premium UI.
 
+import { friendlyError } from '../lib/friendlyError';
 import { Ionicons } from '@expo/vector-icons';
 import { BRAND_ACCENT } from '../constants/theme';
 import React, { useEffect, useRef, useState } from 'react';
@@ -29,8 +30,10 @@ import { WebView } from 'react-native-webview';
 const { width: SW, height: SH } = Dimensions.get('window');
 
 // ── Design tokens ────────────────────────────────────────────────
+// The viewer is dark in both themes (like the media viewer). `bg` had been
+// set to white while every text colour stayed white.
 const C = {
-  bg: '#FFFFFF',
+  bg: '#0A0A0F',
   bgPure: '#000000',
   primary: '#4A9FFF',
   secondary: '#7C3AED',
@@ -95,6 +98,20 @@ const SYNTAX_COLORS: Record<string, string> = {
   operator: '#56B6C2',
   default: '#ABB2BF',
 };
+
+// Text of a local file or a URL. The download is only a way to read the text:
+// it is removed again, and an error page is not passed off as the file.
+async function readText(fileUri: string): Promise<string> {
+  if (!fileUri.startsWith('http')) return FileSystem.readAsStringAsync(fileUri);
+  const tmp = FileSystem.cacheDirectory + 'vv_temp_view_' + Date.now();
+  try {
+    const dl = await FileSystem.downloadAsync(fileUri, tmp);
+    if (dl.status >= 400) throw new Error('download failed (' + dl.status + ')');
+    return await FileSystem.readAsStringAsync(dl.uri);
+  } finally {
+    FileSystem.deleteAsync(tmp, { idempotent: true }).catch(() => {});
+  }
+}
 
 const FILE_ICONS: Record<string, string> = {
   image: '🖼️', video: '🎬', audio: '🎵', pdf: '📄',
@@ -179,18 +196,18 @@ export default function FileViewerScreen() {
       Animated.timing(fadeIn, { toValue: 1, duration: 350, useNativeDriver: true }),
       Animated.timing(slideUp, { toValue: 0, duration: 350, easing: Easing.out(Easing.cubic), useNativeDriver: true }),
     ]).start();
+    // `sound` used to be a dependency of this effect, which also sets it: each
+    // loaded sound re-ran the effect, which loaded another and unloaded the one
+    // before — an audio file reloaded in a loop for as long as the screen was
+    // open. The effect now owns the sound it creates.
+    let cancel = false;
+    let mine: Audio.Sound | null = null;
     const loadTextContentInEffect = async () => {
       try {
-        let content: string;
-        if (fileUri.startsWith('http')) {
-          const dl = await FileSystem.downloadAsync(fileUri, FileSystem.cacheDirectory + 'temp_view_' + Date.now());
-          content = await FileSystem.readAsStringAsync(dl.uri);
-        } else {
-          content = await FileSystem.readAsStringAsync(fileUri);
-        }
-        setTextContent(content);
+        const content = await readText(fileUri);
+        if (!cancel) setTextContent(content);
       } catch {
-        setError('Could not read file contents');
+        if (!cancel) setError('Could not read file contents');
       }
     };
     const loadAudioInEffect = async () => {
@@ -207,28 +224,33 @@ export default function FileViewerScreen() {
             }
           }
         );
+        if (cancel) { snd.unloadAsync().catch(() => {}); return; }
+        mine = snd;
         setSound(snd);
       } catch {
-        setError('Could not load audio');
+        if (!cancel) setError('Could not load audio');
       }
     };
     const loadFileMeta = async () => {
       try {
         if (fileUri.startsWith('file://') || fileUri.startsWith(FileSystem.documentDirectory || '')) {
           const info = await FileSystem.getInfoAsync(fileUri);
-          if (info.exists && info.size) setFileSize(info.size);
+          if (!cancel && info.exists && info.size) setFileSize(info.size);
         }
         if (fileType === 'text') await loadTextContentInEffect();
         if (fileType === 'audio') await loadAudioInEffect();
-        setLoading(false);
+        if (!cancel) setLoading(false);
       } catch (e: any) {
-        setError(e.message || 'Failed to load file');
-        setLoading(false);
+        if (!cancel) { setError(friendlyError(e, 'Failed to load file')); setLoading(false); }
       }
     };
     loadFileMeta();
-    return () => { sound?.unloadAsync(); };
-  }, [fadeIn, slideUp, fileUri, fileType, sound]);
+    return () => {
+      cancel = true;
+      mine?.unloadAsync().catch(() => {});
+      setSound((cur) => (cur === mine ? null : cur));
+    };
+  }, [fadeIn, slideUp, fileUri, fileType]);
 
   // Redirect to dedicated video player when file type is video
   useEffect(() => {
@@ -248,7 +270,7 @@ export default function FileViewerScreen() {
       if (fileType === 'audio') await loadAudio();
       setLoading(false);
     } catch (e: any) {
-      setError(e.message || 'Failed to load file');
+      setError(friendlyError(e, 'Failed to load file'));
       setLoading(false);
     }
   };
@@ -256,14 +278,7 @@ export default function FileViewerScreen() {
   // ── Text / code file loader ────────────────────────────────────
   const loadTextContent = async () => {
     try {
-      let content: string;
-      if (fileUri.startsWith('http')) {
-        const dl = await FileSystem.downloadAsync(fileUri, FileSystem.cacheDirectory + 'temp_view_' + Date.now());
-        content = await FileSystem.readAsStringAsync(dl.uri);
-      } else {
-        content = await FileSystem.readAsStringAsync(fileUri);
-      }
-      setTextContent(content);
+      setTextContent(await readText(fileUri));
     } catch {
       setError('Could not read file contents');
     }
@@ -284,24 +299,31 @@ export default function FileViewerScreen() {
           }
         }
       );
+      // Loaded by "Try again": released when the screen closes (below).
+      retrySound.current?.unloadAsync().catch(() => {});
+      retrySound.current = snd;
       setSound(snd);
     } catch {
       setError('Could not load audio');
     }
   };
+  const retrySound = useRef<Audio.Sound | null>(null);
+  useEffect(() => () => { retrySound.current?.unloadAsync().catch(() => {}); }, []);
 
   const toggleAudio = async () => {
     if (!sound) return;
-    if (audioPlaying) {
-      await sound.pauseAsync();
-    } else {
-      await sound.playAsync();
-    }
+    try {
+      if (audioPlaying) {
+        await sound.pauseAsync();
+      } else {
+        await sound.playAsync();
+      }
+    } catch { /* unloaded under us */ }
   };
 
   const seekAudio = async (ratio: number) => {
     if (!sound || !audioDuration) return;
-    await sound.setPositionAsync(Math.floor(ratio * audioDuration));
+    try { await sound.setPositionAsync(Math.floor(ratio * audioDuration)); } catch { /* unloaded under us */ }
   };
 
   // ── Share / open externally ────────────────────────────────────

@@ -6,6 +6,8 @@
 // and answers never touch disk. (The app has no Zustand; this module singleton
 // fills the same role the spec's useOnboardingStore would.)
 
+import { markUnlocked } from './sessionLock';
+import { claimDeviceFor } from './accountData';
 import { GoogleSignin, statusCodes } from '@react-native-google-signin/google-signin';
 import * as FileSystem from 'expo-file-system/legacy';
 import { gcm } from '@noble/ciphers/aes.js';
@@ -13,12 +15,14 @@ import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { Buffer } from 'buffer';
 import { api, setTokens, setCachedUser } from './api';
 import { uploadAttachment } from './chatService';
+import { friendlyError } from './friendlyError';
 
 // ── In-memory onboarding store ──────────────────────────────────────────────
 export interface OnboardingState {
   email: string;
   phone: string;
   emailTicket: string;        // proof email was OTP-verified
+  emailTicketAt: number;      // when it was issued (ms) — the server honours it for 15 minutes
   firstName: string;
   lastName: string;
   dob: string;                // ISO yyyy-mm-dd
@@ -32,7 +36,7 @@ export interface OnboardingState {
 
 function blank(): OnboardingState {
   return {
-    email: '', phone: '', emailTicket: '', firstName: '', lastName: '',
+    email: '', phone: '', emailTicket: '', emailTicketAt: 0, firstName: '', lastName: '',
     dob: '', status: '', profilePicLocalUri: null, profilePicUrl: null,
     securityAnswers: [], mpin: '', userId: null,
   };
@@ -60,7 +64,8 @@ export async function pickGoogleAccount(): Promise<GoogleAccount> {
   } catch (e: any) {
     if (e?.code === statusCodes.SIGN_IN_CANCELLED) throw new Error('Cancelled');
     if (e?.code === statusCodes.PLAY_SERVICES_NOT_AVAILABLE) throw new Error('Google Play Services not available');
-    throw new Error(e?.message ?? 'Google sign-in failed');
+    // The SDK's own text is a developer message ("DEVELOPER_ERROR", "A non-recoverable…").
+    throw new Error('Could not open the Google account list. Type your email instead.');
   }
   // v13+ returns { type: 'success' | 'cancelled' | 'noSavedCredential', data }.
   // Treat a dismissed chooser as a clean cancel (not a hard error).
@@ -76,8 +81,10 @@ export async function pickGoogleAccount(): Promise<GoogleAccount> {
 }
 
 // ── Backend calls (error envelope { error: { code, message } }) ──────────────
+// lib/api already turns that envelope into a readable `message` plus `code`;
+// anything else thrown here (storage, native modules) must not reach the user raw.
 function msg(e: any, fallback: string): string {
-  return e?.body?.error?.message || e?.message || fallback;
+  return friendlyError(e, fallback);
 }
 
 export async function sendEmailOtp(email: string): Promise<void> {
@@ -91,24 +98,30 @@ export async function verifyEmailOtp(email: string, code: string): Promise<strin
   return r.emailTicket;
 }
 
-export async function lookupUser(email: string, phone: string): Promise<{ exists: boolean; userId?: string; conflict?: 'phone' | 'email' }> {
+// onboardingComplete === false: the account row exists but sign-up never
+// finished (no MPIN was set) — send the person through sign-up again; the
+// server resumes that account. Older servers omit the field.
+export async function lookupUser(email: string, phone: string): Promise<{ exists: boolean; userId?: string; onboardingComplete?: boolean; conflict?: 'phone' | 'email' }> {
   return api('/auth/lookup', { method: 'POST', json: { email, phone }, auth: false });
 }
 
 export async function initProfile(input: {
   email: string; phone: string; emailTicket: string;
   firstName: string; lastName: string; dob: string; status: string; profilePicUrl?: string | null;
-}): Promise<string> {
-  const r = await api<{ userId: string }>('/auth/profile/init', { method: 'POST', json: input, auth: false });
-  return r.userId;
+}): Promise<{ userId: string; onboardTicket: string | null }> {
+  const r = await api<{ userId: string; onboardTicket?: string }>('/auth/profile/init', { method: 'POST', json: input, auth: false });
+  return { userId: r.userId, onboardTicket: r.onboardTicket ?? null };
 }
 
-export async function saveSecurityQuestions(userId: string, answers: { questionCode: string; answer: string }[]): Promise<void> {
-  await api('/auth/security-questions/save', { method: 'POST', json: { userId, answers }, auth: false });
+// `onboardTicket` is the proof /auth/profile/init hands back that this caller
+// created the account; the server needs it for the two steps that finish
+// sign-up (null only against a server that predates it).
+export async function saveSecurityQuestions(userId: string, answers: { questionCode: string; answer: string }[], onboardTicket?: string | null): Promise<void> {
+  await api('/auth/security-questions/save', { method: 'POST', json: { userId, answers, ...(onboardTicket ? { onboardTicket } : {}) }, auth: false });
 }
 
-export async function setMpinRemote(userId: string, mpin: string): Promise<void> {
-  await api('/auth/mpin/set', { method: 'POST', json: { userId, mpin }, auth: false });
+export async function setMpinRemote(userId: string, mpin: string, onboardTicket?: string | null): Promise<void> {
+  await api('/auth/mpin/set', { method: 'POST', json: { userId, mpin, ...(onboardTicket ? { onboardTicket } : {}) }, auth: false });
 }
 
 // Verifies MPIN, stores the issued JWTs, returns nothing (caller routes to chats).
@@ -116,8 +129,12 @@ export async function verifyMpinRemote(userId: string, mpin: string): Promise<vo
   const r = await api<{ accessToken: string; refreshToken: string }>('/auth/mpin/verify', {
     method: 'POST', json: { userId, mpin }, auth: false,
   });
+  // MPIN accepted. If this device still holds ANOTHER account's data, erase it
+  // before this session starts (see lib/accountData).
+  await claimDeviceFor(userId);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser({ id: userId });
+  markUnlocked();   // the user just proved the MPIN — don't ask again on entry
 }
 
 export async function configureMfa(enabled: boolean): Promise<void> {
@@ -162,8 +179,10 @@ export async function recoverMpin(userId: string, recoveryTicket: string, mpin: 
   const r = await api<{ accessToken: string; refreshToken: string }>('/auth/mpin/recover', {
     method: 'POST', json: { userId, recoveryTicket, mpin }, auth: false,
   });
+  await claimDeviceFor(userId);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser({ id: userId });
+  markUnlocked();
 }
 
 export { msg as onboardingError };

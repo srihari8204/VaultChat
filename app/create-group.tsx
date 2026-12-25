@@ -6,7 +6,7 @@
 // The group is created on Postgres and opened in the shared /chat screen
 // (which renders groups), replacing the old Firebase + group-chat flow.
 
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, Text, TextInput, FlatList, ScrollView, TouchableOpacity,
   StyleSheet, ActivityIndicator,
@@ -18,7 +18,10 @@ import { useTheme } from '../lib/theme';
 import { Avatar } from '../components/ui';
 import { listChats, createGroupChat, attachmentUrl } from '../lib/chatService';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 interface Pick { userId: string; name: string; photoURL: string | null }
 
 function useS() {
@@ -27,6 +30,7 @@ function useS() {
 }
 
 export default function CreateGroupScreen() {
+  const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
@@ -37,37 +41,44 @@ export default function CreateGroupScreen() {
   const [query, setQuery] = useState('');
   const [authHeader, setAuthHeader] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const [chats, tok] = await Promise.all([listChats(), getAccessToken()]);
-        if (active) setAuthHeader(tok ? `Bearer ${tok}` : null);
-        // Direct-chat peers → dedup by userId.
-        const seen = new Map<string, Pick>();
-        for (const c of chats) {
-          if (c.type === 'direct' && c.peerUserId) {
-            if (!seen.has(c.peerUserId)) {
-              seen.set(c.peerUserId, {
-                userId: c.peerUserId,
-                name: c.peerName || c.name || 'Direct chat',
-                photoURL: c.peerPhotoURL ?? null,
-              });
-            }
+  const active = useRef(true);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [chats, tok] = await Promise.all([listChats(), getAccessToken()]);
+      if (!active.current) return;
+      setAuthHeader(tok ? `Bearer ${tok}` : null);
+      // Direct-chat peers → dedup by userId.
+      const seen = new Map<string, Pick>();
+      for (const c of chats) {
+        if (c.type === 'direct' && c.peerUserId) {
+          if (!seen.has(c.peerUserId)) {
+            seen.set(c.peerUserId, {
+              userId: c.peerUserId,
+              name: c.peerName || c.name || 'Direct chat',
+              photoURL: c.peerPhotoURL ?? null,
+            });
           }
         }
-        if (active) setPeople(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
-      } catch (e: any) {
-        if (active) setError(e?.message ?? 'Failed to load contacts');
-      } finally {
-        if (active) setLoading(false);
       }
-    })();
-    return () => { active = false; };
+      setPeople(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
+      setLoadError(null);
+    } catch (e) {
+      if (active.current) setLoadError(e);
+    } finally {
+      if (active.current) setLoading(false);
+    }
   }, []);
+
+  useEffect(() => {
+    active.current = true;
+    load();
+    return () => { active.current = false; };
+  }, [load]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -88,16 +99,19 @@ export default function CreateGroupScreen() {
     [groupName, selected.size, creating],
   );
 
+  const submitting = useRef(false);   // state lags a render behind: two quick taps made two groups
   const create = async () => {
-    if (!canCreate) return;
+    if (!canCreate || submitting.current) return;
+    submitting.current = true;
     setCreating(true);
     setError(null);
     try {
       const { id } = await createGroupChat(groupName.trim(), { ids: Array.from(selected) });
       router.replace({ pathname: '/chat', params: { id } } as any);
     } catch (e: any) {
-      setError(e?.message ?? 'Could not create group');
+      setError(friendlyError(e, 'Could not create the group. Please try again.'));
       setCreating(false);
+      submitting.current = false;
     }
   };
 
@@ -160,6 +174,8 @@ export default function CreateGroupScreen() {
 
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 40 }} />
+      ) : people.length === 0 && loadError != null ? (
+        <LoadError error={loadError} fallback="Couldn't load your contacts." onRetry={load} retrying={loading} />
       ) : people.length === 0 ? (
         <View style={s.empty}>
           <Ionicons name="people-outline" size={56} color={colors.surfaceSolid} />
@@ -170,13 +186,13 @@ export default function CreateGroupScreen() {
           data={filtered}
           keyExtractor={p => p.userId}
           renderItem={renderItem}
-          contentContainerStyle={{ paddingBottom: 96 }}
+          contentContainerStyle={{ paddingBottom: 96 + insets.bottom }}
           keyboardShouldPersistTaps="handled"
           ListEmptyComponent={<Text style={s.emptyTxt}>No contacts found</Text>}
         />
       )}
 
-      <View style={s.bottomBar}>
+      <View style={[s.bottomBar, { paddingBottom: 16 + insets.bottom }]}>
         <TouchableOpacity
           style={[s.createBtn, !canCreate && s.createBtnOff]}
           onPress={create}

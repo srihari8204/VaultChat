@@ -4,8 +4,11 @@
 // Photo upload is deferred to Phase 4 (file storage).
 
 import * as ImagePicker from 'expo-image-picker';
-import { useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState, type ComponentProps } from 'react';
+import Constants from 'expo-constants';
+import { useFocusEffect, useRouter } from 'expo-router';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
 import { useTheme } from '../../lib/theme';
 import { type Palette } from '../../constants/theme';
 import {
@@ -25,6 +28,8 @@ import { attachmentUrl, uploadAttachment } from '../../lib/chatService';
 import { unregisterPushToken } from '../../lib/push';
 import { disconnect as disconnectSocket } from '../../lib/socket';
 import { readCache, writeCache } from '../../lib/localCache';
+import { friendlyError } from '../../lib/friendlyError';
+import { LoadError } from '../../components/ui/LoadError';
 
 interface UserProfile {
   id: string;
@@ -50,8 +55,11 @@ export default function ProfileScreen() {
   const { colors } = useTheme();
   const S = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [retrying, setRetrying] = useState(false);
   const [saving,  setSaving]  = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const [authHeader, setAuthHeader] = useState<string | null>(null);
@@ -60,6 +68,10 @@ export default function ProfileScreen() {
   const [status, setStatus] = useState('');
   const [phone,  setPhone]  = useState('');
   const [editing, setEditing] = useState<null | 'name' | 'status' | 'phone'>(null);
+  const [verifying,    setVerifying]    = useState(false);
+  const [verifyStep,   setVerifyStep]   = useState<'idle' | 'code' | 'done'>('idle');
+  const [phoneCode,    setPhoneCode]    = useState('');
+  const [verifyDevHint, setVerifyDevHint] = useState(false);
 
   // Fetch the Bearer header once so RN's <Image> can pull the photo via
   // the auth-gated /uploads endpoint.
@@ -72,55 +84,86 @@ export default function ProfileScreen() {
     return () => { cancel = true; };
   }, []);
 
+  // The rows are only refilled while none is open, so a refresh cannot wipe
+  // what is being typed.
+  const editingRef = useRef(false);
+  useEffect(() => { editingRef.current = editing !== null; }, [editing]);
+  const fill = useCallback((p: UserProfile) => {
+    setProfile(p);
+    if (editingRef.current) return;
+    setName(p.name ?? ''); setStatus(p.status ?? ''); setPhone(p.phone ?? '');
+  }, []);
+
   const load = useCallback(async () => {
     // Local-first: paint last-known profile instantly, then fetch fresh.
-    const cached = await readCache<UserProfile>('my-profile');
+    const cached = await readCache<UserProfile>('my-profile').catch(() => null);
     if (cached) {
-      setProfile(cached);
-      setName(cached.name ?? '');
-      setStatus(cached.status ?? '');
-      setPhone(cached.phone ?? '');
+      fill(cached);
       setLoading(false);
     }
     try {
       const p = await api<UserProfile>('/user/profile');
-      setProfile(p);
-      setName(p.name ?? '');
-      setStatus(p.status ?? '');
-      setPhone(p.phone ?? '');
+      fill(p);
+      setLoadErr(null);
       writeCache('my-profile', p);
     } catch (e: any) {
       // Keep cached data for offline read; only surface if nothing painted.
-      if (!cached) Alert.alert('Profile load failed', e?.message ?? 'Try again');
+      if (!cached) setLoadErr(e ?? true);
     } finally {
       setLoading(false);
+      setRetrying(false);
     }
-  }, []);
+  }, [fill]);
 
-  useEffect(() => { load(); }, [load]);
+  // On every return to the tab, not only the first: the photo can be changed
+  // from other screens (VaultLens "Set as Profile Picture").
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
-  const onSave = useCallback(async () => {
-    if (saving) return;
+  // Saves the row that is open. True when the editor can be closed.
+  const savingRef = useRef(false);
+  const onSave = useCallback(async (): Promise<boolean> => {
+    if (savingRef.current || !editing) return false;
+    const sent = { name: name.trim(), status: status.trim(), phone: phone.trim() };
+    if (editing === 'name' && !sent.name) { Alert.alert('Name needed', "Your name can't be empty."); return false; }
+    savingRef.current = true;
     setSaving(true);
     try {
-      const updated = await api<UserProfile>('/user/profile', {
-        method: 'PUT',
-        json: {
-          name: name.trim(),
-          status: status.trim(),
-          phone: phone.trim() || undefined,
-        },
-      });
+      // Only the row being edited is sent. An empty value clears it on the
+      // server (a blank phone used to be left out, so the old number stayed
+      // while the row showed it as removed).
+      const updated = await api<UserProfile>('/user/profile', { method: 'PUT', json: { [editing]: sent[editing] } });
+      // Show what the server now has, not what was typed.
       setProfile(updated);
+      setName(updated.name ?? ''); setStatus(updated.status ?? ''); setPhone(updated.phone ?? '');
+      writeCache('my-profile', updated);
+      if ((updated[editing] ?? '').trim() !== sent[editing]) {
+        Alert.alert('Not saved', 'The server kept the previous value, so your profile has not changed. Please try again later.');
+      }
+      return true;
     } catch (e: any) {
-      Alert.alert('Save failed', e?.message ?? 'Try again');
+      // Not saved. The row stays open with what was typed: nothing is lost,
+      // and an open editor does not read as saved.
+      Alert.alert('Save failed', friendlyError(e, "Couldn't save your profile. Your changes were not saved."));
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
-  }, [name, status, phone, saving]);
+  }, [name, status, phone, editing]);
 
   // Inline per-row save (WhatsApp-style): commit then collapse the editor.
-  const saveField = useCallback(async () => { await onSave(); setEditing(null); }, [onSave]);
+  const saveField = useCallback(async () => { if (await onSave()) setEditing(null); }, [onSave]);
+
+  // Opening a row puts every row back to what is saved first. Otherwise a row
+  // that was typed in and then abandoned for another went on showing the
+  // unsaved text as if it were the profile.
+  const startEdit = useCallback((field: 'name' | 'status' | 'phone') => {
+    if (savingRef.current) return;
+    setName(profile?.name ?? ''); setStatus(profile?.status ?? ''); setPhone(profile?.phone ?? '');
+    // A number that is about to change is no longer the one that was verified.
+    if (field === 'phone') { setVerifyStep('idle'); setPhoneCode(''); }
+    setEditing(field);
+  }, [profile]);
 
   // ── Profile photo: pick → upload → PUT /user/profile { photoURL } ──
   const onChangePhoto = useCallback(async () => {
@@ -149,8 +192,9 @@ export default function ProfileScreen() {
         json: { photoURL: up.id },
       });
       setProfile(updated);
+      writeCache('my-profile', updated);
     } catch (e: any) {
-      Alert.alert('Photo upload failed', e?.message ?? 'Try again');
+      Alert.alert('Photo upload failed', friendlyError(e, "Couldn't update your profile photo."));
     } finally {
       setPhotoBusy(false);
     }
@@ -165,8 +209,9 @@ export default function ProfileScreen() {
         json: { photoURL: '' },
       });
       setProfile(updated);
+      writeCache('my-profile', updated);
     } catch (e: any) {
-      Alert.alert('Could not remove photo', e?.message ?? 'Try again');
+      Alert.alert('Could not remove photo', friendlyError(e, "Couldn't remove your profile photo."));
     } finally {
       setPhotoBusy(false);
     }
@@ -176,10 +221,6 @@ export default function ProfileScreen() {
   // Two-step flow: tap "Verify" → POST /auth/send-otp-phone → reveal a
   // 6-digit input → POST /auth/verify-otp-phone with link=true. On success,
   // refresh the profile so the new verified phone shows up.
-  const [verifying,    setVerifying]    = useState(false);
-  const [verifyStep,   setVerifyStep]   = useState<'idle' | 'code' | 'done'>('idle');
-  const [phoneCode,    setPhoneCode]    = useState('');
-  const [verifyDevHint, setVerifyDevHint] = useState(false);
 
   const onSendPhoneOtp = useCallback(async () => {
     const p = phone.trim();
@@ -191,7 +232,7 @@ export default function ProfileScreen() {
       setVerifyStep('code');
       setPhoneCode('');
     } catch (e: any) {
-      Alert.alert('Could not send code', e?.message ?? 'Try again');
+      Alert.alert('Could not send code', friendlyError(e, "Couldn't send the verification code."));
     } finally {
       setVerifying(false);
     }
@@ -206,7 +247,7 @@ export default function ProfileScreen() {
       // Reload the profile to pick up the verified phone
       await load();
     } catch (e: any) {
-      Alert.alert('Verification failed', e?.message ?? 'Try again');
+      Alert.alert('Verification failed', friendlyError(e, "Couldn't verify that code."));
     } finally {
       setVerifying(false);
     }
@@ -221,7 +262,12 @@ export default function ProfileScreen() {
       { text: 'Sign out', style: 'destructive', onPress: async () => {
           try { await unregisterPushToken(); } catch {}
           try { disconnectSocket(); } catch {}
-          await logoutUser();
+          try {
+            await logoutUser();
+          } catch (e) {
+            Alert.alert('Could not sign out', friendlyError(e, "Signing out didn't finish. Please try again."));
+            return;
+          }
           router.replace('/onboard' as any);
         }
       },
@@ -240,14 +286,26 @@ export default function ProfileScreen() {
   const avatarLetter = (profile?.name?.trim()[0] ?? profile?.email?.[0] ?? '?').toUpperCase();
 
   return (
-    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 90 }}>
-      <View style={S.header}>
+    <KeyboardAvoid style={S.screen}>
+    {/* "handled": with the keyboard up, the first tap on a row's ✓ must save, not just close the keyboard. */}
+    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 90 }} keyboardShouldPersistTaps="handled">
+      <View style={[S.header, { paddingTop: insets.top + 12 }]}>
         <Text style={S.title}>Profile</Text>
         <TouchableOpacity onPress={() => router.push('/settings' as any)} hitSlop={8}>
           <Ionicons name="settings-outline" size={22} color={colors.text} />
         </TouchableOpacity>
       </View>
 
+      {!profile ? (
+        // Nothing loaded and nothing cached. Don't show empty editable rows:
+        // saving them would overwrite the real profile with blanks.
+        <LoadError
+          error={loadErr}
+          fallback="Couldn't load your profile."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      ) : (<>
       {/* Avatar with camera badge */}
       <View style={S.avatarWrap}>
         <TouchableOpacity onPress={onChangePhoto} activeOpacity={0.85} disabled={photoBusy}>
@@ -292,27 +350,29 @@ export default function ProfileScreen() {
       <View style={S.card}>
         <EditRow
           icon="person-outline" label="Name" value={name} placeholder="Your name"
-          editing={editing === 'name'} onEdit={() => setEditing('name')}
+          editing={editing === 'name'} onEdit={() => startEdit('name')}
           onChangeText={setName} onSave={saveField} saving={saving} maxLength={100}
         />
         <View style={S.rowSep} />
         <EditRow
           icon="information-circle-outline" label="About" value={status} placeholder="Hey, I'm on VaultChat"
-          editing={editing === 'status'} onEdit={() => setEditing('status')}
+          editing={editing === 'status'} onEdit={() => startEdit('status')}
           onChangeText={setStatus} onSave={saveField} saving={saving} maxLength={200} multiline
         />
         <View style={S.rowSep} />
         <EditRow
           icon="call-outline" label="Phone" value={phone} placeholder="Add phone number"
-          editing={editing === 'phone'} onEdit={() => setEditing('phone')}
+          editing={editing === 'phone'} onEdit={() => startEdit('phone')}
           onChangeText={setPhone} onSave={saveField} saving={saving} maxLength={20} keyboardType="phone-pad"
-          verified={verifyStep === 'done' || !!profile?.phone}
+          // Only a number verified just now gets the tick: the profile does not
+          // say whether a saved number was ever verified.
+          verified={verifyStep === 'done' && editing !== 'phone'}
         />
       </View>
       <Text style={S.cardHint}>Your phone lets others start a direct chat with you. Leave blank to stay email-only.</Text>
 
       {/* Phone verification (kept) */}
-      {!!phone.trim() && verifyStep !== 'done' && (verifyStep === 'idle' ? (
+      {!!phone.trim() && editing !== 'phone' && verifyStep !== 'done' && (verifyStep === 'idle' ? (
         <TouchableOpacity onPress={onSendPhoneOtp} disabled={verifying || !phone.trim()} style={[S.verifyRow, (verifying || !phone.trim()) && { opacity: 0.5 }]} activeOpacity={0.7}>
           <Ionicons name="shield-checkmark-outline" size={18} color={colors.primary} />
           <Text style={S.verifyLinkTxt}>{verifying ? 'Sending…' : 'Verify this number via SMS'}</Text>
@@ -341,11 +401,10 @@ export default function ProfileScreen() {
       <Text style={S.groupLabel}>ACCOUNT</Text>
       <View style={S.card}>
         <InfoRow k="Email verified" v={profile?.emailVerifiedAt ? '✓ Yes' : '—'} />
-        <InfoRow k="PIN set" v={profile?.hasPin ? '✓ Yes' : 'No'} />
-        <InfoRow k="Faces enrolled" v={String(profile?.faceCount ?? 0)} />
         <InfoRow k="User ID" v={profile?.id ?? '—'} small />
         <InfoRow k="Created" v={profile?.createdAt ? new Date(profile.createdAt).toLocaleString() : '—'} small />
       </View>
+      </>)}
 
       {/* Actions */}
       <TouchableOpacity style={S.actionRow} onPress={() => router.push('/settings' as any)} activeOpacity={0.85}>
@@ -365,9 +424,10 @@ export default function ProfileScreen() {
         activeOpacity={1}
         style={{ alignItems: 'center', paddingVertical: 24 }}
       >
-        <Text style={{ color: colors.textDim, fontSize: 12 }}>VaultChat 1.1.1</Text>
+        <Text style={{ color: colors.textDim, fontSize: 12 }}>VaultChat {Constants.expoConfig?.version ?? ''}</Text>
       </TouchableOpacity>
     </ScrollView>
+    </KeyboardAvoid>
   );
 }
 
@@ -422,7 +482,7 @@ function InfoRow({ k, v, small }: { k: string; v: string; small?: boolean }) {
 const makeStyles = (c: Palette) => StyleSheet.create({
   screen:       { flex: 1, backgroundColor: c.bg },
   center:       { justifyContent: 'center', alignItems: 'center' },
-  header:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingTop: 56, paddingBottom: 8 },
+  header:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 20, paddingBottom: 8 },
   title:        { color: c.text, fontSize: 26, fontWeight: '800' },
 
   avatarWrap:   { alignItems: 'center', paddingTop: 16, paddingBottom: 20 },

@@ -4,8 +4,8 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { FIN } from '../../constants/financeTheme';
-import { FinHeader, Segment, Pill, EmptyState } from '../../components/finance/ui';
+import { FinHeader, Segment, Pill, EmptyState, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, fmtDate } from '../../utils/financeFormat';
 import { listLedger } from '../../db/ledger';
@@ -16,17 +16,19 @@ type Kind = 'ledger' | 'interest' | 'chitti';
 interface SavedItem { id: string; kind: Kind; title: string; sub: string; amount: number; at: number; onPress?: () => void; }
 type Tab = 'all' | Kind;
 
-const KIND_META: Record<Kind, { label: string; fg: string; bg: string }> = {
+const kindMeta = (FIN: FinPalette): Record<Kind, { label: string; fg: string; bg: string }> => ({
   ledger:   { label: 'Ledger',   fg: FIN.good, bg: FIN.goodSoft },
   interest: { label: 'Interest', fg: FIN.warn, bg: FIN.warnSoft },
   chitti:   { label: 'Chitti',   fg: FIN.info, bg: FIN.infoSoft },
-};
+});
 
 export default function Saved() {
   const router = useRouter();
   const me = useMe();
+  const { FIN, s } = useFinStyles(makeStyles);
   const [tab, setTab] = useState<Tab>('all');
   const [items, setItems] = useState<SavedItem[]>([]);
+  const [err, setErr] = useState<unknown>(null);
 
   const reload = useCallback(() => {
     if (!me) return;
@@ -34,6 +36,7 @@ export default function Saved() {
       const [ledgers, interest, groups] = await Promise.all([
         listLedger(me.id), listInterest(me.id), listGroups(me.id),
       ]);
+      setErr(null);
       const out: SavedItem[] = [
         ...ledgers.map(l => ({
           id: l.id, kind: 'ledger' as Kind,
@@ -55,11 +58,12 @@ export default function Saved() {
         })),
       ].sort((a, b) => b.at - a.at);
       setItems(out);
-    })();
+    })().catch(setErr);
   }, [me, router]);
   useFocusEffect(reload);
 
   const shown = useMemo(() => (tab === 'all' ? items : items.filter(i => i.kind === tab)), [items, tab]);
+  const KIND_META = kindMeta(FIN);
 
   return (
     <View style={s.screen}>
@@ -71,7 +75,9 @@ export default function Saved() {
         />
       </View>
       <ScrollView contentContainerStyle={s.body} showsVerticalScrollIndicator={false}>
-        {shown.length === 0 ? (
+        {err ? (
+          <LoadError error={err} fallback="Couldn't load your saved items." onRetry={reload} />
+        ) : shown.length === 0 ? (
           <EmptyState icon="bookmark-outline" title="Nothing saved yet" sub="Ledgers, interest calculations and chitti groups you create show up here." />
         ) : shown.map(item => {
           const m = KIND_META[item.kind];
@@ -89,13 +95,13 @@ export default function Saved() {
             </TouchableOpacity>
           );
         })}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );
 }
 
-const s = StyleSheet.create({
+const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   screen: { flex: 1, backgroundColor: FIN.bg },
   filterWrap: { paddingHorizontal: 16, paddingTop: 12 },
   body: { padding: 16, paddingTop: 12 },

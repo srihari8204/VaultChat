@@ -5,37 +5,46 @@ import { Ionicons } from '@expo/vector-icons';
 import * as MediaLibrary from 'expo-media-library';
 import * as Sharing from 'expo-sharing';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useRef, useState , useMemo} from 'react';
+import React, { useEffect, useRef, useState , useMemo} from 'react';
 import {
   Alert, Dimensions, FlatList, Image, StyleSheet,
   Text, TouchableOpacity, View,
 } from 'react-native';
-import { useTheme } from '../lib/theme';
-import { type Palette } from '../constants/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { AuroraDark, type Palette } from '../constants/theme';
 
 const { width: SW, height: SH } = Dimensions.get('window');
 
-function useS() {
-  const { colors } = useTheme();
-  return useMemo(() => makeStyles(colors), [colors]);
-}
-
 export default function SlideshowScreen() {
-  const { colors } = useTheme();
-  const st = useS();
+  // Always dark, like the other media viewers: the bars are black overlays, so
+  // with the light palette their icons and counter were dark on dark.
+  const colors = AuroraDark;
+  const st = STYLES;
+  const insets = useSafeAreaInsets();
   const router = useRouter();
   const { images: imagesParam, startIndex: startParam } = useLocalSearchParams<{
     images: string; startIndex?: string;
   }>();
 
-  const imageList: string[] = imagesParam ? JSON.parse(imagesParam) : [];
-  const startIdx = parseInt(startParam || '0');
+  // A malformed `images` param threw during render and took the screen down.
+  const imageList: string[] = useMemo(() => {
+    try {
+      const v = imagesParam ? JSON.parse(imagesParam) : [];
+      return Array.isArray(v) ? v.filter((u) => typeof u === 'string' && !!u) : [];
+    } catch { return []; }
+  }, [imagesParam]);
+  // Out of range (or not a number) is a crash in FlatList's initialScrollIndex.
+  const startIdx = Math.min(Math.max(parseInt(startParam || '0', 10) || 0, 0), Math.max(imageList.length - 1, 0));
 
   const [currentIndex, setCurrentIndex] = useState(startIdx);
   const [showControls, setShowControls] = useState(true);
   const [autoplay, setAutoplay] = useState(false);
   const flatRef = useRef<FlatList>(null);
   const autoplayTimer = useRef<any>(null);
+
+  // Back gesture / hardware Back while the slideshow is running: only the
+  // close button stopped the timer.
+  useEffect(() => () => clearInterval(autoplayTimer.current), []);
 
   const goTo = (idx: number) => {
     if (idx >= 0 && idx < imageList.length) {
@@ -63,7 +72,7 @@ export default function SlideshowScreen() {
   const saveToGallery = async () => {
     try {
       const { status } = await MediaLibrary.requestPermissionsAsync();
-      if (status !== 'granted') { Alert.alert('Permission needed'); return; }
+      if (status !== 'granted') { Alert.alert('Permission needed', 'Allow access to your photos to save this image.'); return; }
       await MediaLibrary.saveToLibraryAsync(imageList[currentIndex]);
       Alert.alert('Saved!', 'Image saved to your gallery');
     } catch { Alert.alert('Error', 'Could not save image'); }
@@ -95,7 +104,7 @@ export default function SlideshowScreen() {
         <Stack.Screen options={{ headerShown: false }} />
         <Text style={{ color: colors.text, fontSize: 18 }}>No images</Text>
         <TouchableOpacity onPress={() => router.back()} style={{ marginTop: 20 }}>
-          <Text style={{ color: '#4A9FFF' }}>Go Back</Text>
+          <Text style={{ color: colors.primary }}>Go Back</Text>
         </TouchableOpacity>
       </View>
     );
@@ -123,7 +132,7 @@ export default function SlideshowScreen() {
 
       {/* Top bar */}
       {showControls && (
-        <View style={st.topBar}>
+        <View style={[st.topBar, { paddingTop: insets.top + 8 }]}>
           <TouchableOpacity onPress={() => { clearInterval(autoplayTimer.current); router.back(); }} style={st.topBtn}>
             <Ionicons name="close" size={22} color={colors.text} />
           </TouchableOpacity>
@@ -141,7 +150,7 @@ export default function SlideshowScreen() {
 
       {/* Bottom controls */}
       {showControls && (
-        <View style={st.bottomBar}>
+        <View style={[st.bottomBar, { paddingBottom: 16 + insets.bottom }]}>
           {/* Thumbnail strip */}
           <FlatList
             data={imageList}
@@ -184,7 +193,7 @@ export default function SlideshowScreen() {
 
       {/* Dots indicator */}
       {showControls && imageList.length <= 20 && (
-        <View style={st.dots}>
+        <View style={[st.dots, { bottom: 114 + insets.bottom }]}>
           {imageList.map((_, i) => (
             <View key={i} style={[st.dot, currentIndex === i && st.dotActive]} />
           ))}
@@ -195,11 +204,11 @@ export default function SlideshowScreen() {
 }
 
 const makeStyles = (c: Palette) => StyleSheet.create({
-  screen: { flex: 1, backgroundColor: c.bg },
-  topBar: { position: 'absolute', top: 0, left: 0, right: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingTop: 50, paddingHorizontal: 16, paddingBottom: 12, backgroundColor: 'rgba(0,0,0,0.6)' },
+  screen: { flex: 1, backgroundColor: '#000' },
+  topBar: { position: 'absolute', top: 0, left: 0, right: 0, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingBottom: 12, backgroundColor: 'rgba(0,0,0,0.6)' },
   topBtn: { width: 40, height: 40, borderRadius: 20, backgroundColor: 'rgba(255,255,255,0.1)', justifyContent: 'center', alignItems: 'center' },
   counter: { color: c.text, fontSize: 16, fontWeight: '700' },
-  bottomBar: { position: 'absolute', bottom: 0, left: 0, right: 0, paddingBottom: 36, backgroundColor: 'rgba(0,0,0,0.7)' },
+  bottomBar: { position: 'absolute', bottom: 0, left: 0, right: 0, paddingTop: 10, backgroundColor: 'rgba(0,0,0,0.7)' },
   thumb: { width: 50, height: 50, borderRadius: 8, borderWidth: 2, borderColor: 'transparent' },
   thumbActive: { borderColor: '#4A9FFF' },
   controlRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingHorizontal: 20 },
@@ -207,7 +216,9 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   navTxt: { color: c.text, fontSize: 14, fontWeight: '600' },
   autoBtn: { paddingHorizontal: 20, paddingVertical: 10, borderRadius: 20, borderWidth: 1, borderColor: '#4A9FFF', backgroundColor: 'rgba(0,229,255,0.1)' },
   autoBtnActive: { backgroundColor: '#4A9FFF', borderColor: '#4A9FFF' },
-  dots: { position: 'absolute', bottom: 130, left: 0, right: 0, flexDirection: 'row', justifyContent: 'center', gap: 6 },
+  dots: { position: 'absolute', left: 0, right: 0, flexDirection: 'row', justifyContent: 'center', gap: 6 },
   dot: { width: 6, height: 6, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.3)' },
   dotActive: { backgroundColor: '#4A9FFF', width: 18, borderRadius: 3 },
 });
+
+const STYLES = makeStyles(AuroraDark);

@@ -3,9 +3,10 @@
 // Prompts for battery-optimization exemption and deep-links to the OEM auto-start
 // page, with a per-manufacturer step list + an "I've done this" confirmation.
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, StyleSheet, Platform } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { View, Text, ScrollView, TouchableOpacity, StyleSheet, Platform, AppState } from 'react-native';
 import { useRouter, Stack } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
@@ -13,17 +14,39 @@ import {
   requestIgnoreBatteryOptimizations, openAutoStartSettings, oemInstructions, type OemStep,
 } from '../lib/batteryOptimization';
 
-const DONE_KEY = 'vc_call_reliability_done';
-
 export default function CallReliabilityScreen() {
   const { colors } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const isAndroid = Platform.OS === 'android';
   const [oem, setOem] = useState<OemStep | null>(null);
   const [battOk, setBattOk] = useState(false);
   const [autoOk, setAutoOk] = useState(false);
 
-  useEffect(() => { oemInstructions().then(setOem); }, []);
+  useEffect(() => {
+    let alive = true;
+    oemInstructions().then(o => { if (alive) setOem(o); }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
+
+  // Step 1 is ticked from what Android reports, not from the button having been
+  // pressed: the system dialog returns nothing, so pressing "Allow" used to
+  // tick it even when the user had just refused.
+  const readBattery = useCallback(async () => {
+    if (!isAndroid) return;
+    try {
+      const Battery = await import('expo-battery');
+      setBattOk(!(await Battery.isBatteryOptimizationEnabledAsync()));
+    } catch { /* not available in this build: the step stays unticked */ }
+  }, [isAndroid]);
+
+  useEffect(() => {
+    readBattery();
+    // Also on the way back from the system settings pages.
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') readBattery(); });
+    return () => sub.remove();
+  }, [readBattery]);
 
   return (
     <View style={S.screen}>
@@ -33,26 +56,34 @@ export default function CallReliabilityScreen() {
         <Text style={S.title}>Call reliability</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 40 }}>
         <Text style={S.intro}>
           To make sure calls ring even when VaultChat is closed, allow it to run in the background. This is required on most
           Android phones.
         </Text>
 
+        {/* These are Android system settings; elsewhere the buttons did nothing
+            and "Allow" still ticked the step. */}
+        {!isAndroid && (
+          <View style={S.card}>
+            <Text style={[S.cardBody, { marginBottom: 0 }]}>These settings only exist on Android phones. There is nothing to change on this device.</Text>
+          </View>
+        )}
+
         {/* Step 1 — battery optimization */}
-        <View style={S.card}>
+        {isAndroid && <View style={S.card}>
           <View style={S.cardHead}>
             <Ionicons name={battOk ? 'checkmark-circle' : 'battery-charging-outline'} size={22} color={battOk ? colors.online : colors.text} />
             <Text style={S.cardTitle}>1. Ignore battery optimization</Text>
           </View>
           <Text style={S.cardBody}>Lets VaultChat receive a call while the app is closed or the screen is off.</Text>
-          <TouchableOpacity style={S.btn} onPress={async () => { await requestIgnoreBatteryOptimizations(); setBattOk(true); }}>
-            <Text style={S.btnTxt}>Allow</Text>
+          <TouchableOpacity style={[S.btn, battOk && { opacity: 0.5 }]} disabled={battOk} onPress={async () => { await requestIgnoreBatteryOptimizations(); readBattery(); }}>
+            <Text style={S.btnTxt}>{battOk ? 'Allowed' : 'Allow'}</Text>
           </TouchableOpacity>
-        </View>
+        </View>}
 
         {/* Step 2 — OEM auto-start */}
-        {oem && (
+        {isAndroid && oem && (
           <View style={S.card}>
             <View style={S.cardHead}>
               <Ionicons name={autoOk ? 'checkmark-circle' : 'rocket-outline'} size={22} color={autoOk ? colors.online : colors.text} />
@@ -68,15 +99,15 @@ export default function CallReliabilityScreen() {
               <Text style={S.btnTxt}>Open settings</Text>
             </TouchableOpacity>
             <TouchableOpacity style={[S.btn, S.btnGhost]} onPress={() => setAutoOk(true)}>
-              <Text style={[S.btnTxt, { color: colors.primary }]}>I've done this</Text>
+              <Text style={[S.btnTxt, { color: colors.primary }]}>I&apos;ve done this</Text>
             </TouchableOpacity>
           </View>
         )}
 
-        {Platform.OS === 'android' && battOk && autoOk && (
+        {isAndroid && battOk && autoOk && (
           <View style={S.okBar}>
             <Ionicons name="shield-checkmark" size={18} color={colors.online} />
-            <Text style={S.okTxt}>You're set — calls should ring even when VaultChat is closed.</Text>
+            <Text style={S.okTxt}>You&apos;re set — calls should ring even when VaultChat is closed.</Text>
           </View>
         )}
       </ScrollView>

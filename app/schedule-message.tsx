@@ -1,6 +1,6 @@
 // app/schedule-message.tsx — Schedule a text message to a specific chat.
 //
-// Reachable from the chat composer (long-press Send). The list of all
+// Reachable from a chat's menu ("Schedule a message"). The list of all
 // scheduled messages lives at /scheduled (separate screen).
 //
 // Backend route: POST /user/scheduled-messages
@@ -9,23 +9,23 @@
 
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useState , useMemo} from 'react';
+import { useCallback, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
   ScrollView,
-  StatusBar,
   StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { scheduleEncryptedMessage } from '../lib/chatService';
 import { putScheduledCopy } from '../lib/scheduledLocalCopy';
+import { friendlyError } from '../lib/friendlyError';
+import { useDatePicker } from '../components/ui/DatePicker';
 
 const QUICK_TIMES: { label: string; mins: number }[] = [
   { label: 'In 30 min',      mins: 30 },
@@ -65,6 +65,7 @@ export default function ScheduleMessageScreen() {
 
   const [message,    setMessage]    = useState(typeof initial === 'string' ? initial : '');
   const [scheduling, setScheduling] = useState(false);
+  const inFlight = useRef(false);   // two quick taps must not schedule the message twice
   const [customWhen, setCustomWhen] = useState<Date | null>(null);
 
   // Reliable delivery via the SERVER sweep (fires even if the app is killed),
@@ -75,6 +76,8 @@ export default function ScheduleMessageScreen() {
     if (!text) { Alert.alert('Empty message', 'Type something before scheduling.'); return; }
     if (!chatId) { Alert.alert('Missing chat', 'No chat context — open this screen from a chat.'); return; }
     if (when.getTime() <= Date.now() + 5000) { Alert.alert('Pick a future time', 'Choose a time at least a moment ahead.'); return; }
+    if (inFlight.current) return;
+    inFlight.current = true;
     setScheduling(true);
     try {
       const row = await scheduleEncryptedMessage(chatId as string, text, when.toISOString());
@@ -85,37 +88,30 @@ export default function ScheduleMessageScreen() {
         [{ text: 'OK', onPress: () => router.back() }],
       );
     } catch (e: any) {
-      Alert.alert('Could not schedule', e?.message ?? 'Try again');
+      Alert.alert('Could not schedule', friendlyError(e, 'Couldn’t schedule your message.'));
     } finally {
+      inFlight.current = false;
       setScheduling(false);
     }
   }, [chatId, message, router]);
 
   const sendIn = useCallback((mins: number) => doSchedule(scheduleTimeFor(mins)), [doSchedule]);
 
-  // Custom date → then time → set as the chosen datetime (Android sequential pickers).
-  const pickCustom = useCallback(() => {
-    const base = customWhen ?? new Date(Date.now() + 60 * 60 * 1000);
-    DateTimePickerAndroid.open({
-      value: base, mode: 'date', minimumDate: new Date(),
-      onChange: (_e, date) => {
-        if (!date) return;
-        DateTimePickerAndroid.open({
-          value: base, mode: 'time', is24Hour: false,
-          onChange: (_e2, time) => {
-            if (!time) return;
-            const when = new Date(date);
-            when.setHours(time.getHours(), time.getMinutes(), 0, 0);
-            setCustomWhen(when);
-          },
-        });
-      },
+  // Custom date + time. The shared picker works on both platforms (date then
+  // time dialogs on Android, one sheet on iOS) and only reports a confirmed pick.
+  const picker = useDatePicker();
+  const pickCustom = () => {
+    picker.open({
+      value: customWhen ?? new Date(Date.now() + 60 * 60 * 1000),
+      mode: 'datetime',
+      minimumDate: new Date(),
+      title: 'Send at',
+      onPick: setCustomWhen,
     });
-  }, [customWhen]);
+  };
 
   return (
     <View style={S.screen}>
-      <StatusBar barStyle="light-content" />
       <View style={S.header}>
         <TouchableOpacity onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
@@ -123,7 +119,7 @@ export default function ScheduleMessageScreen() {
         <Text style={S.title}>Schedule message</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }} keyboardShouldPersistTaps="handled">
         <Text style={S.label}>TO</Text>
         <Text style={S.who}>{peerName || 'Chat'}</Text>
 
@@ -195,6 +191,7 @@ export default function ScheduleMessageScreen() {
           Cancel any pending one from <Text style={{ color: colors.primary }}>Scheduled</Text>.
         </Text>
       </ScrollView>
+      {picker.element}
     </View>
   );
 }

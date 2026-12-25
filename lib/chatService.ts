@@ -5,11 +5,12 @@
 import { Platform } from 'react-native';
 import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system/legacy';
-import { api, getAccessToken } from './api';
+import { api, getAccessToken, getCachedUser } from './api';
 import { unwrapPreview } from './linkPreview';
 import perf from './perf';
 import { SERVER_URL } from '../constants/server';
 import { E2EE_ENABLED, GROUP_E2EE, E2EE_STRICT } from '../constants/flags';
+import { messageForStatus } from './friendlyError';
 
 export interface ChatSummary {
   id:            string;
@@ -137,6 +138,13 @@ const _chatPeer = new Map<string, { type: 'direct' | 'group'; peerId: string | n
 function rememberChatPeer(c: { id: string; type: 'direct' | 'group'; peerUserId?: string | null }): void {
   _chatPeer.set(c.id, { type: c.type, peerId: c.peerUserId ?? null });
 }
+/** Make sure a chat's type is known before decrypting from it. Screens that
+ *  read a chat without having listed chats first (Family Space) otherwise had
+ *  group messages treated as one-to-one ciphertext, which never opens. */
+export async function ensureChatKnown(chatId: string): Promise<void> {
+  if (_chatPeer.has(chatId)) return;
+  try { await getChat(chatId); } catch {}
+}
 function directPeerOf(chatId: string): string | null {
   const e = _chatPeer.get(chatId);
   return e && e.type === 'direct' ? e.peerId : null;
@@ -185,16 +193,33 @@ export async function ensureDirectChat(chatId: string): Promise<boolean> {
   return (await resolvePeerId(chatId)) != null;
 }
 
+// The wording of these three is matched by messageQueue.isKeysError: a queued
+// send that throws one keeps its clock and is retried, never dropped and never
+// sent in the clear. They are also shown as-is by the direct send paths (GIF,
+// poll, forward), which do not retry on their own — hence "try again".
+const ERR_GROUP_KEYS = "Couldn't encrypt this message — the group's encryption keys aren't available yet. Please try again in a moment.";
+const ERR_PEER_KEYS  = "Couldn't encrypt this message — the recipient's encryption keys aren't available yet. Please try again in a moment.";
+const ERR_PEER_UNKNOWN = "Encryption not ready — the recipient could not be resolved yet. Please try again in a moment.";
+
 export async function encryptForChat(chatId: string, plaintext: string): Promise<string> {
   if (!E2EE_ENABLED) return plaintext;
+  // A chat reached without listing chats first (opened from a notification, or
+  // the send queue flushing at launch) has no type on record yet. Learn it now:
+  // otherwise a group send goes down the one-to-one path and fails.
+  if (!_chatPeer.has(chatId)) await ensureChatKnown(chatId);
   // Group chats (W5): encrypt with the sender-key group session when enabled.
   if (_chatPeer.get(chatId)?.type === 'group') {
     if (!GROUP_E2EE) return plaintext; // groups stay plaintext until enabled
     try {
       const g = await import('../services/crypto/groupSession.rn');
-      return await g.groupEncryptMessage(chatId, plaintext);
+      const out = await g.groupEncryptMessage(chatId, plaintext);
+      // Whatever came back, plaintext must not reach the server in strict mode.
+      if (E2EE_STRICT && !g.isGroupEnvelope(out)) throw new Error('group: message was not encrypted');
+      return out;
     } catch (err) {
-      if (__DEV__) console.warn('[e2ee] group encrypt fell back to plaintext:', (err as any)?.message);
+      if (__DEV__) console.warn('[e2ee] group encrypt failed:', (err as any)?.message);
+      // STRICT: same rule as 1:1 — never silently send plaintext.
+      if (E2EE_STRICT) throw new Error(ERR_GROUP_KEYS);
       return plaintext;
     }
   }
@@ -204,12 +229,13 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
   if (!peerId) {
     // Still can't resolve → can't encrypt. STRICT: refuse to leak plaintext.
     console.warn('[e2ee] PEER-NOT-RESOLVED chat=', chatId, 'entry=', JSON.stringify(_chatPeer.get(chatId)));
-    if (E2EE_STRICT) throw new Error('Encryption not ready — recipient not resolved yet. Retrying…');
+    if (E2EE_STRICT) throw new Error(ERR_PEER_UNKNOWN);
     return plaintext;
   }
   try {
     const e2ee = await import('../services/crypto/e2eeSession.rn');
     const out = await e2ee.e2eeEncrypt(chatId, peerId, plaintext);
+    if (E2EE_STRICT && !e2ee.isEnvelope(out)) throw new Error('e2ee: message was not encrypted');
     _encryptFailStreak.delete(peerId);
     return out;
   } catch (err) {
@@ -233,11 +259,21 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
     // STRICT: never silently send plaintext. Throwing surfaces a failed/retry
     // bubble; the retry re-fetches the peer's key bundle and almost always
     // succeeds. (Legacy graceful mode falls back to plaintext.)
-    if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the recipient's encryption keys aren't available yet. It will retry.");
+    if (E2EE_STRICT) throw new Error(ERR_PEER_KEYS);
     return plaintext;
   }
 }
 const _encryptFailStreak = new Map<string, number>();
+
+// Who is signed in, for "is this my own message?" checks. Held for a few
+// seconds so a page of history does not read secure storage once per message.
+let _self: { id: string | null; at: number } | null = null;
+async function selfUserId(): Promise<string | null> {
+  if (_self && Date.now() - _self.at < 5000) return _self.id;
+  const id: string | null = (await getCachedUser().catch(() => null))?.id ?? null;
+  _self = { id, at: Date.now() };
+  return id;
+}
 
 /**
  * Reset the E2EE session for a direct chat ("reset secure session"). Drops the
@@ -258,12 +294,37 @@ export async function decryptFromChat(
   senderId: string,
   ciphertext: string | null,
   messageId?: number,
+  editedAt?: string | null,
 ): Promise<string> {
   if (ciphertext == null) return '';
   if (!E2EE_ENABLED) return ciphertext;
+  // An EDIT replaces the ciphertext under the same id, but the plaintext cache
+  // is keyed by id — so without this the reader gets the pre-edit text forever.
+  // Decrypt the new ciphertext once per edit revision.
+  if (editedAt && messageId && messageId > 0) {
+    const edited = await decryptEditedOnce(chatId, senderId, ciphertext, messageId, editedAt);
+    if (edited !== null) return edited;
+  }
+  // Our own ciphertext can never be opened by a session — a ratchet only
+  // decrypts what the other side sent. It renders from the plaintext cached at
+  // send time. Trying anyway tombstoned the id and counted as a dead session:
+  // two sends whose socket echo beat the HTTP ack reset the secure session.
+  if (senderId && looksEncrypted(ciphertext) && senderId === await selfUserId()) {
+    let own: string | null = null;
+    if (messageId && messageId > 0) {
+      try {
+        const e2ee = await import('../services/crypto/e2eeSession.rn');
+        own = await e2ee.e2eeGetCached(chatId, messageId);
+        if (own === e2ee.E2EE_UNDECRYPTABLE) own = null;
+      } catch {}
+    }
+    return own ?? '🔒 unable to decrypt';
+  }
   // Group chats (W5): a group envelope (GSK1:) is decrypted via the sender-key
   // session; anything else is pre-E2EE / plaintext history and passes through.
-  if (_chatPeer.get(chatId)?.type === 'group') {
+  // The prefix alone identifies a group message, so one from a chat whose type
+  // is not on record yet is not mistaken for one-to-one ciphertext.
+  if (_chatPeer.get(chatId)?.type === 'group' || ciphertext.startsWith('GSK1:')) {
     if (!GROUP_E2EE) return ciphertext;
     try {
       const g = await import('../services/crypto/groupSession.rn');
@@ -279,7 +340,7 @@ export async function decryptFromChat(
   const peerId = directPeerOf(chatId) ?? senderId;     // peer = the other party
   try {
     const pt = await e2ee.e2eeDecrypt(chatId, peerId, messageId ?? 0, ciphertext);
-    _decryptFailStreak.delete(peerId);                 // healthy session — clear recovery counter
+    noteDecrypted(peerId, messageId);                  // healthy session — clear recovery counter
     return pt;
   } catch (err) {
     const m = String((err as any)?.message || '');
@@ -290,11 +351,16 @@ export async function decryptFromChat(
         await new Promise(r => setTimeout(r, 250));
         try {
           const pt = await e2ee.e2eeDecrypt(chatId, peerId, messageId ?? 0, ciphertext);
-          _decryptFailStreak.delete(peerId);
+          noteDecrypted(peerId, messageId);
           return pt;
         } catch {}
       }
-    } else if (!m.includes('undecryptable (cached)')) {
+    } else if (!m.includes('undecryptable (cached)')
+      // A message OLDER than one that did open says nothing about the session in
+      // use now. Counting it meant scrolling back (or searching) through history
+      // from before a reinstall reset a working session, and asked the other
+      // side to reset theirs, over and over.
+      && !(messageId && messageId < (_lastDecryptedId.get(peerId) ?? 0))) {
       // PERMANENT failure (ghash / cannot-skip / wrong key) = the ratchet is
       // desynced (peer reinstalled, DB truncate, lost state) AND the message
       // carried no X3DH header to self-heal from. Silently AUTO-RECOVER: after a
@@ -307,9 +373,63 @@ export async function decryptFromChat(
   }
 }
 
+/** Decrypt the new ciphertext of an edited message the first time this edit
+ *  revision is seen. Returns null when the normal (cache-first) path applies. */
+const _editInFlight = new Map<string, Promise<string | null>>();
+function decryptEditedOnce(
+  chatId: string, senderId: string, ciphertext: string, messageId: number, editedAt: string,
+): Promise<string | null> {
+  // hydrate + the bubble can ask for the same revision at once; a ratchet
+  // message decrypts only once, so share one attempt.
+  const k = `${chatId}:${messageId}:${editedAt}`;
+  let p = _editInFlight.get(k);
+  if (!p) {
+    p = decryptEditedOnceInner(chatId, senderId, ciphertext, messageId, editedAt)
+      .finally(() => { _editInFlight.delete(k); });
+    _editInFlight.set(k, p);
+  }
+  return p;
+}
+async function decryptEditedOnceInner(
+  chatId: string, senderId: string, ciphertext: string, messageId: number, editedAt: string,
+): Promise<string | null> {
+  try {
+    // Never run our OWN ciphertext through the ratchet (it can't decrypt, and a
+    // message carrying an X3DH header would try to bootstrap a session from it).
+    // Our own edits render from the plaintext cache that editMessage updates.
+    if (!senderId) return null;
+    const selfId = await selfUserId();
+    if (!selfId || senderId === selfId) return null;
+    const e2ee = await import('../services/crypto/e2eeSession.rn');
+    const isGroup = _chatPeer.get(chatId)?.type === 'group' || ciphertext.startsWith('GSK1:');
+    const g = isGroup && GROUP_E2EE ? await import('../services/crypto/groupSession.rn') : null;
+    if (isGroup ? !(g && g.isGroupEnvelope(ciphertext)) : !e2ee.isEnvelope(ciphertext)) return null;
+    if ((await e2ee.e2eeGetEditRev(chatId, messageId)) === editedAt) return null;   // already applied
+    const prev = await e2ee.e2eeGetCached(chatId, messageId).catch(() => null);
+    let out: string | null = null;
+    try {
+      out = g
+        ? await g.groupDecryptMessage(chatId, senderId, messageId, ciphertext, { fresh: true })
+        : await e2ee.e2eeDecrypt(chatId, directPeerOf(chatId) ?? senderId, messageId, ciphertext, { fresh: true });
+    } catch {
+      // Own edit (can't self-decrypt), a replay of an already-consumed ratchet
+      // message, or a legacy row whose cache already holds the edited text:
+      // keep what we have. Deliberately NOT counted toward session auto-recovery.
+      out = prev !== null && prev !== e2ee.E2EE_UNDECRYPTABLE ? prev : null;
+    }
+    await e2ee.e2eeSetEditRev(chatId, messageId, editedAt);   // one attempt per revision
+    return out;
+  } catch { return null; }
+}
+
 // Per-peer consecutive permanent-decrypt-failure counter → silent session
 // auto-recovery, so users never have to reset a session by hand.
 const _decryptFailStreak = new Map<string, number>();
+const _lastDecryptedId = new Map<string, number>();   // newest message id that opened, per peer
+function noteDecrypted(peerId: string, messageId?: number): void {
+  _decryptFailStreak.delete(peerId);
+  if (messageId && messageId > (_lastDecryptedId.get(peerId) ?? 0)) _lastDecryptedId.set(peerId, messageId);
+}
 const AUTO_RECOVER_AFTER = 2;
 async function maybeAutoRecoverSession(peerId: string, errMsg: string): Promise<void> {
   const n = (_decryptFailStreak.get(peerId) ?? 0) + 1;
@@ -389,9 +509,11 @@ export async function hydrateMessages(
       if (c && c.startsWith('\u0000')) out[i] = finish(m, c);   // wrapped plaintext straggler
       continue;
     }
-    const cached = knownPlain?.get(m.id);
+    // knownPlain is the pre-edit text for a row edited since it was cached, so
+    // edited rows always go through decryptFromChat (which is revision-aware).
+    const cached = m.editedAt ? null : knownPlain?.get(m.id);
     if (cached != null && !looksEncrypted(cached)) { out[i] = finish(m, cached); continue; }
-    const plain = await decryptFromChat(chatId, (m as any).senderId ?? '', c, m.id);
+    const plain = await decryptFromChat(chatId, (m as any).senderId ?? '', c, m.id, m.editedAt);
     if (plain && !looksEncrypted(plain) && plain !== '🔒 unable to decrypt') {
       out[i] = finish(m, plain);
     }
@@ -494,9 +616,14 @@ export interface SOSHistoryItem {
   createdAt:        string;
 }
 export async function sendSOS(
-  latitude: number | null, longitude: number | null, test: boolean, contactIds?: string[],
-): Promise<{ contactsNotified: number; id: number; createdAt: string }> {
-  return api('/user/sos', { method: 'POST', json: { latitude, longitude, test, contactIds } });
+  latitude: number | null, longitude: number | null, test: boolean, contactIds?: string[], locationAgeMs = 0,
+  // contactsNotified: people a push was accepted for. contactsTotal: people it
+  // was meant for (absent from servers that report the same number for both).
+): Promise<{ contactsNotified: number; contactsTotal?: number; id: number; createdAt: string }> {
+  return api('/user/sos', {
+    method: 'POST',
+    json: { latitude, longitude, test, contactIds, locationAgeSec: latitude == null ? undefined : Math.round(locationAgeMs / 1000) },
+  });
 }
 export async function listSOSHistory(): Promise<SOSHistoryItem[]> {
   return api<SOSHistoryItem[]>('/user/sos');
@@ -609,7 +736,19 @@ export async function getMessages(chatId: string, opts: { before?: number; limit
   if (opts.before) params.push(`before=${opts.before}`);
   if (opts.limit) params.push(`limit=${opts.limit}`);
   const qs = params.length ? `?${params.join('&')}` : '';
-  return api<Message[]>(`/chats/${encodeURIComponent(chatId)}/messages${qs}`);
+  return normalizeMessageIds(await api<Message[]>(`/chats/${encodeURIComponent(chatId)}/messages${qs}`));
+}
+
+/** The server serialises BIGINT ids as STRINGS on GET (history, delta), while
+ *  the rest of the client — the local cache, reply/poll lookups, socket edit and
+ *  delete matching — requires NUMBERS. Normalise at the boundary. */
+export function normalizeMessageIds<T extends { id?: any; replyToId?: any }>(rows: T[] | null | undefined): T[] {
+  if (!Array.isArray(rows)) return [];
+  for (const m of rows) {
+    if (m.id != null) { const n = Number(m.id); if (Number.isFinite(n)) m.id = n; }
+    if (m.replyToId != null) { const n = Number(m.replyToId); if (Number.isFinite(n)) m.replyToId = n; }
+  }
+  return rows;
 }
 
 export async function sendMessage(
@@ -689,7 +828,13 @@ export async function editMessage(chatId: string, msgId: number, plaintext: stri
   if (msg && msg.id != null) (msg as any).id = Number(msg.id);
   // Cache the edited plaintext so the sender can read their own edited message
   // (the server now holds ciphertext we can't self-decrypt).
-  if (content !== plaintext) await cacheOwnPlaintext(chatId, msgId, plaintext);
+  if (content !== plaintext) {
+    await cacheOwnPlaintext(chatId, msgId, plaintext);
+    // Mark this revision as applied so our own echo doesn't try to re-decrypt.
+    if (msg?.editedAt) {
+      try { await (await import('../services/crypto/e2eeSession.rn')).e2eeSetEditRev(chatId, msgId, msg.editedAt); } catch {}
+    }
+  }
   return msg;
 }
 
@@ -840,9 +985,10 @@ export async function postTextStory(text: string, bgColor: string): Promise<any>
 }
 
 export type StatusPrivacyMode = 'contacts' | 'except' | 'only';
+// Throws on failure: answering "contacts" for a failed request made the screen
+// show a setting the user never chose, ready to be saved over the real one.
 export async function getStatusPrivacy(): Promise<{ mode: StatusPrivacyMode; userIds: string[] }> {
-  try { return await api<{ mode: StatusPrivacyMode; userIds: string[] }>('/stories/privacy'); }
-  catch { return { mode: 'contacts', userIds: [] }; }
+  return api<{ mode: StatusPrivacyMode; userIds: string[] }>('/stories/privacy');
 }
 export async function setStatusPrivacy(mode: StatusPrivacyMode, userIds: string[]): Promise<void> {
   await api('/stories/privacy', { method: 'PUT', json: { mode, userIds } });
@@ -1179,7 +1325,9 @@ export async function searchInChat(chatId: string, q: string, limit = 80): Promi
   const hits: InChatMessageHit[] = [];
   for (const m of msgs) {
     if (m.type !== 'text' || m.deletedAt) continue;
+    if (m.expiresAt && Date.parse(m.expiresAt) <= Date.now()) continue;   // disappeared
     const text = await decryptFromChat(chatId, m.senderId, m.content, m.id);
+    if (looksEncrypted(text) || text === '🔒 unable to decrypt') continue;
     if (text && text.toLowerCase().includes(term)) {
       hits.push({
         id:         m.id,
@@ -1224,6 +1372,10 @@ export async function setHidden(chatId: string, hidden: boolean): Promise<void> 
     method: 'PATCH',
     json: { hidden },
   });
+  // The on-device copy too: the list sync cannot tell it (a hidden chat is not in
+  // the list), so the chat came back at the next cold start and opened offline
+  // without its PIN.
+  try { await require('./localDb').setCachedChatHidden(chatId, hidden); } catch {}
 }
 
 // Per-chat notification sound — value is the Android channelId the client
@@ -1333,9 +1485,16 @@ export async function forwardMessage(
   source: { id: number; chatId: string; senderId: string; type: Message['type']; content: string | null; meta?: any },
   targetChatId: string,
 ): Promise<Message> {
+  // A message that never decrypted on this device has only its envelope here:
+  // forwarding that would deliver unreadable text under the sender's name.
+  if (looksEncrypted(source.content)) throw new Error("This message couldn't be decrypted on this device, so it can't be forwarded.");
+  // Local-only fields must not ride in server meta, which is not encrypted: a
+  // file path on this device, the link preview (it travels inside the encrypted
+  // content only), and the local revoke flag.
+  const { localUri: _l, linkPreview: _p, revoked: _r, ...meta } = (source.meta ?? {}) as any;
   return sendMessage(targetChatId, source.content ?? '', source.type, {
     meta: {
-      ...(source.meta ?? {}),
+      ...meta,
       forwardedFrom: { messageId: source.id, chatId: source.chatId, senderId: source.senderId },
     },
   });
@@ -1483,9 +1642,11 @@ export async function uploadAttachment(
     body: form,
   });
   if (!res.ok) {
-    let msg = res.statusText || `HTTP ${res.status}`;
-    try { const j: any = await res.json(); if (j?.error) msg = j.error; } catch {}
-    throw new Error(msg);
+    let msg = '';
+    try { const j: any = await res.json(); if (typeof j?.error === 'string' && /\s/.test(j.error)) msg = j.error; } catch {}
+    const err: any = new Error(msg || messageForStatus(res.status) || 'Upload failed. Please try again.');
+    err.status = res.status;   // messageQueue reads this to tell a permanent rejection from a retry
+    throw err;
   }
   return res.json() as Promise<UploadResult>;
 }

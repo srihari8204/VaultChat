@@ -14,21 +14,28 @@ export interface ShopList {
   created_at: number;   // epoch ms
 }
 
-let _db: SQLite.SQLiteDatabase | null = null;
+let _db: Promise<SQLite.SQLiteDatabase> | null = null;
 
-async function db(): Promise<SQLite.SQLiteDatabase> {
-  if (_db) return _db;
-  _db = await SQLite.openDatabaseAsync('shopbook_lists.db');
-  await _db.execAsync(`
-    CREATE TABLE IF NOT EXISTS shop_lists (
-      id         TEXT PRIMARY KEY,
-      user_id    TEXT NOT NULL,
-      name       TEXT NOT NULL,
-      items      TEXT NOT NULL DEFAULT '',
-      created_at INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_shop_lists_user ON shop_lists(user_id, created_at DESC);
-  `);
+// One open per process, shared by concurrent callers. The handle is kept only
+// once the table exists: a failed first open used to leave a schema-less handle
+// cached, so every later call failed with "no such table" until restart.
+function db(): Promise<SQLite.SQLiteDatabase> {
+  if (!_db) {
+    _db = (async () => {
+      const d = await SQLite.openDatabaseAsync('shopbook_lists.db');
+      await d.execAsync(`
+        CREATE TABLE IF NOT EXISTS shop_lists (
+          id         TEXT PRIMARY KEY,
+          user_id    TEXT NOT NULL,
+          name       TEXT NOT NULL,
+          items      TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_shop_lists_user ON shop_lists(user_id, created_at DESC);
+      `);
+      return d;
+    })().catch((e) => { _db = null; throw e; });
+  }
   return _db;
 }
 
