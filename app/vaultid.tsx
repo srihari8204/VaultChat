@@ -296,7 +296,7 @@ function VaultIDScreenContent() {
             <Text style={{color:'#3D5A7A',fontSize:13,marginBottom:20}}>Your cryptographic identity — no phone number needed</Text>
 
             <Text style={{color:'#4A9FFF',fontSize:11,fontWeight:'700',marginBottom:8,letterSpacing:1}}>CHOOSE AVATAR</Text>
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{marginBottom:16}}>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{marginBottom:16,flexGrow:0}}>
               {AVATARS.map(a=>(
                 <TouchableOpacity key={a} onPress={()=>setSelectedAvatar(a)}
                   style={{width:48,height:48,borderRadius:24,marginRight:8,justifyContent:'center',alignItems:'center',backgroundColor:selectedAvatar===a?'#1D4ED8':'#060E22',borderWidth:2,borderColor:selectedAvatar===a?'#3B82F6':'#0D1E3A'}}>

@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { SECURITY_QUESTION_POOL, questionLabel } from '../../constants/securityQuestionPool';
 
 export function SecurityQuestionRow({
@@ -20,6 +21,7 @@ export function SecurityQuestionRow({
 }) {
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();   // the app draws under the Android navigation bar
   const [open, setOpen] = useState(false);
 
   const available = SECURITY_QUESTION_POOL.filter(q => q.code === selectedCode || !excludeCodes.includes(q.code));
@@ -49,7 +51,7 @@ export function SecurityQuestionRow({
 
       <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
         <Pressable style={s.backdrop} onPress={() => setOpen(false)}>
-          <View style={s.sheet}>
+          <View style={[s.sheet, { paddingBottom: 16 + insets.bottom }]}>
             <Text style={s.sheetTitle}>Security question {index + 1}</Text>
             <ScrollView>
               {available.map(q => (

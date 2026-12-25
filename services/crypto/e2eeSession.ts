@@ -96,6 +96,8 @@ export interface E2EESession {
   hasSession(peerId: string): Promise<boolean>;
   /** Drop the local session so the next message re-initiates X3DH ("reset secure session"). */
   resetSession(peerId: string): Promise<void>;
+  /** This device's own packed public identity key, or null if it has none yet. */
+  ownIdentityKey(): Promise<string | null>;
   /** Forget the identity cached in memory (sign-out / account switch). */
   forgetMemory(): void;
 }
@@ -329,7 +331,13 @@ export function createE2EESession(deps: { store: KVStore; transport: KeyBundleTr
     await store.del(sessionKey(peerId));
   }
 
+  // Read-only: never creates an identity, which would sit here unpublished.
+  async function ownIdentityKey(): Promise<string | null> {
+    const id = _identity ?? await loadIdentity();
+    return id ? packIdentity(hexToBytes(id.ikPub), hexToBytes(id.signPub)) : null;
+  }
+
   function forgetMemory(): void { _identity = null; _identityPromise = null; }
 
-  return { ensurePublished, encryptForPeer, decryptFromPeer, isEnvelope, hasSession, resetSession, forgetMemory };
+  return { ensurePublished, encryptForPeer, decryptFromPeer, isEnvelope, hasSession, resetSession, ownIdentityKey, forgetMemory };
 }

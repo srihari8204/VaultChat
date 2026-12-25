@@ -35,10 +35,13 @@ import { runSecurityCheck } from '../services/securityService';
 import { attachTapHandler } from '../lib/push';
 import { notify as notifyMessage, setSelfId } from '../lib/messageNotifications';
 import { addPersistentListener, getSocket } from '../lib/socket';
-import { registerForCalls, getInitialCallIntent, drainDeclinedCall } from '../lib/CallService';
+import {
+  registerForCalls, getInitialCallIntent, drainDeclinedCall, dismissIncomingNotification, type InitialCallIntent,
+} from '../lib/CallService';
+import { addCallLog } from '../lib/callLog';
 import { getActiveCall } from '../lib/callState';
 import { getRingingPeer, setRingingPeer, consumePendingCall, onPendingCall } from '../lib/ringTracker';
-import { displayIncomingCall, cancelIncomingCall } from '../lib/callNotification';
+import { displayIncomingCall, cancelIncomingCall, displayMissedCall } from '../lib/callNotification';
 import '../lib/callBackground';   // registers notifee bg event + bg notification task
 import '../lib/family/background'; // registers the bg-location task — a headless OS
                                    // wake runs ONLY this layout's imports, so without
@@ -200,36 +203,46 @@ function RootLayout() {
     // (attachTapHandler is wired below, after the call handlers are defined)
     let cleanupListeners = () => {};
 
-    // A message notification names a chat to open. It must not open behind the
-    // app lock (the chat would load there, and could mark its messages read,
-    // with the lock screen on top), in decoy mode, or on a signed-out device.
-    // A tap that arrives while locked is kept and opened after the unlock.
-    let pendingChat: string | null = null;
-    const flushPendingChat = async () => {
-      if (!pendingChat) return;
+    // A notification names a chat (or another screen) to open. It must not open
+    // behind the app lock (the chat would load there, and could mark its messages
+    // read, with the lock screen on top), in decoy mode, or on a signed-out
+    // device. A tap that arrives while locked is kept and opened after the unlock.
+    let pendingOpen: { pathname: string; params?: Record<string, string> } | null = null;
+    const flushPendingOpen = async () => {
+      if (!pendingOpen) return;
       // Not in front yet. The lock gate decides whether to re-lock when the app
       // becomes active, so wait for that; the 'active' handler calls this again.
       if (AppState.currentState === 'background' || AppState.currentState === 'inactive') return;
       let token: string | null = null;
       let mfaOn = true;
       try { [token, mfaOn] = await Promise.all([getAccessToken(), isMfaEnabled()]); } catch {}
-      const chatId = pendingChat;      // read the lock state only after the awaits
-      if (!chatId) return;
-      if (!token || isDecoy()) { pendingChat = null; return; }
+      const target = pendingOpen;      // read the lock state only after the awaits
+      if (!target) return;
+      if (!token || isDecoy()) { pendingOpen = null; return; }
       if (mfaOn && !isUnlocked()) return;
-      pendingChat = null;
-      router.push({ pathname: '/chat', params: { id: chatId } } as any);
+      pendingOpen = null;
+      // The Calls tab is a tab: pushing it would stack a second set of tabs.
+      if (target.pathname === '/calls') router.navigate(target as any);
+      else router.push(target as any);
     };
+    const openWhenAllowed = (target: NonNullable<typeof pendingOpen>) => { pendingOpen = target; flushPendingOpen(); };
     const openChat = (chatId?: string | null) => {
-      if (!chatId) return;
-      pendingChat = String(chatId);
-      flushPendingChat();
+      if (chatId) openWhenAllowed({ pathname: '/chat', params: { id: String(chatId) } });
+    };
+    const openPush = (type?: string) => {
+      if (type === 'shopbook') openWhenAllowed({ pathname: '/shop-book' });
+      else if (type === 'channel_post') openWhenAllowed({ pathname: '/creator-channels' });
     };
 
     // Open the in-app ringing screen for a call. `offer` may be empty (push /
     // backgrounded) — incoming-call captures the caller's re-sent offer live.
+    let ringScreenFor: string | null = null;
     const routeToIncoming = (p: { chatId?: string; peerUid: string; peerName: string; type: string; offer?: string; group?: boolean; groupName?: string; waiting?: boolean }) => {
       cancelIncomingCall();             // clear any OS full-screen call once the in-app UI takes over
+      // Already on screen for this person: a tap on the notification and the
+      // caller's next ring can both arrive as the app comes forward.
+      if (p.peerUid && ringScreenFor === p.peerUid && getRingingPeer() === p.peerUid) return;
+      ringScreenFor = p.peerUid;
       setRingingPeer(p.peerUid);
       router.push({
         pathname: '/incoming-call' as any,
@@ -248,8 +261,11 @@ function RootLayout() {
       if (!data?.from || !data?.chatId) return;
       const active = getActiveCall();
       if (active && active.peerUid === data.from && !data.group) return;   // call-waiting same peer
-      if (getRingingPeer() === data.from) return;                          // de-dupe repeated rings
-      setRingingPeer(data.from);
+      // One ring at a time. This is either the same ring again (it is re-sent
+      // every few seconds) or a second caller, who used to open a new ringing
+      // screen on top every time the two took turns. Their next ring gets
+      // through as soon as this one is answered, declined or over.
+      if (getRingingPeer()) return;
       const name = data.group ? (data.groupName || 'Group call') : (data.callerName ?? data.fromName ?? 'VaultChat user');
       const type = (data.type === 'video' || data.video === '1') ? 'video' : 'audio';
       // App in the FOREGROUND (or a group call) → show the in-app screen.
@@ -258,27 +274,42 @@ function RootLayout() {
       if (AppState.currentState === 'active' || data.group) {
         routeToIncoming({ chatId: data.chatId, peerUid: data.from, peerName: name, type, offer: data.offer ? JSON.stringify(data.offer) : '', group: !!data.group, groupName: data.groupName, waiting: !!active });
       } else {
+        ringScreenFor = null;            // a notification, no screen
+        setRingingPeer(data.from);
         displayIncomingCall({ fromUid: data.from, callerName: name, callType: type, chatId: data.chatId });
-        // The in-app screen clears the ring tracker when it closes; a ring shown
-        // only as a notification has no screen to do that, so an unanswered one
-        // left this caller "already ringing" and every later call from them was
-        // ignored until the app restarted. Release it when the ring times out.
-        const from = data.from;
-        if (bgRingTimer) clearTimeout(bgRingTimer);
-        bgRingTimer = setTimeout(() => { bgRingTimer = null; if (getRingingPeer() === from) setRingingPeer(null); }, 46000);
+        bgRing = {
+          from: data.from, name, type, chatId: String(data.chatId),
+          // The caller vanished without hanging up: they ring for 45 s.
+          timer: setTimeout(() => endBgRing(true), 46000),
+        };
       }
     };
-    let bgRingTimer: any = null;
+    // A ring shown only as a notification (app in the background, socket alive).
+    // The in-app screen clears the ring tracker and logs the call when it closes;
+    // here no screen does, so an unanswered one left this caller "already
+    // ringing" — every later call from them was ignored until the app restarted —
+    // and nothing recorded that they had called.
+    let bgRing: { from: string; name: string; type: string; chatId: string; timer: ReturnType<typeof setTimeout> } | null = null;
+    const endBgRing = (missed: boolean) => {
+      const r = bgRing;
+      if (!r) return;
+      bgRing = null;
+      clearTimeout(r.timer);
+      if (getRingingPeer() === r.from) setRingingPeer(null);
+      cancelIncomingCall();
+      if (!missed) return;
+      addCallLog({
+        chatId: r.chatId, peerUid: r.from, peerName: r.name, kind: r.type === 'video' ? 'video' : 'audio',
+        direction: 'missed', at: Date.now(), durationSec: 0,
+      }).catch(() => {});
+      displayMissedCall(r.name, r.type);
+    };
     const cleanupCallListener = addPersistentListener('call_incoming', onIncoming);
     // The caller hung up before we answered. With the in-app screen open, that
-    // screen handles it; for a ring shown only as a notification nobody did, so
-    // the notification kept ringing and the caller stayed blocked.
+    // screen handles it; this is for a ring shown only as a notification.
     const cleanupCallEnd = addPersistentListener('webrtc_end', (data: any) => {
       const from = data?.from ?? data?.fromUid;
-      if (!from || getRingingPeer() !== from || AppState.currentState === 'active') return;
-      if (bgRingTimer) { clearTimeout(bgRingTimer); bgRingTimer = null; }
-      setRingingPeer(null);
-      cancelIncomingCall();
+      if (from && bgRing?.from === from) endBgRing(true);
     });
 
     // E2EE Stage-2 auto-recovery: a peer that couldn't decrypt us asks us to
@@ -346,7 +377,7 @@ function RootLayout() {
     const offSessionChange = onSessionLockChange(() => {
       refreshSelf();
       startSessionWork();     // a sign-in just happened, perhaps
-      flushPendingChat();     // an unlock just happened, perhaps
+      flushPendingOpen();     // an unlock just happened, perhaps
     });
     const cleanupMsgNotif = addPersistentListener('new_message', (m: any) => {
       notifyMessage(m).catch(() => {});
@@ -358,8 +389,14 @@ function RootLayout() {
     const onNotifeeAnswerOrDecline = (action: string, data: any) => {
       if (data?.type !== 'call' || !data?.fromUid) return;
       cancelIncomingCall();
+      endBgRing(false);
       if (action === 'decline') {
         setRingingPeer(null);
+        dismissIncomingNotification();   // handled: the caller's cancel must not post "Missed call"
+        addCallLog({
+          chatId: String(data.chatId ?? ''), peerUid: String(data.fromUid), peerName: data.callerName || 'VaultChat user',
+          kind: data.callType === 'video' ? 'video' : 'audio', direction: 'declined', at: Date.now(), durationSec: 0,
+        }).catch(() => {});
         getSocket().then(s => s.emit('webrtc_end', { to: data.fromUid, chatId: data.chatId })).catch(() => {});
         return;
       }
@@ -369,45 +406,25 @@ function RootLayout() {
       // Scheduled-message trigger fired (#73) → send any due items.
       if (detail?.notification?.data?.type === 'scheduled_fire') { runDueScheduled(); return; }
       if (type !== EventType.ACTION_PRESS && type !== EventType.PRESS) return;
+      if (detail?.notification?.data?.type === 'missed_call') { openWhenAllowed({ pathname: '/calls' }); return; }
       onNotifeeAnswerOrDecline(detail?.pressAction?.id === 'decline' ? 'decline' : 'answer', detail?.notification?.data);
     });
 
-    // App launched/woken BY a call notification → act on it once up.
-    (async () => {
-      try {
-        const initial = await notifee.getInitialNotification();
-        if (initial?.notification?.data?.type === 'call') {
-          onNotifeeAnswerOrDecline(initial.pressAction?.id === 'decline' ? 'decline' : 'answer', initial.notification.data);
-        }
-      } catch {}
-      const pending = consumePendingCall();   // chosen from a bg notification action
-      if (pending) onNotifeeAnswerOrDecline(pending.action, pending.data);
-
-      // Native full-screen-intent (FCM) launch → open the in-app ringing screen.
-      // The caller re-emits the offer over the socket; incoming-call captures it live.
-      try {
-        const ci = await getInitialCallIntent();
-        if (ci?.action === 'open_chat' && ci.chatId) {
-          // Native message-notification tap (F2 content-free doorbell).
-          openChat(ci.chatId);
-        } else if (ci?.callId && ci.action !== 'open_calls') {
-          routeToIncoming({
-            chatId: ci.callId, peerUid: ci.callerId || '', peerName: ci.callerName || 'VaultChat user',
-            type: ci.isVideo ? 'video' : 'audio', offer: '',
-          });
-        }
-      } catch {}
-
-      // A decline tapped on the killed lock-screen notification → stop the caller's ring.
-      try {
-        const declined = await drainDeclinedCall();
-        if (declined) getSocket().then(s => s.emit('webrtc_end', { chatId: declined })).catch(() => {});
-      } catch {}
-    })();
-
-    // Expo notification tap / actions (heads-up call push fallback).
-    const onCallNotification = (data: any, action: string) =>
-      onNotifeeAnswerOrDecline(action === 'decline' ? 'decline' : 'answer', { ...data, type: 'call' });
+    // A tap on a native (FCM) notification: a message, a ring or its Answer
+    // button, a missed call, or a Shop Book / channel notice.
+    const onTapIntent = (ci: InitialCallIntent | null) => {
+      if (!ci) return;
+      if (ci.action === 'open_chat') openChat(ci.chatId);
+      else if (ci.action === 'open_calls') openWhenAllowed({ pathname: '/calls' });
+      else if (ci.action === 'open_push') openPush(ci.pushType);
+      else if (ci.callId) {
+        // The caller re-emits the offer over the socket; incoming-call captures it live.
+        routeToIncoming({
+          chatId: ci.callId, peerUid: ci.callerId || '', peerName: ci.callerName || 'VaultChat user',
+          type: ci.isVideo ? 'video' : 'audio', offer: '', waiting: !!getActiveCall(),
+        });
+      }
+    };
 
     // Answer / Decline pressed on the call notification while the app was alive
     // in the background: the background handler can only record the choice. It
@@ -417,32 +434,63 @@ function RootLayout() {
     const actOnPendingCall = () => {
       const p = consumePendingCall();
       if (!p) return;
-      if (bgRingTimer) { clearTimeout(bgRingTimer); bgRingTimer = null; }
-      onNotifeeAnswerOrDecline(p.action, p.data);
+      if (p.action === 'open_calls') openWhenAllowed({ pathname: '/calls' });
+      else onNotifeeAnswerOrDecline(p.action, p.data);
     };
+
+    // App launched/woken BY a call notification → act on it once up.
+    (async () => {
+      try {
+        const initial = await notifee.getInitialNotification();
+        if (initial?.notification?.data?.type === 'call') {
+          onNotifeeAnswerOrDecline(initial.pressAction?.id === 'decline' ? 'decline' : 'answer', initial.notification.data);
+        } else if (initial?.notification?.data?.type === 'missed_call') openWhenAllowed({ pathname: '/calls' });
+      } catch {}
+      actOnPendingCall();   // chosen from a bg notification action
+
+      // Launched by one of the native (FCM) notifications.
+      onTapIntent(await getInitialCallIntent());
+
+      // A decline tapped on the killed lock-screen notification → stop the caller's
+      // ring. It has to say who it is for: without `to` the server drops it.
+      const declined = await drainDeclinedCall();
+      if (declined) getSocket().then(s => s.emit('webrtc_end', { to: declined.callerId, chatId: declined.chatId })).catch(() => {});
+    })();
+
+    // Expo notification tap / actions (heads-up call push fallback).
+    const onCallNotification = (data: any, action: string) =>
+      onNotifeeAnswerOrDecline(action === 'decline' ? 'decline' : 'answer', { ...data, type: 'call' });
+
     const offPendingCall = onPendingCall((p) => { if (p.action === 'decline' || AppState.currentState === 'active') actOnPendingCall(); });
 
-    // A message notification tapped while the app was already running. The tap
+    // A notification tapped while the app was already running. The tap
     // intent was only ever read once, at launch, so the app came forward on
     // whatever screen it was on. Read it again when the native side says a tap
     // arrived, and on every return to the foreground as a fallback.
-    const openChatFromTap = () => {
-      getInitialCallIntent().then((ci) => {
-        if (ci?.action === 'open_chat' && ci.chatId) openChat(ci.chatId);
-      }).catch(() => {});
-    };
-    const tapSub = Platform.OS === 'android' ? DeviceEventEmitter.addListener('vc_notification_tap', openChatFromTap) : null;
+    const readTapIntent = () => { getInitialCallIntent().then(onTapIntent).catch(() => {}); };
+    const tapSub = Platform.OS === 'android' ? DeviceEventEmitter.addListener('vc_notification_tap', readTapIntent) : null;
     const pendingCallSub = AppState.addEventListener('change', (st) => {
       if (st !== 'active') return;
       actOnPendingCall();
-      flushPendingChat();
-      if (Platform.OS === 'android') openChatFromTap();
+      flushPendingOpen();
+      if (Platform.OS === 'android') readTapIntent();
+      // Opened some other way while a call rings as a notification only: hand it
+      // to the ringing screen. The pause lets a tap on that notification, which
+      // arrives a moment after this, be handled first.
+      const ring = bgRing;
+      if (ring) {
+        setTimeout(() => {
+          // Released, the caller's next ring (every 3 s) opens the screen.
+          if (bgRing === ring && AppState.currentState === 'active') endBgRing(false);
+        }, 1500);
+      }
     });
 
     if (Platform.OS !== 'web') {
       cleanupListeners = attachTapHandler(
         (chatId) => openChat(chatId),
         onCallNotification,
+        openPush,
       );
     }
 
@@ -457,7 +505,7 @@ function RootLayout() {
       offPendingCall();
       pendingCallSub.remove();
       tapSub?.remove();
-      if (bgRingTimer) clearTimeout(bgRingTimer);
+      if (bgRing) clearTimeout(bgRing.timer);
       cleanupRekey();
       cleanupMsgNotif();
       offSessionChange();

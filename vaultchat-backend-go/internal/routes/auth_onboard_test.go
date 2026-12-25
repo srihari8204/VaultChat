@@ -426,8 +426,9 @@ func TestAuthRecoveryAnswers(t *testing.T) {
 	rex := map[string]any{"questionCode": "first_pet", "answer": "Rex "}
 
 	// The hole: ONE known answer sent three times counted as three correct.
-	if code, res := post([]map[string]any{rex, rex, rex}); code != 401 || onbErrCode(res) != "insufficient_answers" {
-		t.Fatalf("one known answer repeated must not pass: %d %v", code, res)
+	code1, res1 := post([]map[string]any{rex, rex, rex})
+	if code1 != 401 || onbErrCode(res1) != "insufficient_answers" {
+		t.Fatalf("one known answer repeated must not pass: %d %v", code1, res1)
 	}
 	// Many guesses at one question in a single request: only the first counts,
 	// and more answers than there are questions is refused outright.
@@ -446,9 +447,16 @@ func TestAuthRecoveryAnswers(t *testing.T) {
 	}); code != 401 {
 		t.Fatalf("a second guess at the same question must not count: %d %v", code, res)
 	}
-	// Two right is not enough.
-	if code, _ := post([]map[string]any{rex, {"questionCode": "mother_maiden", "answer": "rao"}, {"questionCode": "birth_city", "answer": "nope"}}); code != 401 {
-		t.Fatalf("two correct answers must not pass, got %d", code)
+	// Two right is not enough — and the refusal must read the same as with one
+	// right, or the answers could be confirmed one at a time.
+	code2, res2 := post([]map[string]any{rex, {"questionCode": "mother_maiden", "answer": "rao"}, {"questionCode": "birth_city", "answer": "nope"}})
+	if code2 != 401 {
+		t.Fatalf("two correct answers must not pass, got %d", code2)
+	}
+	msg1, _ := res1["error"].(map[string]any)["message"].(string)
+	msg2, _ := res2["error"].(map[string]any)["message"].(string)
+	if msg1 == "" || msg1 != msg2 {
+		t.Fatalf("the refusal must not say how many answers were right: %q vs %q", msg1, msg2)
 	}
 	// Three different right answers pass (4 failures so far, so not locked yet).
 	code, res := post([]map[string]any{rex, {"questionCode": "mother_maiden", "answer": "RAO"}, {"questionCode": "birth_city", "answer": "pune"}})

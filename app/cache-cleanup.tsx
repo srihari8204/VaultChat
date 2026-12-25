@@ -6,39 +6,24 @@
 // selected here. Every clear asks for confirmation and shows how much will be
 // freed.
 //
-// Sizes are measured here, from the cache directory itself (see scanCache).
-// services/cache/cacheManager.measureCacheSizes looks in per-category
-// sub-folders (images/, thumbnails/, doc-cache/ …) that nothing in the app
-// writes to, so this screen used to report 0 B whatever was on disk.
+// Sizes and deletion both come from services/cache/cacheManager, which walks
+// the real cache directory once for both, so what is shown is what is cleared.
+// (This screen used to keep its own scan, which also walked into, and deleted
+// from, folders that belong to libraries that are running.)
 
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect, useRouter } from 'expo-router';
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import {
   ActivityIndicator, Alert, ScrollView, StyleSheet, Text, TouchableOpacity, View,
 } from 'react-native';
-import * as FileSystem from 'expo-file-system/legacy';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import {
   CACHE_CATEGORIES, formatBytes, planCleanup, smartSelection, summarizeSizes,
   type CacheCategoryId,
 } from '../services/cache/cachePlan';
-import { executeCleanup, getLastCleanAt } from '../services/cache/cacheManager';
-
-// ── Where the cache really is ────────────────────────────────────────────────
-// Loose files straight in the cache directory — decrypted media copies (dec_*),
-// interrupted uploads (enc_*, mp_*, ct_*), viewer and share copies — plus the
-// image library's own folder. All of it is re-creatable; nothing the user saved
-// lives under the cache directory (lib/storageRoots). Files are sorted into the
-// planner's categories by type, and anything unrecognised is "Temporary files".
-const EXT: Partial<Record<CacheCategoryId, string[]>> = {
-  image:    ['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'bmp', 'img'],
-  video:    ['mp4', 'mov', 'mkv', 'webm', 'avi', 'm4v'],
-  audio:    ['m4a', 'mp3', 'wav', 'aac', 'ogg', 'opus', 'caf'],
-  document: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'html', 'zip'],
-};
-const IMAGE_CACHE_DIR = /image_manager_disk_cache|ImageCache/i;   // Glide (Android), SDWebImage (iOS)
+import { executeCleanup, getLastCleanAt, measureCacheSizes } from '../services/cache/cacheManager';
 
 // Categories the app keeps no cache files for: thumbnails are stored with the
 // media library, and there is no AI or search-index cache on disk.
@@ -47,28 +32,6 @@ const SHOWN_CATEGORIES = CACHE_CATEGORIES.filter((c) => !NO_FILES.includes(c.id)
 // Most of the cache has no file extension (dec_<id>, enc_*, mp_*), so it is
 // counted under "Temporary files" — say what that row really holds.
 const TEMP_DESCRIPTION = 'Decrypted media copies, interrupted uploads and other temporary files.';
-
-type CacheFiles = Partial<Record<CacheCategoryId, { bytes: number; uris: string[] }>>;
-
-async function scanCache(dir: string, out: CacheFiles, inImageDir = false): Promise<CacheFiles> {
-  let names: string[] = [];
-  try { names = await FileSystem.readDirectoryAsync(dir); } catch { return out; }
-  for (const name of names) {
-    const uri = dir + (dir.endsWith('/') ? '' : '/') + name;
-    let info: any;
-    try { info = await FileSystem.getInfoAsync(uri); } catch { continue; }
-    if (!info?.exists) continue;
-    if (info.isDirectory) { await scanCache(uri, out, inImageDir || IMAGE_CACHE_DIR.test(name)); continue; }
-    const ext = name.toLowerCase().split('.').pop() || '';
-    const id: CacheCategoryId = inImageDir
-      ? 'image'
-      : (Object.keys(EXT) as CacheCategoryId[]).find((k) => EXT[k]!.includes(ext)) ?? 'temp';
-    const slot = out[id] ?? (out[id] = { bytes: 0, uris: [] });
-    slot.bytes += info.size ?? 0;
-    slot.uris.push(uri);
-  }
-  return out;
-}
 
 function useS() {
   const { colors } = useTheme();
@@ -85,17 +48,13 @@ export default function CacheCleanupScreen() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [lastClean, setLastClean] = useState<number | null>(null);
-  const files = useRef<CacheFiles>({});   // what the last scan found, per category
 
   const load = useCallback(async () => {
     setLoading(true);
-    const [found, last] = await Promise.all([
-      scanCache(FileSystem.cacheDirectory ?? '', {}), getLastCleanAt(),
+    const [measured, last] = await Promise.all([
+      measureCacheSizes().catch(() => ({} as Record<string, number>)), getLastCleanAt(),
     ]);
-    files.current = found;
-    const s: Record<string, number> = {};
-    for (const c of CACHE_CATEGORIES) s[c.id] = found[c.id]?.bytes ?? 0;   // dbCache: a VACUUM, no files
-    setSizes(s); setLastClean(last);
+    setSizes(measured); setLastClean(last);
     setLoading(false);
   }, []);
 
@@ -124,13 +83,6 @@ export default function CacheCleanupScreen() {
           onPress: async () => {
             setBusy(true);
             try {
-              for (const item of plan.items) {
-                for (const uri of files.current[item.id]?.uris ?? []) {
-                  await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
-                }
-              }
-              // Runs the database VACUUM when that row is selected and records
-              // the time of this cleanup.
               const res = await executeCleanup(plan);
               Alert.alert('Cache cleared', `Freed about ${formatBytes(res.freedBytes)}.`);
             } catch {
@@ -200,10 +152,9 @@ export default function CacheCleanupScreen() {
           <Text style={[S.actClearText, { color: colors.danger }]}>Clear selected · {formatBytes(selectedPlan.totalBytes)}</Text>
         </TouchableOpacity>
 
-        {/* "Auto-clear" and "Clear cache on logout" were here. Both run through
-            services/cache/cacheManager at launch / sign-out, which still clears
-            the folders nothing writes to — so they did nothing. They can come
-            back once that module clears the real cache directory. */}
+        {/* "Auto-clear" and "Clear cache on logout" were here. Nothing runs the
+            automatic cleanup, and signing out now removes the cache whatever
+            the setting says, so neither switch would do anything. */}
 
         <View style={S.note}>
           <Text style={S.noteText}>

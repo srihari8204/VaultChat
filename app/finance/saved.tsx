@@ -4,7 +4,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { FinHeader, Segment, Pill, EmptyState, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Segment, Pill, EmptyState, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, fmtDate } from '../../utils/financeFormat';
@@ -95,7 +95,7 @@ export default function Saved() {
             </TouchableOpacity>
           );
         })}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

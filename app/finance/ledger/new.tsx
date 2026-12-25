@@ -3,7 +3,7 @@
 import React, { useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertLedger } from '../../../db/ledger';
@@ -79,7 +79,7 @@ export default function NewLedger() {
           <Field value={principal} onChangeText={setPrincipal} placeholder="₹ 0" keyboardType="numeric" />
 
           <Label>Interest Type</Label>
-          <Segment<'simple' | 'compound'> options={[{ k: 'simple', label: 'Simple' }, { k: 'compound', label: 'Compound' }]} value={itype} onChange={setItype} />
+          <Segment<'simple' | 'compound'> options={[{ k: 'simple', label: 'Simple' }, { k: 'compound', label: 'Compound (yearly)' }]} value={itype} onChange={setItype} />
 
           <Label>Rate Type</Label>
           <Segment<'percent' | 'rupees'> options={[{ k: 'percent', label: '% (percentage)' }, { k: 'rupees', label: '₹ per ₹100' }]} value={rateMode} onChange={setRateMode} />
@@ -104,7 +104,7 @@ export default function NewLedger() {
           <View style={{ marginTop: 20 }}>
             <Btn label="Save Ledger" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
       </KeyboardAvoid>
       {picker.element}

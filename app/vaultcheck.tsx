@@ -16,6 +16,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import { getMedia } from '../lib/mediaStore';
@@ -32,6 +33,7 @@ const VERDICT_STYLE: Record<string, { icon: any; color: string; onLight: string;
 export default function VaultCheckScreen() {
   const { colors, scheme } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();
   const { attachmentId, uri, msgType, mime, filename, isMine } = useLocalSearchParams();
 
   const kind: 'image' | 'video' = msgType === 'video' ? 'video' : 'image';
@@ -75,7 +77,7 @@ export default function VaultCheckScreen() {
   return (
     <>
       <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Verify media', headerTitleAlign: 'center', headerBackTitle: 'Back' }} />
-      <ScrollView style={S.page} contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+      <ScrollView style={S.page} contentContainerStyle={{ padding: 16, paddingBottom: 40 + insets.bottom }}>
         {!report && !error && (
           <View style={S.loading}>
             <ActivityIndicator color={colors.primary} size="large" />

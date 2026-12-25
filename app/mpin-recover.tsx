@@ -16,7 +16,8 @@ import { MpinInput } from '../components/auth/MpinInput';
 import {
   getRecoveryQuestions, verifyRecoveryAnswers, recoverMpin, onboarding, onboardingError,
 } from '../lib/onboarding';
-import { confirmAccountTakeover } from '../lib/accountData';
+import { confirmAccountTakeover, wouldEraseOtherAccount } from '../lib/accountData';
+import { unlockWithPin } from '../services/security/duressVault';
 
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 export default function MpinRecover() {
@@ -97,6 +98,17 @@ export default function MpinRecover() {
     if (v !== first) { setError('PINs don’t match.'); setConfirm(''); setFirst(''); setMpinPhase('set'); doShake(); return; }
     setBusy(true); setError(null);
     try {
+      // A new MPIN equal to this account's duress PIN would open only the decoy
+      // at the app lock from then on. (Checked on the device; skipped when the
+      // phone holds a different account's data.)
+      if (!(await wouldEraseOtherAccount(userId))) {
+        const d = await unlockWithPin(v).catch(() => null);
+        if (d?.kind === 'decoy') {
+          setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm(''); doShake();
+          setError('That is already your duress PIN. Choose a different MPIN.');
+          return;
+        }
+      }
       if (!(await confirmAccountTakeover(userId))) { setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm(''); return; }
       await recoverMpin(userId, ticket, v);
       onboarding.reset();

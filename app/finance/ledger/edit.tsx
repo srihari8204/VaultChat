@@ -3,7 +3,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { FinHeader, Label, Field, Segment, Btn, DateField, EmptyState, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Btn, DateField, EmptyState, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { LoadError } from '../../../components/ui/LoadError';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { getLedger, updateLedgerDetails, type LedgerEntry } from '../../../db/ledger';
@@ -92,7 +92,7 @@ export default function EditLedger() {
           <Label>Principal Amount</Label>
           <Field value={principal} onChangeText={setPrincipal} placeholder="₹ 0" keyboardType="numeric" />
           <Label>Interest Type</Label>
-          <Segment<'simple' | 'compound'> options={[{ k: 'simple', label: 'Simple' }, { k: 'compound', label: 'Compound' }]} value={itype} onChange={setItype} />
+          <Segment<'simple' | 'compound'> options={[{ k: 'simple', label: 'Simple' }, { k: 'compound', label: 'Compound (yearly)' }]} value={itype} onChange={setItype} />
           <Label>Rate Type</Label>
           <Segment<'percent' | 'rupees'> options={[{ k: 'percent', label: '% (percentage)' }, { k: 'rupees', label: '₹ per ₹100' }]} value={rateMode} onChange={setRateMode} />
           <Label>{rateMode === 'rupees' ? 'Interest Rate (₹ per ₹100)' : 'Interest Rate (%)'}</Label>
@@ -108,7 +108,7 @@ export default function EditLedger() {
           <View style={{ marginTop: 20 }}>
             <Btn label="Save Changes" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
       </KeyboardAvoid>
       {picker.element}

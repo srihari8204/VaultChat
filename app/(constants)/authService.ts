@@ -21,6 +21,12 @@ import {
 } from '../../lib/api';
 import { lockSession } from '../../lib/sessionLock';
 
+// Every sign-in must pass through this before its tokens are stored: it erases
+// the previous account's data when a different user takes over the phone. The
+// helpers below are not called by any screen today, but they issue sessions.
+const claimDevice = (user: any): Promise<void> =>
+  user?.id ? require('../../lib/accountData').claimDeviceFor(String(user.id)) : Promise.resolve();
+
 // Web Client ID from Firebase Console → Auth → Sign-in method → Google.
 // (Google Sign-In SDK still talks to Google's OAuth — the resulting
 //  idToken gets exchanged for OUR JWT via the backend /auth/google route.)
@@ -69,6 +75,7 @@ export async function signInWithGoogle(): Promise<{
     accessToken: string; refreshToken: string; user: any; isNewUser: boolean;
   }>('/auth/google', { method: 'POST', json: { idToken }, auth: false });
 
+  await claimDevice(r.user);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser(r.user);
 
@@ -118,6 +125,7 @@ export async function verifyOTP(
     auth: false,
   });
 
+  await claimDevice(r.user);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser(r.user);
   return { isNewUser: r.isNewUser, user: r.user };
@@ -158,6 +166,7 @@ export async function verifyPhoneOTP(
     auth: !!opts.link,
   });
   if (r.accessToken && r.refreshToken) {
+    await claimDevice(r.user);
     await setTokens(r.accessToken, r.refreshToken);
   }
   if (r.user) await setCachedUser(r.user);
@@ -346,12 +355,29 @@ export async function logoutUser() {
   // note attachments, completed VaultBeam transfers. Enumerated from the single
   // storage-roots authority so a newly added root can't be missed here.
   try { await require('../../lib/storageRoots').purgeUserContent(); } catch {}
+  // …and the readable copies of that media in the cache folder (decrypted
+  // photos, videos and files, share and viewer copies). These were only removed
+  // when a different account signed in.
+  try { await require('../../lib/accountData').purgeCacheFiles(); } catch {}
+
+  // Messages and media that were never sent, and the sender's readable copies
+  // of scheduled messages. All of it is message text or media kept in the
+  // clear; a signed-out phone can send none of it, and none of it is covered by
+  // the rules above.
+  await AsyncStorage.multiRemove([
+    'vc_msg_queue_v1', 'vc_media_outbox_v1', 'scheduled_plain_v1', 'scheduled_filed_v1',
+  ]).catch(() => {});
+  try {
+    const FS = require('expo-file-system/legacy');
+    if (FS.documentDirectory) await FS.deleteAsync(FS.documentDirectory + 'outbox/', { idempotent: true });
+  } catch {}
 
   // Per-attachment media keys and the local revoke list are scoped to the
   // account that received them; the files they unlock are gone above.
   try {
     const keys = await AsyncStorage.getAllKeys();
-    const scoped = keys.filter(k => k.startsWith('vc_mk_') || k.startsWith('vc_cache_') || k === 'vc_revoked_media');
+    const scoped = keys.filter(k => k.startsWith('vc_mk_') || k.startsWith('vc_cache_') || k === 'vc_revoked_media'
+      || k.startsWith('vc_draft'));   // typed-but-unsent message text, per chat
     if (scoped.length) await AsyncStorage.multiRemove(scoped);
   } catch {}
   // Last, once the tokens are gone: drops the unlock + chat grants and tells the

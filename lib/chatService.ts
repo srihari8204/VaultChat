@@ -213,8 +213,7 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
     try {
       const g = await import('../services/crypto/groupSession.rn');
       const out = await g.groupEncryptMessage(chatId, plaintext);
-      // groupEncryptMessage hands the plaintext back unchanged when it cannot
-      // tell who is signed in. That must not reach the server in strict mode.
+      // Whatever came back, plaintext must not reach the server in strict mode.
       if (E2EE_STRICT && !g.isGroupEnvelope(out)) throw new Error('group: message was not encrypted');
       return out;
     } catch (err) {
@@ -341,7 +340,7 @@ export async function decryptFromChat(
   const peerId = directPeerOf(chatId) ?? senderId;     // peer = the other party
   try {
     const pt = await e2ee.e2eeDecrypt(chatId, peerId, messageId ?? 0, ciphertext);
-    _decryptFailStreak.delete(peerId);                 // healthy session — clear recovery counter
+    noteDecrypted(peerId, messageId);                  // healthy session — clear recovery counter
     return pt;
   } catch (err) {
     const m = String((err as any)?.message || '');
@@ -352,11 +351,16 @@ export async function decryptFromChat(
         await new Promise(r => setTimeout(r, 250));
         try {
           const pt = await e2ee.e2eeDecrypt(chatId, peerId, messageId ?? 0, ciphertext);
-          _decryptFailStreak.delete(peerId);
+          noteDecrypted(peerId, messageId);
           return pt;
         } catch {}
       }
-    } else if (!m.includes('undecryptable (cached)')) {
+    } else if (!m.includes('undecryptable (cached)')
+      // A message OLDER than one that did open says nothing about the session in
+      // use now. Counting it meant scrolling back (or searching) through history
+      // from before a reinstall reset a working session, and asked the other
+      // side to reset theirs, over and over.
+      && !(messageId && messageId < (_lastDecryptedId.get(peerId) ?? 0))) {
       // PERMANENT failure (ghash / cannot-skip / wrong key) = the ratchet is
       // desynced (peer reinstalled, DB truncate, lost state) AND the message
       // carried no X3DH header to self-heal from. Silently AUTO-RECOVER: after a
@@ -421,6 +425,11 @@ async function decryptEditedOnceInner(
 // Per-peer consecutive permanent-decrypt-failure counter → silent session
 // auto-recovery, so users never have to reset a session by hand.
 const _decryptFailStreak = new Map<string, number>();
+const _lastDecryptedId = new Map<string, number>();   // newest message id that opened, per peer
+function noteDecrypted(peerId: string, messageId?: number): void {
+  _decryptFailStreak.delete(peerId);
+  if (messageId && messageId > (_lastDecryptedId.get(peerId) ?? 0)) _lastDecryptedId.set(peerId, messageId);
+}
 const AUTO_RECOVER_AFTER = 2;
 async function maybeAutoRecoverSession(peerId: string, errMsg: string): Promise<void> {
   const n = (_decryptFailStreak.get(peerId) ?? 0) + 1;
@@ -607,9 +616,14 @@ export interface SOSHistoryItem {
   createdAt:        string;
 }
 export async function sendSOS(
-  latitude: number | null, longitude: number | null, test: boolean, contactIds?: string[],
-): Promise<{ contactsNotified: number; id: number; createdAt: string }> {
-  return api('/user/sos', { method: 'POST', json: { latitude, longitude, test, contactIds } });
+  latitude: number | null, longitude: number | null, test: boolean, contactIds?: string[], locationAgeMs = 0,
+  // contactsNotified: people a push was accepted for. contactsTotal: people it
+  // was meant for (absent from servers that report the same number for both).
+): Promise<{ contactsNotified: number; contactsTotal?: number; id: number; createdAt: string }> {
+  return api('/user/sos', {
+    method: 'POST',
+    json: { latitude, longitude, test, contactIds, locationAgeSec: latitude == null ? undefined : Math.round(locationAgeMs / 1000) },
+  });
 }
 export async function listSOSHistory(): Promise<SOSHistoryItem[]> {
   return api<SOSHistoryItem[]>('/user/sos');
@@ -1311,7 +1325,9 @@ export async function searchInChat(chatId: string, q: string, limit = 80): Promi
   const hits: InChatMessageHit[] = [];
   for (const m of msgs) {
     if (m.type !== 'text' || m.deletedAt) continue;
+    if (m.expiresAt && Date.parse(m.expiresAt) <= Date.now()) continue;   // disappeared
     const text = await decryptFromChat(chatId, m.senderId, m.content, m.id);
+    if (looksEncrypted(text) || text === '🔒 unable to decrypt') continue;
     if (text && text.toLowerCase().includes(term)) {
       hits.push({
         id:         m.id,
@@ -1356,6 +1372,10 @@ export async function setHidden(chatId: string, hidden: boolean): Promise<void> 
     method: 'PATCH',
     json: { hidden },
   });
+  // The on-device copy too: the list sync cannot tell it (a hidden chat is not in
+  // the list), so the chat came back at the next cold start and opened offline
+  // without its PIN.
+  try { await require('./localDb').setCachedChatHidden(chatId, hidden); } catch {}
 }
 
 // Per-chat notification sound — value is the Android channelId the client

@@ -6,7 +6,6 @@
 import KeyboardAvoid from '../components/ui/KeyboardAvoid';
 import { LoadError } from '../components/ui/LoadError';
 import { Ionicons } from '@expo/vector-icons';
-import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as LocalAuthentication from 'expo-local-authentication';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Stack, useRouter } from 'expo-router';

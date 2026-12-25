@@ -3,8 +3,11 @@
 // Walks every root the app writes to (lib/storageRoots.measuredRoots) and sums
 // real file sizes, bucketed by type. Free space comes from the OS. "Clear cache"
 // really deletes cached files; "Delete old media" deletes cache files older than
-// N days by their real modification time. No fabricated sizes, no hardcoded chat
-// list, and no auto-download/quality toggles that nothing enforced.
+// N days by their real modification time. Both go through
+// services/cache/cacheManager, which knows which parts of the cache folder are
+// ours: this screen used to delete everything in it, including the folders of
+// libraries that were running. No fabricated sizes, no hardcoded chat list, and
+// no auto-download/quality toggles that nothing enforced.
 //
 // The roots come from the shared authority rather than being listed here. This
 // screen used to hardcode document+cache, which silently excluded the media tree
@@ -26,6 +29,15 @@ import { Ionicons } from '@expo/vector-icons';
 import { getAttachmentChatMap } from '../lib/localDb';
 import { listChats } from '../lib/chatService';
 import { measuredRoots, purgeMedia, toUri } from '../lib/storageRoots';
+import { planCleanup } from '../services/cache/cachePlan';
+import { executeCleanup, measureCacheSizes } from '../services/cache/cacheManager';
+
+// The cache categories that are files (the rest are a database VACUUM or empty).
+const CACHE_FILE_CATEGORIES = ['image', 'video', 'audio', 'document', 'temp'];
+async function clearCacheFiles(keepNewerThanMs?: number): Promise<void> {
+  const plan = planCleanup(await measureCacheSizes(), { selected: CACHE_FILE_CATEGORIES });
+  await executeCleanup(plan, { keepNewerThanMs });
+}
 
 type ChatStore = { id: string; name: string; size: number };
 
@@ -48,14 +60,12 @@ const EXT = {
   file: ['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'zip', 'enc'],
 };
 
-// Recursively walk a directory, accumulating bytes per bucket. Optionally delete
-// files older than `olderThan` (epoch seconds) instead of measuring.
+// Recursively walk a directory, accumulating bytes per bucket.
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 
 async function walk(
   dir: string,
   acc: Record<string, number>,
-  olderThan?: number,
   perChat?: { map: Record<string, string>; sizes: Record<string, number> },
 ): Promise<void> {
   let names: string[] = [];
@@ -65,13 +75,7 @@ async function walk(
     let info: any;
     try { info = await FileSystem.getInfoAsync(uri); } catch { continue; }
     if (!info?.exists) continue;
-    if (info.isDirectory) { await walk(uri, acc, olderThan, perChat); continue; }
-    if (olderThan != null) {
-      if (info.modificationTime && info.modificationTime < olderThan) {
-        await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
-      }
-      continue;
-    }
+    if (info.isDirectory) { await walk(uri, acc, perChat); continue; }
     const size = info.size ?? 0;
     const ext = name.toLowerCase().split('.').pop() || '';
     if (EXT.img.includes(ext)) acc.img += size;
@@ -111,7 +115,7 @@ export default function StorageManagerScreen() {
       const acc: Record<string, number> = { img: 0, vid: 0, aud: 0, file: 0, other: 0 };
       const attMap = await getAttachmentChatMap().catch(() => ({} as Record<string, string>));
       const perChat = { map: attMap, sizes: {} as Record<string, number> };
-      for (const root of measuredRoots()) await walk(toUri(root), acc, undefined, perChat);
+      for (const root of measuredRoots()) await walk(toUri(root), acc, perChat);
 
       // Rank chats by how much media they hold (WhatsApp "Manage storage").
       try {
@@ -160,13 +164,7 @@ export default function StorageManagerScreen() {
           text: 'Clear', style: 'destructive', onPress: async () => {
             setClearing(true);
             try {
-              const dir = FileSystem.cacheDirectory;
-              if (dir) {
-                const names = await FileSystem.readDirectoryAsync(dir).catch(() => [] as string[]);
-                for (const n of names) {
-                  await FileSystem.deleteAsync(dir + n, { idempotent: true }).catch(() => {});
-                }
-              }
+              await clearCacheFiles();
               Alert.alert('Done', 'Cache cleared.');
               await loadStorageData();
             } catch {
@@ -217,8 +215,7 @@ export default function StorageManagerScreen() {
           text: 'Delete', style: 'destructive', onPress: async () => {
             setClearing(true);
             try {
-              const cutoff = Math.floor(Date.now() / 1000) - days * 86400;
-              if (FileSystem.cacheDirectory) await walk(FileSystem.cacheDirectory, {}, cutoff);
+              await clearCacheFiles(days * 86_400_000);
               Alert.alert('Done', `Removed cached files older than ${days} days.`);
               await loadStorageData();
             } catch {
@@ -338,7 +335,7 @@ export default function StorageManagerScreen() {
 
           <TouchableOpacity style={s.actionBtn} onPress={() => router.push('/cache-cleanup' as any)} activeOpacity={0.7}>
             <Ionicons name="sparkles-outline" size={20} color={colors.primary} />
-            <Text style={[s.actionText, { color: colors.primary }]}>Cache cleanup — by category, Smart &amp; auto</Text>
+            <Text style={[s.actionText, { color: colors.primary }]}>Cache cleanup — by category</Text>
           </TouchableOpacity>
 
           <TouchableOpacity style={s.actionBtn} onPress={clearCache} disabled={clearing} activeOpacity={0.7}>

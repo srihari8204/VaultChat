@@ -48,7 +48,8 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
 
     private fun onTapIntent(intent: Intent) {
         val action = intent.getStringExtra("vc_action")
-        if (action != "open_chat" && action != "incoming_call" && action != "answer") return
+        if (action != "open_chat" && action != "incoming_call" && action != "answer" &&
+            action != "open_calls" && action != "open_push") return
         reactApplicationContext.currentActivity?.intent = intent
         try {
             if (reactApplicationContext.hasActiveReactInstance()) {
@@ -110,6 +111,36 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
     }
 
     /**
+     * Let the ringing screen, and only that screen, show on top of the phone's
+     * lock screen. The ring notification opens the app full-screen there, but the
+     * activity stayed behind the keyguard. JS turns this off again before it
+     * leaves the screen, so nothing else in the app is ever shown while locked.
+     * `unlock`: the call was answered, so ask for the phone's PIN / fingerprint
+     * now; the call connects meanwhile.
+     */
+    @ReactMethod
+    fun setRingOverLockScreen(active: Boolean, unlock: Boolean) {
+        val activity = reactApplicationContext.currentActivity ?: return
+        activity.runOnUiThread {
+            try {
+                val km = reactApplicationContext.getSystemService(Context.KEYGUARD_SERVICE) as android.app.KeyguardManager
+                if (unlock && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km.isKeyguardLocked) {
+                    km.requestDismissKeyguard(activity, null)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    activity.setShowWhenLocked(active)
+                    activity.setTurnScreenOn(active)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val flags = android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                        android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
+                    if (active) activity.window.addFlags(flags) else activity.window.clearFlags(flags)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    /**
      * JS started (or stopped) ringing in its own incoming-call screen. While it
      * is, VaultCallMessagingService must not ring a second time on top of it.
      * The marker expires by itself so a crashed screen can never mute later calls.
@@ -148,6 +179,7 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
             .apply()
     }
 
+    /** "callId|callerId|epochMs" of a decline made from the notification, once. */
     @ReactMethod
     fun consumeDeclinedCall(promise: Promise) {
         val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
@@ -214,6 +246,16 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
             map.putString("chatId", intent.getStringExtra("vc_chat_id"))
             intent.removeExtra("vc_action")
             intent.removeExtra("vc_chat_id")
+            promise.resolve(map)
+            return
+        }
+        // Missed-call notification, or a Shop Book / channel one: open that screen.
+        if (action == "open_calls" || action == "open_push") {
+            val map = Arguments.createMap()
+            map.putString("action", action)
+            map.putString("pushType", intent.getStringExtra("vc_push_type"))
+            intent.removeExtra("vc_action")
+            intent.removeExtra("vc_push_type")
             promise.resolve(map)
             return
         }

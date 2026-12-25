@@ -5,7 +5,7 @@
 import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
-import { FinHeader, HeroCard, StatTile, Pill, EmptyState, statusColors, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, HeroCard, StatTile, Pill, EmptyState, statusColors, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, fmtDate, inrShort, PERIOD_LABEL } from '../../utils/financeFormat';
@@ -87,7 +87,7 @@ export default function CustomerProfile() {
             </TouchableOpacity>
           );
         })}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

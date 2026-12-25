@@ -168,9 +168,6 @@ export default function LocationLockScreen() {
     if (!point || arming) return;
     setArming(true);
     try {
-      // Arming reads the position itself and waits for it without limit. Make
-      // sure a fix can be had first, so "Lock Location" cannot spin for ever.
-      if (!await currentFix()) return;
       const r = await armLock(point.coords, clampRadius(radius));
       if (!r.ok) { Alert.alert('Could not lock', r.reason ?? 'The lock could not be started. Please try again.'); return; }
       setLockSettings({ lastRadius: clampRadius(radius) }).catch(() => {});

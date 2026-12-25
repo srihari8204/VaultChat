@@ -18,6 +18,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { useRouter, useLocalSearchParams } from 'expo-router';
 import { useEffect, useRef, useState, useMemo } from 'react';
 import { Alert, Animated, Image, Platform, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -49,6 +50,7 @@ function DocScannerContent() {
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId } = useLocalSearchParams<{ chatId?: string }>();
 
   const [step, setStep] = useState<'pick' | 'type' | 'processing' | 'preview'>('pick');
@@ -211,7 +213,7 @@ function DocScannerContent() {
   return (
     <View style={S.container}>
       <Animated.View style={{ flex: 1, opacity: fadeIn }}>
-        <View style={S.header}>
+        <View style={[S.header, { paddingTop: insets.top + 10 }]}>
           <TouchableOpacity onPress={() => step === 'pick' ? router.back() : resetScanner()} style={S.backBtn}>
             <Ionicons name="arrow-back" size={24} color={colors.primary} />
           </TouchableOpacity>
@@ -379,7 +381,7 @@ export default function DocScannerScreen() {
 
 const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
-  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingTop: 50, paddingBottom: 14, gap: 10 },
+  header: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: 18, paddingBottom: 14, gap: 10 },
   title: { color: c.text, fontSize: 20, fontWeight: '900' },
   backBtn: { width: 36, height: 36, borderRadius: 18, backgroundColor: c.card, justifyContent: 'center', alignItems: 'center', borderWidth: 1, borderColor: c.border },
   sectionLabel: { color: c.textFaint, fontSize: 9, fontWeight: '800', letterSpacing: 2, marginBottom: 8 },

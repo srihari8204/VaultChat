@@ -3,7 +3,7 @@
 
 import React, { useMemo, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
-import { FinHeader, Label, Field, Segment, Btn, HeroCard, Card, RowLine, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Btn, HeroCard, Card, RowLine, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { num } from '../../utils/financeFormat';
 import { formatINR } from '../../utils/interest';
 import { emi, amortization } from '../../utils/finance';
@@ -31,6 +31,8 @@ export default function EmiCalc() {
   const onCalc = () => {
     const P = num(amount), R = num(rate), n = months();
     if (!(P > 0) || !(R > 0) || !(n > 0)) return Alert.alert('EMI', 'Enter a valid amount, rate and tenure.');
+    // a mistyped tenure would otherwise build (and print) a schedule of thousands of rows
+    if (n > 600) return Alert.alert('Tenure', 'Enter a tenure of up to 50 years (600 months).');
     const r = emi(P, R, n);
     setRes({ ...r, months: n, amount: P, rate: R, loanType });
     setShowSchedule(false);
@@ -130,7 +132,7 @@ export default function EmiCalc() {
               )}
             </>
           )}
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
       </KeyboardAvoid>
     </View>

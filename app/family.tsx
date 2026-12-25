@@ -28,7 +28,7 @@ import {
   startPresence, stopPresence, setSharing, subscribeCircle, isSharing, isBackgroundSharing,
   canShareInBackground, type PresenceEvent,
 } from '../lib/family/presence';
-import { requestBackgroundPermission, stopBackgroundPresence } from '../lib/family/background';
+import { requestBackgroundPermission } from '../lib/family/background';
 import { loadAlerts, recordAlert, useUnreadCount } from '../lib/family/alerts';
 import {
   requestCheckin, confirmImOk, startEscalationTicker, stopEscalationTicker,
@@ -64,18 +64,6 @@ function presenceOp<T>(fn: () => Promise<T>): Promise<T> {
   const next = presenceChain.then(run, run);
   presenceChain = next.catch(() => {});
   return next;
-}
-/** The circle the engine was last started for in this session. */
-let engineCircle: string | null = null;
-
-/**
- * Really stop publishing my location. setSharing(false) alone is not enough: it
- * does nothing when the engine's own flag is already off, which it always is
- * after an app restart — while the OS background task carries on regardless.
- */
-async function stopSharingEverywhere(): Promise<void> {
-  try { await setSharing(false); } catch {}
-  await stopBackgroundPresence();
 }
 const AVATAR_COLORS = ['#4A9FFF', '#EC4899', '#22C55E', '#F59E0B', '#A855F7', '#EF4444', '#14B8A6', '#F97316'];
 const colorFor = (id: string) => AVATAR_COLORS[[...id].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_COLORS.length];
@@ -195,10 +183,6 @@ export default function FamilySpaceScreen() {
     setPresences({});
     presenceOp(async () => {
       if (cancelled) return;
-      // Moving to another circle: tell the one we were sharing with that it has
-      // stopped, instead of leaving our last position on their map.
-      if (engineCircle && engineCircle !== circleId && isSharing()) await stopSharingEverywhere();
-      engineCircle = circleId;
       await startPresence({ circleIds: [circleId], myId: me.id, myName: me.name, share: shareRef.current, onSelf: (p) => setPresences((prev) => ({ ...prev, [p.userId]: p })) });
       if (!cancelled) presenceUp.current = true;
     }).then(async () => {
@@ -222,7 +206,7 @@ export default function FamilySpaceScreen() {
         // The watcher failed after sharing had been switched on. Only the
         // background task can still be publishing; if it is not, nothing is.
         on = await isBackgroundSharing().catch(() => false);
-        if (!on) await presenceOp(stopSharingEverywhere).catch(() => {});
+        if (!on) await presenceOp(() => setSharing(false)).catch(() => {});
       }
       if (cancelled) return;
       shareRef.current = on;
@@ -309,7 +293,7 @@ export default function FamilySpaceScreen() {
     try {
       if (!v) {
         // Turning off never depends on anything else being ready.
-        await presenceOp(stopSharingEverywhere);
+        await presenceOp(() => setSharing(false));
         await setSettings({ sharing: false });
         return true;
       }
@@ -344,7 +328,7 @@ export default function FamilySpaceScreen() {
     } catch (e) {
       // The switch must show what is really happening. A failed start is undone
       // completely, so "off" is true; a failed stop is reported as still on.
-      if (v) await presenceOp(stopSharingEverywhere).catch(() => {});
+      if (v) await presenceOp(() => setSharing(false)).catch(() => {});
       show(!v);
       if (!opts.quiet) {
         Alert.alert(
@@ -582,7 +566,7 @@ export default function FamilySpaceScreen() {
       // Out of the circle means out of its map: stop publishing to it now,
       // including the background task, which otherwise keeps running (with its
       // "sharing your location" notification) for a circle I am no longer in.
-      await presenceOp(stopSharingEverywhere).catch(() => {});
+      await presenceOp(() => setSharing(false)).catch(() => {});
     }
     const cs = await listCircles();
     if (!cs.length) {

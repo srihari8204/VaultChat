@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
 import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 const COUNTRIES = [
   { code: '+91', flag: '🇮🇳', name: 'India' },
@@ -39,6 +40,7 @@ export function PhoneField({
 }) {
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
+  const insets = useSafeAreaInsets();   // the app draws under the Android navigation bar
   const [pick, setPick] = useState(false);
   const country = COUNTRIES.find(c => c.code === dialCode) ?? COUNTRIES[0];
 
@@ -62,7 +64,7 @@ export function PhoneField({
 
       <Modal visible={pick} transparent animationType="fade" onRequestClose={() => setPick(false)}>
         <Pressable style={s.backdrop} onPress={() => setPick(false)}>
-          <View style={s.sheet}>
+          <View style={[s.sheet, { paddingBottom: 16 + insets.bottom }]}>
             <Text style={s.sheetTitle}>Select country</Text>
             <ScrollView>
               {COUNTRIES.map(c => (

@@ -118,7 +118,7 @@ export default function FinanceDashboard() {
         {/* Quick actions */}
         <Text style={s.section}>Quick Actions</Text>
         <View style={s.qaGrid}>
-          <QuickAction icon="book" label="Ledger Book" onPress={() => go('/finance/ledger')} colors={[FIN.good, '#0f7a38']} />
+          <QuickAction icon="book" label="Ledger Book" onPress={() => go('/finance/ledger')} colors={[FIN.goodFill, '#0f7a38']} />
           <QuickAction icon="trending-up" label="Interest" onPress={() => go('/finance/interest')} colors={[FIN.heroTo, FIN.heroFrom]} />
           <QuickAction icon="calculator" label="EMI Calc" onPress={() => go('/finance/emi')} colors={[FIN.info, '#1e40af']} />
           <QuickAction icon="people" label="Chitti Paata" onPress={() => go('/finance/chitti')} colors={['#DB2777', '#9d174d']} />
@@ -151,7 +151,7 @@ const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   hBtn: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   brand: { color: FIN.text, fontSize: 22, fontWeight: '800' },
   brandSub: { color: FIN.sub, fontSize: 12.5, marginTop: 1 },
-  badge: { position: 'absolute', top: 4, right: 4, minWidth: 16, height: 16, borderRadius: 8, backgroundColor: FIN.bad, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 3 },
+  badge: { position: 'absolute', top: 4, right: 4, minWidth: 16, height: 16, borderRadius: 8, backgroundColor: FIN.badFill, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 3 },
   badgeTxt: { color: '#fff', fontSize: 9, fontWeight: '800' },
   loadErr: { backgroundColor: FIN.card, borderRadius: 12, borderWidth: 1, borderColor: FIN.border, marginBottom: 12 },
 

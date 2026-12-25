@@ -5,7 +5,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TextInput, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { FinHeader, Pill, EmptyState, statusColors, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Pill, EmptyState, statusColors, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { formatINR, inrShort } from '../../utils/financeFormat';
@@ -109,7 +109,7 @@ export default function FinanceSearch() {
             <Text style={s.amt}>{inrShort(g.chit_value)}</Text>
           </TouchableOpacity>
         ))}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

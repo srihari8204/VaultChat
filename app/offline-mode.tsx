@@ -14,7 +14,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import NetInfo from '@react-native-community/netinfo';
-import { flush as flushMessages, initQueue, on as onMessageQueue, type QueuedMessage } from '../lib/messageQueue';
+import { flush as flushMessages, initQueue, on as onMessageQueue, retry as retryMessage, type QueuedMessage } from '../lib/messageQueue';
 import { flush as flushMedia, on as onMediaOutbox, retryMedia, type MediaOutboxItem } from '../lib/mediaOutbox';
 import { getCachedChats } from '../lib/localDb';
 
@@ -33,10 +33,10 @@ type OutboxRow = {
   // screen sits outside any chat lock.
   kind: string;
   createdAt: number;
-  // The server refused it, so it is not retried until asked. Only media is
-  // parked this way; a refused text message leaves the queue and shows as
-  // "not sent" inside its chat.
+  // The server refused it, so it is not retried until asked. Both kinds stay in
+  // their outbox marked as failed (text: state 'FAILED', media: state 'failed').
   failed: boolean;
+  media: boolean;
 };
 
 const MEDIA_KIND: Record<string, string> = { image: 'Photo', video: 'Video', audio: 'Voice message', file: 'File' };
@@ -93,8 +93,8 @@ export default function OfflineModeScreen() {
       chats.map((c: any) => [c.id, c.type === 'direct' ? (c.peerName || 'Direct chat') : (c.name || 'Group')]),
     );
     const rows: OutboxRow[] = [
-      ...texts.map(m => ({ id: m.tempId, chatName: names.get(m.chatId) || 'Chat', kind: textKind(m), createdAt: m.createdAt, failed: false })),
-      ...media.map(m => ({ id: m.tempId, chatName: names.get(m.chatId) || 'Chat', kind: MEDIA_KIND[m.type] || 'File', createdAt: m.createdAt, failed: m.state === 'failed' })),
+      ...texts.map(m => ({ id: m.tempId, chatName: names.get(m.chatId) || 'Chat', kind: textKind(m), createdAt: m.createdAt, failed: m.state === 'FAILED', media: false })),
+      ...media.map(m => ({ id: m.tempId, chatName: names.get(m.chatId) || 'Chat', kind: MEDIA_KIND[m.type] || 'File', createdAt: m.createdAt, failed: m.state === 'failed', media: true })),
     ].sort((a, b) => a.createdAt - b.createdAt);
     if (mounted.current) setQueue(rows);
   }, []);
@@ -140,8 +140,8 @@ export default function OfflineModeScreen() {
 
     setRetrying(true);
     try {
-      // Media the server refused is parked until asked for again.
-      for (const m of queue) if (m.failed) await retryMedia(m.id);
+      // Anything the server refused is parked until asked for again.
+      for (const m of queue) if (m.failed) await (m.media ? retryMedia(m.id) : retryMessage(m.id));
       // Each outbox reports through its events as items go out. A large upload
       // can take minutes, so the button is not held for the whole of it.
       await Promise.race([

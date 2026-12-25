@@ -11,6 +11,7 @@
 // On-device geofences post "X arrived at / left <place>" as E2EE system messages.
 
 import * as Location from 'expo-location';
+import { getPosition } from '../currentPosition';
 import { emit, getSocket, joinChatRoom, leaveChatRoom } from '../socket';
 import { newLiveKey, sealJSON, openJSON, putLiveKey, getLiveKey, clearLiveKey } from '../liveLocationCrypto';
 import { sendMessage, getMessages, decryptFromChat, ensureChatKnown, type Message } from '../chatService';
@@ -65,12 +66,14 @@ let baseIntervalMs = DEFAULT_FAMILY_SETTINGS.intervalMs;
 
 async function deliverKeys() {
   if (!myKey) return;
-  let seed: Location.LocationObject | null = null;
-  try { seed = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }); } catch {}
-  const lat = seed?.coords.latitude ?? 0, lng = seed?.coords.longitude ?? 0;
+  // The key is what matters: it must not wait for GPS without limit (nobody can
+  // open a position until it arrives). With no fix the message carries no
+  // position; it used to carry 0,0 and put the member in the Atlantic.
+  const seed = await getPosition({ timeoutMs: 6000, maxAgeMs: 5 * 60_000 });
+  const at = seed ? { lat: seed.location.coords.latitude, lng: seed.location.coords.longitude } : {};
   for (const cid of circleIds) {
     // key delivered E2E, exactly like the chat live-location key exchange
-    sendMessage(cid, JSON.stringify({ lat, lng, live: true, lk: myKey, until: until(), family: true }), 'location').catch(() => {});
+    sendMessage(cid, JSON.stringify({ ...at, live: true, lk: myKey, until: until(), family: true }), 'location').catch(() => {});
   }
 }
 
@@ -133,6 +136,9 @@ export async function startPresence(o: StartPresenceOpts): Promise<void> {
   // into the circle chat on every visit.
   const keep = o.share && sharing && myKey && o.circleIds.length === circleIds.length && o.circleIds.every(c => circleIds.includes(c))
     ? myKey : null;
+  // Sharing is off now, or goes to other circles: end what was running for the
+  // old ones, background publisher included, and tell them so.
+  if (!keep) await setSharing(false);
   await stopPresence();
   const perm = await Location.requestForegroundPermissionsAsync();
   if (perm.status !== 'granted') throw new Error('Location permission is required for Family Circle.');
@@ -169,7 +175,7 @@ export async function canShareInBackground(): Promise<boolean> { return hasBackg
 
 /** Toggle broadcast without tearing down the watcher/map. */
 export async function setSharing(share: boolean): Promise<void> {
-  if (share === sharing) return;
+  if (share && sharing) return;
   sharing = share;
   if (share) {
     myKey = newLiveKey();
@@ -177,9 +183,12 @@ export async function setSharing(share: boolean): Promise<void> {
     await deliverKeys();
     await handOffToBackground();
   } else {
+    // Off means off, whatever this module remembers: after a restart it starts
+    // with "not sharing" while the background publisher is still running.
+    const told = myKey ? circleIds : [];
     myKey = null;
-    await stopBackgroundPresence();
-    for (const cid of circleIds) emit('live_location_stop', { chatId: cid }).catch(() => {});
+    const bg = await stopBackgroundPresence();
+    for (const cid of new Set([...told, ...bg])) emit('live_location_stop', { chatId: cid }).catch(() => {});
   }
 }
 

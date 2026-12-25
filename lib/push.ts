@@ -180,11 +180,13 @@ export async function unregisterPushToken(): Promise<void> {
 export function attachTapHandler(
   onOpenChat: (chatId: string) => void,
   onCall?: (data: any, action: string) => void,
+  onOpenPush?: (type: string) => void,
 ): () => void {
   const sub = Notifications.addNotificationResponseReceivedListener((response) => {
     const data: any = response.notification.request.content.data;
     if (data?.type === 'call') { onCall?.(data, response.actionIdentifier); return; }
-    if (data?.chatId) onOpenChat(String(data.chatId));
+    if (data?.chatId) { onOpenChat(String(data.chatId)); return; }
+    if (data?.type) onOpenPush?.(String(data.type));
   });
   return () => sub.remove();
 }

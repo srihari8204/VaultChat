@@ -84,6 +84,15 @@ export function setInAppRinging(active: boolean): void {
   try { VaultCalls.setInAppRinging?.(active); } catch {}
 }
 
+/** Show the ringing screen on top of the phone's lock screen, or stop doing so
+ *  (before leaving that screen, so nothing else shows there). `unlock` asks for
+ *  the phone's PIN / fingerprint: the call was answered. A no-op on builds whose
+ *  native module predates the method. */
+export function setRingOverLockScreen(active: boolean, unlock = false): void {
+  if (!has()) return;
+  try { VaultCalls.setRingOverLockScreen?.(active, unlock); } catch {}
+}
+
 /** Ring the callee (sends the high-priority data push from the backend).
  *  Doorbell only (F6): the SDP never rides in the push — it carries the
  *  DTLS-SRTP fingerprint and the callee gets it over the socket anyway. */
@@ -101,11 +110,18 @@ export async function cancelCall(calleeId: string, callId: string): Promise<void
   try { await api('/call/cancel', { method: 'POST', json: { calleeId, callId } }); } catch {}
 }
 
-/** A decline tapped on the lock-screen notification while the app was killed.
- *  Returns the callId so the caller can be notified over the socket on launch. */
-export async function drainDeclinedCall(): Promise<string | null> {
+/** A decline tapped on the lock-screen notification while the app was killed,
+ *  so the caller can be told over the socket on launch. Null once the ring it
+ *  answered must be over: an end signal sent then could only cut off a newer
+ *  call with the same person. */
+export async function drainDeclinedCall(): Promise<{ chatId: string; callerId: string } | null> {
   if (!has()) return null;
-  try { return (await VaultCalls.consumeDeclinedCall()) || null; } catch { return null; }
+  try {
+    // "callId|callerId|epochMs" (older native builds: the callId alone).
+    const [chatId, callerId, at] = String((await VaultCalls.consumeDeclinedCall()) || '').split('|');
+    if (!chatId || !callerId || !(Date.now() - Number(at) < 60_000)) return null;
+    return { chatId, callerId };
+  } catch { return null; }
 }
 
 /** Calls that rang and ended while the app was not running — missed, or
@@ -121,9 +137,10 @@ export async function drainNativeCallLog(): Promise<number> {
 }
 
 export type InitialCallIntent = {
-  action: 'incoming_call' | 'answer' | 'open_chat' | string;
+  action: 'incoming_call' | 'answer' | 'open_chat' | 'open_calls' | 'open_push' | string;
   callId?: string; callerId?: string; callerName?: string; isVideo?: boolean;
   chatId?: string;   // set for action 'open_chat' (message-notification tap, F2)
+  pushType?: string; // set for action 'open_push' ('shopbook' | 'channel_post')
 };
 
 /** If the app was opened by tapping the full-screen call notification, returns

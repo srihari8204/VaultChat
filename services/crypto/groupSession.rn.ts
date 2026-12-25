@@ -109,7 +109,9 @@ export function isGroupEnvelope(wire: string | null | undefined): boolean {
 /** Encrypt a message for a group; ensures my sender key is distributed first. */
 export async function groupEncryptMessage(chatId: string, plaintext: string): Promise<string> {
   const me = await myId();
-  if (!me) return plaintext; // unknown identity → don't block sending
+  // Never hand the plaintext back: a caller that sends the result would put it
+  // on the server. The sender treats this as "keys not ready" and retries.
+  if (!me) throw new Error('group: signed-in user not known yet');
   await ensureDistributed(chatId, me);
   const own = await ensureOwn(chatId);
   const { cipher, next } = groupEncrypt(own, plaintext);

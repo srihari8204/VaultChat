@@ -5,7 +5,7 @@
 
 import * as ImagePicker from 'expo-image-picker';
 import Constants from 'expo-constants';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import KeyboardAvoid from '../../components/ui/KeyboardAvoid';
@@ -84,22 +84,26 @@ export default function ProfileScreen() {
     return () => { cancel = true; };
   }, []);
 
+  // The rows are only refilled while none is open, so a refresh cannot wipe
+  // what is being typed.
+  const editingRef = useRef(false);
+  useEffect(() => { editingRef.current = editing !== null; }, [editing]);
+  const fill = useCallback((p: UserProfile) => {
+    setProfile(p);
+    if (editingRef.current) return;
+    setName(p.name ?? ''); setStatus(p.status ?? ''); setPhone(p.phone ?? '');
+  }, []);
+
   const load = useCallback(async () => {
     // Local-first: paint last-known profile instantly, then fetch fresh.
-    const cached = await readCache<UserProfile>('my-profile');
+    const cached = await readCache<UserProfile>('my-profile').catch(() => null);
     if (cached) {
-      setProfile(cached);
-      setName(cached.name ?? '');
-      setStatus(cached.status ?? '');
-      setPhone(cached.phone ?? '');
+      fill(cached);
       setLoading(false);
     }
     try {
       const p = await api<UserProfile>('/user/profile');
-      setProfile(p);
-      setName(p.name ?? '');
-      setStatus(p.status ?? '');
-      setPhone(p.phone ?? '');
+      fill(p);
       setLoadErr(null);
       writeCache('my-profile', p);
     } catch (e: any) {
@@ -109,9 +113,11 @@ export default function ProfileScreen() {
       setLoading(false);
       setRetrying(false);
     }
-  }, []);
+  }, [fill]);
 
-  useEffect(() => { load(); }, [load]);
+  // On every return to the tab, not only the first: the photo can be changed
+  // from other screens (VaultLens "Set as Profile Picture").
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
   // Saves the row that is open. True when the editor can be closed.
   const savingRef = useRef(false);

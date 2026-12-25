@@ -31,6 +31,7 @@ import NetInfo from '@react-native-community/netinfo';
 import { serveDirect, receiveDirect } from './vaultBeamDirect';
 import { isNativeStreamAvailable } from './vaultBeamStreamNative';
 import { relayAbort, MAX_BYTES, CHUNK_BYTES } from './vaultbeamRelay';
+import { friendlyError, MSG_GENERIC } from './friendlyError';
 
 // vbm2 (2026-07): manifest gained the segmented-geometry `plan`. A version bump
 // (not an additive field) on purpose — an old client that ignored `plan` would
@@ -118,6 +119,8 @@ function meterTick(id: string, bytes: number, totalBytes: number): Partial<VBTra
   return { rateBps, avgBps, peakBps: m.peak, etaSec };
 }
 const ACTIVE = (s?: VBStatus) => s === 'uploading' || s === 'receiving';
+// Sizes run to 12 GB, so `| 0` (32-bit) cannot be used on them.
+const int = (v: unknown): number => Math.max(0, Math.trunc(Number(v) || 0));
 function setState(id: string, patch: Partial<VBTransfer>) {
   const prev = states.get(id);
   // Any progress tick with a byte count feeds the meter; terminal states drop it.
@@ -148,11 +151,24 @@ function setState(id: string, patch: Partial<VBTransfer>) {
   // notification so a minimized app keeps big transfers alive.
   try {
     let count = 0, bytes = 0, totalBytes = 0;
-    for (const s of states.values()) if (ACTIVE(s.status)) { count++; bytes += s.bytes | 0; totalBytes += s.totalBytes | 0; }
+    for (const s of states.values()) if (ACTIVE(s.status)) { count++; bytes += int(s.bytes); totalBytes += int(s.totalBytes); }
     require('./transferForeground').updateTransferForeground(count ? { count, bytes, totalBytes } : null);
   } catch {}
 }
 export function getTransfer(id: string): VBTransfer | undefined { return states.get(id); }
+
+// The reason kept with a failed transfer: it is shown in the bubble and stored
+// unsealed. What the byte pipeline throws is technical and can name a file
+// path, so only copy written for the user is kept; with nothing useful to say
+// the bubble shows the plain status.
+function failReason(e: unknown): string | undefined {
+  const raw = String((e as any)?.message ?? '');
+  if (/aborted by sender/i.test(raw)) return 'The sender cancelled the transfer.';
+  if (/transfer stalled/i.test(raw)) return 'No data arrived from the sender.';
+  if (/sha256 mismatch/i.test(raw)) return 'The file arrived damaged.';
+  const m = friendlyError(e, MSG_GENERIC);
+  return m === MSG_GENERIC ? undefined : m;
+}
 
 // P0-2: rebuild the in-memory store from op-sqlite at launch so bubbles show
 // their last-known progress/status. An in-flight transfer that never finished is
@@ -168,7 +184,7 @@ export async function hydrateTransfers(): Promise<void> {
       const status: VBStatus = (r.status === 'uploading' || r.status === 'receiving') ? 'failed' : r.status;
       states.set(id, {
         transferId: id, role: r.role, status,
-        done: r.done | 0, total: r.total | 0, bytes: r.bytes | 0, totalBytes: r.total_bytes | 0,
+        done: int(r.done), total: int(r.total), bytes: int(r.bytes), totalBytes: int(r.total_bytes),
         name: r.name ?? '', error: r.error ?? undefined, savedPath: r.saved_path ?? undefined,
       } as VBTransfer);
       emit(id);
@@ -268,7 +284,7 @@ export async function resumePendingSends(): Promise<void> {
         });
         setState(r.transferId, { status: 'sent' });
       } catch (e: any) {
-        setState(r.transferId, ac.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: e?.message });
+        setState(r.transferId, ac.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: failReason(e) });
       } finally { controllers.delete(r.transferId); await unpersistSend(r.transferId); }
     })();
   }
@@ -359,7 +375,7 @@ export async function startSend(opts: {
       setState(transferId, { status: 'sent' }); // on R2; peer pulls next
     } catch (e: any) {
       if (__DEV__) console.warn('[vb] send failed:', e?.code ?? '', e?.message ?? e);
-      setState(transferId, ac.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: e?.message });
+      setState(transferId, ac.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: failReason(e) });
     } finally { controllers.delete(transferId); await unpersistSend(transferId); }
   })();
 
@@ -426,7 +442,7 @@ export async function startReceive(opts: {
     setState(transferId, { status: 'complete', savedPath: dstPath, bytes: manifest.size });
   } catch (e: any) {
     if (__DEV__) console.warn('[vb] receive failed:', e?.code ?? '', e?.message ?? e);
-    setState(transferId, ac.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: e?.message });
+    setState(transferId, ac.signal.aborted ? { status: 'cancelled' } : { status: 'failed', error: failReason(e) });
   } finally { controllers.delete(transferId); }
 }
 
@@ -444,7 +460,7 @@ export function markTransferQueued(transferId: string, name: string, totalBytes:
 // the user also tapped Accept. Errors surface via the transfer store, not throw.
 export async function autoStartReceive(opts: { transferId: string; manifest: VBManifest; peerId: string }): Promise<void> {
   try { await startReceive({ ...opts, auto: true }); }
-  catch (e: any) { setState(opts.transferId, { status: 'failed', error: e?.message }); }
+  catch (e: any) { setState(opts.transferId, { status: 'failed', error: failReason(e) }); }
 }
 
 // Cancel an in-flight transfer (either side): abort the byte pipeline + purge

@@ -5,7 +5,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useFocusEffect } from 'expo-router';
-import { FinHeader, Label, Field, Segment, Btn, Pill, EmptyState, Card, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Btn, Pill, EmptyState, Card, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDateTime } from '../../utils/financeFormat';
@@ -176,7 +176,7 @@ export default function Reminders() {
             <TouchableOpacity onPress={() => onDelete(r)} hitSlop={6} style={s.iconBtn} accessibilityRole="button" accessibilityLabel="Delete"><Ionicons name="trash-outline" size={17} color={FIN.faint} /></TouchableOpacity>
           </View>
         ))}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
       {picker.element}
     </View>

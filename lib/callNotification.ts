@@ -73,4 +73,27 @@ export async function cancelIncomingCall(): Promise<void> {
   try { await notifee.cancelNotification(CALL_ID); } catch {}
 }
 
+/** "Missed call" for a ring that was only ever shown as a notification: when the
+ *  caller gave up it disappeared, and nothing said that anyone had called.
+ *  (When the app is not running, the native push service posts its own.) */
+export async function displayMissedCall(callerName: string, callType: string): Promise<void> {
+  if (Platform.OS === 'web') return;
+  try {
+    if (Platform.OS === 'android') {
+      await notifee.createChannel({
+        id: 'vaultchat_missed_calls',            // the native service's channel (VaultCallMessagingService)
+        name: 'Missed calls',
+        importance: AndroidImportance.DEFAULT,
+        visibility: AndroidVisibility.PUBLIC,
+      });
+    }
+    await notifee.displayNotification({
+      title: callType === 'video' ? 'Missed video call' : 'Missed call',
+      body: callerName || 'VaultChat user',
+      data: { type: 'missed_call' },
+      android: { channelId: 'vaultchat_missed_calls', autoCancel: true, pressAction: { id: 'default', launchActivity: 'default' } },
+    });
+  } catch {}
+}
+
 export default {};

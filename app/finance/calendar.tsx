@@ -5,7 +5,7 @@ import React, { useCallback, useMemo, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from 'expo-router';
-import { FinHeader, EmptyState, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, EmptyState, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDate, fmtDateTime } from '../../utils/financeFormat';
@@ -132,7 +132,7 @@ export default function FinanceCalendar() {
             </View>
           </View>
         ))}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

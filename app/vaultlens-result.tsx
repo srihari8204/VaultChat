@@ -6,6 +6,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Image, TouchableOpacity, StyleSheet, Alert, Dimensions } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as FileSystem from 'expo-file-system/legacy';
 import * as MediaLibrary from 'expo-media-library';
@@ -16,7 +17,8 @@ import { useTheme } from '../lib/theme';
 import { SPACING, RADIUS, BRAND_ACCENT, brandAlpha, ELEVATION } from '../constants/theme';
 import { AppText, Header } from '../components/ui';
 import { Shimmer } from '../components/vaultlens/Shimmer';
-import { useGen, getGen, startGeneration, retryGeneration, freshUrl } from '../lib/vaultlens/store';
+import { useGen, useQuota, getGen, getHistory, startGeneration, retryGeneration, freshUrl, settleGeneration, type VLGen } from '../lib/vaultlens/store';
+import { writeCache } from '../lib/localCache';
 import { getResult } from '../lib/vaultlens/api';
 import { getStrings } from '../lib/vaultlens/strings';
 import { uploadAttachment } from '../lib/chatService';
@@ -30,7 +32,9 @@ const haptic = () => { Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).c
 export default function VaultLensResult() {
   const { colors } = useTheme();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const t = getStrings();
+  const quota = useQuota();
   const { id } = useLocalSearchParams<{ id: string }>();
   const gen = useGen(id);
   const [slow, setSlow] = useState(false);
@@ -38,6 +42,11 @@ export default function VaultLensResult() {
   const [hydrated, setHydrated] = useState<{ url: string | null; status: string } | null>(null);
   const [hydrateErr, setHydrateErr] = useState<unknown>(null);
   const [hydrating, setHydrating] = useState(false);
+  const localFile = useRef<string | null>(null);
+  const retried = useRef(false);
+
+  // A different result on the same screen starts clean.
+  useEffect(() => { setHydrated(null); setHydrateErr(null); localFile.current = null; retried.current = false; }, [id]);
 
   // History items aren't in the live store — hydrate from the server (re-signs URL).
   // If that fails there is nothing to wait for, so show a retry instead of the
@@ -52,8 +61,35 @@ export default function VaultLensResult() {
   }, [id]);
   useEffect(() => { hydrate(); }, [hydrate]);
 
-  const status = gen?.status ?? (hydrated?.status as any) ?? 'queued';
+  // Once the server says a result is finished, that wins over a live card that
+  // is still waiting: the socket event that would have moved it is lost when
+  // the app is in the background at that moment.
+  const settled = hydrated && (hydrated.status === 'done' || hydrated.status === 'failed') ? hydrated : null;
+  const status: VLGen['status'] = gen?.status === 'done' ? 'done'
+    : settled ? (settled.status as VLGen['status'])
+    : gen?.status ?? (hydrated?.status as VLGen['status'] | undefined) ?? 'queued';
   const url = gen?.url ?? hydrated?.url ?? null;
+  const offline = !!gen?.pending;
+  const waiting = (status === 'queued' || status === 'processing') && !offline && !hydrateErr;
+
+  // While waiting, ask the server now and then, so a missed event cannot leave
+  // the shimmer up for ever. After a manual retry only "done" is believed: the
+  // server may still be reporting the earlier failure.
+  useEffect(() => {
+    if (!id || !waiting) return;
+    let stop = false;
+    const iv = setInterval(async () => {
+      try {
+        const r = await getResult(String(id));
+        if (stop) return;
+        if (r.status === 'done' || (r.status === 'failed' && !retried.current)) {
+          setHydrated({ url: r.url, status: r.status });
+          settleGeneration(String(id), r.status, r.url);
+        }
+      } catch { /* keep waiting: the event may still arrive */ }
+    }, 6000);
+    return () => { stop = true; clearInterval(iv); };
+  }, [id, waiting]);
 
   // "Almost there…" once generation passes 20s.
   useEffect(() => {
@@ -65,62 +101,77 @@ export default function VaultLensResult() {
   }, [status]);
 
   // Download the result to a local cache file (needed for DP/save/share).
-  const localFile = useRef<string | null>(null);
-  const ensureLocal = useCallback(async (): Promise<string | null> => {
+  const ensureLocal = useCallback(async (): Promise<string> => {
     if (localFile.current) return localFile.current;
-    let u = url;
-    if (!u && id) u = await freshUrl(id);      // expired R2 URL → re-sign
-    if (!u) return null;
     const dest = `${FileSystem.cacheDirectory}vaultlens_${id}.jpg`;
-    const r = await FileSystem.downloadAsync(u, dest);
-    if ((r.status ?? 0) >= 400) return null;
+    const fetchTo = async (u: string | null) => {
+      if (!u) return false;
+      try { return ((await FileSystem.downloadAsync(u, dest)).status ?? 0) < 400; } catch { return false; }
+    };
+    // The link in hand may have expired; a second try asks for a new one.
+    if (!(await fetchTo(url)) && !(id && await fetchTo(await freshUrl(String(id))))) {
+      throw new Error("Couldn't download the image. Check your connection and try again.");
+    }
     localFile.current = dest;
     return dest;
   }, [url, id]);
 
-  const onSetDp = useCallback(async () => {
-    haptic(); setBusy('dp');
-    try {
-      const file = await ensureLocal();
-      if (!file) throw new Error('Image not ready');
-      const up = await uploadAttachment(file, 'vaultlens.jpg', 'image/jpeg');
-      await api('/user/profile', { method: 'PUT', json: { photoURL: up.id } });
-      Alert.alert(t.title, t.dpUpdated);
-    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't set your profile photo.")); }
-    finally { setBusy(null); }
-  }, [ensureLocal, t]);
+  // One action at a time. A ref, because two taps in the same frame both see
+  // the old state and would upload or save twice.
+  const busyRef = useRef(false);
+  const run = useCallback(async (key: string, fallback: string, fn: () => Promise<void>) => {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    haptic(); setBusy(key);
+    try { await fn(); }
+    catch (e: any) { Alert.alert(t.title, friendlyError(e, fallback)); }
+    finally { busyRef.current = false; setBusy(null); }
+  }, [t]);
 
-  const onSave = useCallback(async () => {
-    haptic(); setBusy('save');
-    try {
-      const perm = await MediaLibrary.requestPermissionsAsync();
-      if (!perm.granted) { Alert.alert('Permission needed', 'Allow photo access to save.'); return; }
-      const file = await ensureLocal();
-      if (!file) throw new Error('Image not ready');
-      await MediaLibrary.saveToLibraryAsync(file);
-      Alert.alert(t.title, t.savedGallery);
-    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't save the image.")); }
-    finally { setBusy(null); }
-  }, [ensureLocal, t]);
+  const onSetDp = useCallback(() => run('dp', "Couldn't set your profile photo.", async () => {
+    const file = await ensureLocal();
+    const up = await uploadAttachment(file, 'vaultlens.jpg', 'image/jpeg');
+    const updated = await api('/user/profile', { method: 'PUT', json: { photoURL: up.id } });
+    if (updated) writeCache('my-profile', updated);
+    Alert.alert(t.title, t.dpUpdated);
+  }), [run, ensureLocal, t]);
 
-  const onShare = useCallback(async () => {
-    haptic(); setBusy('share');
-    try {
-      const file = await ensureLocal();
-      if (!file) throw new Error('Image not ready');
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file);
-    } catch (e: any) { Alert.alert(t.title, friendlyError(e, "Couldn't share the image.")); }
-    finally { setBusy(null); }
-  }, [ensureLocal, t]);
+  const onSave = useCallback(() => run('save', "Couldn't save the image.", async () => {
+    const perm = await MediaLibrary.requestPermissionsAsync();
+    if (!perm.granted) { Alert.alert('Permission needed', 'Allow photo access to save.'); return; }
+    await MediaLibrary.saveToLibraryAsync(await ensureLocal());
+    Alert.alert(t.title, t.savedGallery);
+  }), [run, ensureLocal, t]);
+
+  const onShare = useCallback(() => run('share', "Couldn't share the image.", async () => {
+    const file = await ensureLocal();
+    if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(file);
+    else Alert.alert(t.title, "Sharing isn't available on this device.");
+  }), [run, ensureLocal, t]);
 
   const onRegenerate = useCallback(async () => {
+    if (busyRef.current) return;
+    if (quota && quota.remaining <= 0) { Alert.alert(t.title, t.quotaReached); return; }
+    busyRef.current = true;
     haptic();
-    const g = getGen(String(id));
-    if (!g) return;
-    localFile.current = null;
-    const newId = await startGeneration({ id: g.styleId, name: g.styleName, pack: g.packId });
-    router.replace({ pathname: '/vaultlens-result', params: { id: newId } } as any);
-  }, [id, router]);
+    try {
+      // A result opened from History is not in the live store; its style is in the saved row.
+      const g = getGen(String(id)) ?? (await getHistory(500)).find((h) => h.id === id);
+      if (!g) { Alert.alert(t.title, "Couldn't find the style of this image. Pick it again from the style list."); return; }
+      const newId = await startGeneration({ id: g.styleId, name: g.styleName, pack: g.packId });
+      router.replace({ pathname: '/vaultlens-result', params: { id: newId } } as any);
+    } finally { busyRef.current = false; }
+  }, [id, router, quota, t]);
+
+  // A failed card in the live store is retried in place (its look was refunded);
+  // one opened from History can only be looked up again.
+  const canRetry = !!gen;
+  const onRetry = useCallback(() => {
+    if (!id) return;
+    if (getGen(String(id))) { retried.current = true; setHydrated(null); retryGeneration(String(id)); }
+    else hydrate();
+  }, [id, hydrate]);
+  const outOfLooks = !!quota && quota.remaining <= 0;
 
   const s = styles(colors);
 
@@ -143,17 +194,19 @@ export default function VaultLensResult() {
             <Image source={{ uri: url }} style={s.full} resizeMode="cover" />
           </Animated.View>
         ) : status === 'failed' ? (
-          <TouchableOpacity style={[s.full, s.center]} activeOpacity={0.85} onPress={() => id && retryGeneration(String(id))}>
+          <TouchableOpacity style={[s.full, s.center, { backgroundColor: colors.bg }]} activeOpacity={0.85} onPress={onRetry} disabled={!canRetry && hydrating}>
             <Ionicons name="refresh-circle" size={54} color={colors.textDim} />
             <AppText variant="h3" style={{ marginTop: SPACING.sm }}>{t.didntWork}</AppText>
-            <AppText variant="callout" color={colors.textDim}>{t.tapRetry}</AppText>
+            {outOfLooks
+              ? <AppText variant="callout" color={colors.textDim} style={{ textAlign: 'center', paddingHorizontal: SPACING.xl }}>{t.quotaReached}</AppText>
+              : canRetry ? <AppText variant="callout" color={colors.textDim}>{t.tapRetry}</AppText> : null}
           </TouchableOpacity>
         ) : (
-          <View style={s.full}>
+          <View style={[s.full, { backgroundColor: colors.bg }]}>
             <Shimmer width={SW} height={SW * 1.25} radius={0} />
             <View style={[StyleSheet.absoluteFill, s.center]} pointerEvents="none">
               <Ionicons name="sparkles" size={30} color={brandAlpha(0.9)} />
-              <AppText variant="bodyStrong" style={{ marginTop: SPACING.sm }}>{slow ? t.almostThere : t.generating}</AppText>
+              <AppText variant="bodyStrong" style={{ marginTop: SPACING.sm, textAlign: 'center', paddingHorizontal: SPACING.xl }}>{offline ? t.offlineQueued : slow ? t.almostThere : t.generating}</AppText>
               {gen?.styleName ? <AppText variant="caption" color={colors.textDim}>{gen.styleName}</AppText> : null}
             </View>
           </View>
@@ -162,11 +215,11 @@ export default function VaultLensResult() {
 
       {/* Actions */}
       {status === 'done' && (
-        <View style={s.actions}>
+        <View style={[s.actions, { paddingBottom: SPACING.lg + insets.bottom }]}>
           <View style={s.primaryRow}>
-            <PrimaryAction icon="person-circle" label={t.setDp} onPress={onSetDp} busy={busy === 'dp'} colors={colors} highlight />
-            <PrimaryAction icon="download" label={t.saveGallery} onPress={onSave} busy={busy === 'save'} colors={colors} />
-            <PrimaryAction icon="share-social" label={t.share} onPress={onShare} busy={busy === 'share'} colors={colors} />
+            <PrimaryAction icon="person-circle" label={t.setDp} onPress={onSetDp} busy={busy === 'dp'} disabled={!!busy} colors={colors} highlight />
+            <PrimaryAction icon="download" label={t.saveGallery} onPress={onSave} busy={busy === 'save'} disabled={!!busy} colors={colors} />
+            <PrimaryAction icon="share-social" label={t.share} onPress={onShare} busy={busy === 'share'} disabled={!!busy} colors={colors} />
           </View>
           <View style={s.secondaryRow}>
             <TouchableOpacity style={s.secBtn} onPress={onRegenerate}><Ionicons name="refresh" size={15} color={colors.textDim} /><AppText variant="caption" color={colors.textDim}>{t.regenerate}</AppText></TouchableOpacity>
@@ -178,10 +231,10 @@ export default function VaultLensResult() {
   );
 }
 
-function PrimaryAction({ icon, label, onPress, busy, colors, highlight }:
-  { icon: any; label: string; onPress: () => void; busy?: boolean; colors: any; highlight?: boolean }) {
+function PrimaryAction({ icon, label, onPress, busy, disabled, colors, highlight }:
+  { icon: any; label: string; onPress: () => void; busy?: boolean; disabled?: boolean; colors: any; highlight?: boolean }) {
   return (
-    <TouchableOpacity style={[pa.btn, { backgroundColor: highlight ? BRAND_ACCENT : colors.card }]} onPress={onPress} disabled={busy} activeOpacity={0.85}>
+    <TouchableOpacity style={[pa.btn, { backgroundColor: highlight ? BRAND_ACCENT : colors.card }, disabled && !busy && { opacity: 0.5 }]} onPress={onPress} disabled={disabled} activeOpacity={0.85}>
       <Ionicons name={busy ? 'hourglass' : icon} size={22} color={highlight ? '#fff' : colors.text} />
       <AppText variant="tiny" color={highlight ? '#fff' : colors.text} numberOfLines={1} style={{ marginTop: 4 }}>{label}</AppText>
     </TouchableOpacity>

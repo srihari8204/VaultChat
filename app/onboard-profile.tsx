@@ -43,16 +43,21 @@ export default function OnboardProfile() {
   const [pic, setPic] = useState<string | null>(st.profilePicLocalUri);
 
   const pickFrom = async (source: 'camera' | 'gallery') => {
-    const perm = source === 'camera'
-      ? await ImagePicker.requestCameraPermissionsAsync()
-      : await ImagePicker.requestMediaLibraryPermissionsAsync();
-    if (!perm.granted) { Alert.alert('Permission needed', `Allow ${source} access to set a photo.`); return; }
-    const fn = source === 'camera' ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;
-    const res = await fn({ allowsEditing: true, aspect: [1, 1], quality: 0.85 });   // square crop
-    if (res.canceled || !res.assets?.[0]) return;
-    const uri = res.assets[0].uri;
-    setPic(uri);
-    onboarding.set({ profilePicLocalUri: uri });
+    try {
+      const perm = source === 'camera'
+        ? await ImagePicker.requestCameraPermissionsAsync()
+        : await ImagePicker.requestMediaLibraryPermissionsAsync();
+      if (!perm.granted) { Alert.alert('Permission needed', `Allow ${source} access to set a photo.`); return; }
+      const fn = source === 'camera' ? ImagePicker.launchCameraAsync : ImagePicker.launchImageLibraryAsync;
+      const res = await fn({ allowsEditing: true, aspect: [1, 1], quality: 0.85 });   // square crop
+      if (res.canceled || !res.assets?.[0]) return;
+      const uri = res.assets[0].uri;
+      setPic(uri);
+      onboarding.set({ profilePicLocalUri: uri });
+    } catch {
+      // e.g. no camera on this device
+      Alert.alert('Could not get a photo', source === 'camera' ? 'The camera is not available. Choose a photo from your gallery instead.' : 'Please try again.');
+    }
   };
   const choosePhoto = () => Alert.alert('Profile photo', undefined, [
     { text: 'Take photo', onPress: () => pickFrom('camera') },

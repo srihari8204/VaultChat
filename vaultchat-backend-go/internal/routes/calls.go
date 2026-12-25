@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"vaultchat/backend-go/internal/db"
+	"vaultchat/backend-go/internal/emitx"
 	"vaultchat/backend-go/internal/fcm"
 	"vaultchat/backend-go/internal/httpx"
 )
@@ -19,6 +20,29 @@ func RegisterCalls(mux *http.ServeMux) {
 	mux.HandleFunc("POST /call/token", httpx.RequireAuth(callToken))
 	mux.HandleFunc("POST /call/initiate", httpx.RequireAuth(callInitiate))
 	mux.HandleFunc("POST /call/cancel", httpx.RequireAuth(callCancel))
+	mux.HandleFunc("POST /call/decline", httpx.RequireAuth(callDecline))
+}
+
+// callDecline — Decline pressed on the ring notification while the app is not
+// running. The phone has no socket then, so the caller kept hearing it ring for
+// the rest of the 45 s. Sends them exactly what the app's own Decline sends.
+func callDecline(w http.ResponseWriter, r *http.Request) {
+	user := httpx.UserFrom(r)
+	var b struct {
+		CallerID any `json:"callerId"`
+		CallID   any `json:"callId"`
+	}
+	_ = httpx.Body(r, &b)
+	callerID := fmt.Sprintf("%v", orEmpty(b.CallerID))
+	callID := fmt.Sprintf("%v", orEmpty(b.CallID))
+	if callerID == "" || callID == "" {
+		httpx.Err(w, 400, "callerId and callId required")
+		return
+	}
+	emitx.ToUids([]string{callerID}, "webrtc_end", map[string]any{
+		"to": callerID, "chatId": callID, "from": user.ID, "fromUid": user.ID,
+	})
+	httpx.JSON(w, 200, map[string]any{"ok": true})
 }
 
 func callerIdentity(ctx context.Context, uid string) (string, string) {

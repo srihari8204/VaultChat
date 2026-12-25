@@ -4,7 +4,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { FinHeader, Label, Field, Btn, Card, RowLine, EmptyState, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Btn, Card, RowLine, EmptyState, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { LoadError } from '../../../components/ui/LoadError';
 import { formatINR, fmtDateTime, num } from '../../../utils/financeFormat';
 import { getLedger, addLedgerUpdate, type LedgerEntry } from '../../../db/ledger';
@@ -91,7 +91,7 @@ export default function UpdateAmount() {
           <View style={{ marginTop: 18 }}>
             <Btn label="Save Update" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
       </KeyboardAvoid>
     </View>

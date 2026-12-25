@@ -18,8 +18,7 @@ import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { looksEncrypted, searchInChat, type InChatMessageHit } from '../lib/chatService';
-import { getCachedMessagesByIds } from '../lib/localDb';
+import { searchInChat, type InChatMessageHit } from '../lib/chatService';
 import { setPendingJump } from '../lib/chatJump';
 import { friendlyError } from '../lib/friendlyError';
 
@@ -52,17 +51,9 @@ export default function InChatSearchScreen() {
     debounce.current = setTimeout(async () => {
       const seq = ++reqSeq.current;
       try {
-        // A message this device could not decrypt comes back as its envelope
-        // or as the "unable to decrypt" placeholder. Neither is message text:
-        // matching a query against them listed ciphertext as results.
-        const found = (await searchInChat(chatId, term, 80))
-          .filter(h => typeof h.content === 'string' && !looksEncrypted(h.content) && !h.content.startsWith('🔒 unable to decrypt'));
-        // searchInChat does not look at expiry: a disappearing message whose
-        // time has passed must not come back as a search result.
-        const rows = await getCachedMessagesByIds(chatId, found.map(h => h.id)).catch(() => []);
-        const now = Date.now();
-        const gone = new Set(rows.filter(m => m.expiresAt && new Date(m.expiresAt).getTime() <= now).map(m => m.id));
-        const hits = found.filter(h => !gone.has(h.id));
+        // searchInChat leaves out expired messages and ones this device
+        // could not decrypt.
+        const hits = await searchInChat(chatId, term, 80);
         if (seq === reqSeq.current) { setResults(hits); setError(null); }
       } catch (e: any) {
         if (seq === reqSeq.current) { setError(friendlyError(e, 'Couldn’t search this chat.')); setResults([]); }

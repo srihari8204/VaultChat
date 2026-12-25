@@ -32,6 +32,7 @@ interface SOSContact { uid: string; name: string; vaultId: string }
 /** What the last SOS really did, for the confirmation card. */
 interface SOSOutcome {
   notified: number;
+  total: number;        // how many it was meant for
   where: 'current' | 'old' | 'none';
   ageMs: number;
   /** Location permission was off, so no position could be read at all. */
@@ -190,10 +191,11 @@ export default function EmergencySOSScreen() {
       // Dispatch via backend — pushes to the selected trusted contacts. With no
       // list (it is still loading, or failed to load) the server alerts every
       // trusted contact, which beats refusing to send.
-      const res = await sendSOS(lat, lng, isTest, listKnownRef.current ? selectedRef.current : undefined);
+      const res = await sendSOS(lat, lng, isTest, listKnownRef.current ? selectedRef.current : undefined, ageMs);
       if (!alive.current) return;
 
-      setOutcome({ notified: Number(res?.contactsNotified) || 0, where, ageMs, noPermission });
+      const notified = Number(res?.contactsNotified) || 0;
+      setOutcome({ notified, total: Math.max(notified, Number(res?.contactsTotal) || 0), where, ageMs, noPermission });
       setSent(true);
       Vibration.vibrate([0, 500, 200, 500]);
       loadHistory();
@@ -337,7 +339,11 @@ export default function EmergencySOSScreen() {
                 <>
                   <Text style={styles.sentCheck}>✓</Text>
                   <Text style={styles.sentText}>{testMode ? 'Test SOS Sent' : 'SOS Sent!'}</Text>
-                  <Text style={styles.sentSub}>{outcome.notified} contact{outcome.notified === 1 ? '' : 's'} alerted</Text>
+                  <Text style={styles.sentSub}>
+                    {outcome.total > outcome.notified
+                      ? `${outcome.notified} of ${outcome.total} contacts alerted. The others have no phone that can receive alerts right now.`
+                      : `${outcome.notified} contact${outcome.notified === 1 ? '' : 's'} alerted`}
+                  </Text>
                   <Text style={styles.sentNote}>{locationLine}</Text>
                   {outcome.where === 'none' && outcome.noPermission && (
                     <TouchableOpacity onPress={() => Linking.openSettings()} hitSlop={8}>
@@ -346,12 +352,14 @@ export default function EmergencySOSScreen() {
                   )}
                 </>
               ) : (
-                // The server accepted the request but had nobody to send it to.
+                // The server accepted the request but could not reach anybody.
                 <>
                   <Ionicons name="warning" size={44} color={colors.danger} />
                   <Text style={styles.sentText}>Nobody was alerted</Text>
                   <Text style={styles.sentNote}>
-                    None of your trusted contacts could be sent this alert. Add a trusted contact{testMode ? '.' : ', or call your local emergency number.'}
+                    {outcome && outcome.total > 0
+                      ? `None of your trusted contacts has a phone that can receive alerts right now. ${testMode ? 'Ask them to open VaultChat and allow notifications.' : 'Call them, or your local emergency number.'}`
+                      : `You have no trusted contacts to alert. Add one${testMode ? '.' : ', or call your local emergency number.'}`}
                   </Text>
                   <TouchableOpacity onPress={() => router.push('/trusted-contacts')} hitSlop={8}>
                     <Text style={styles.sentLink}>Trusted contacts</Text>

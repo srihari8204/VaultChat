@@ -3,7 +3,7 @@
 import React, { useCallback, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useFocusEffect } from 'expo-router';
-import { FinHeader, Segment, StatTile, Card, RowLine, Btn, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Segment, StatTile, Card, RowLine, Btn, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { LoadError } from '../../components/ui/LoadError';
 import { useMe } from '../../components/finance/useMe';
 import { inrShort, fmtDate } from '../../utils/financeFormat';
@@ -106,7 +106,7 @@ export default function Reports() {
           <Btn label="Export PDF" kind="ghost" icon="document-text-outline" onPress={onPdf} wide />
           <Btn label="Export Excel" kind="ghost" icon="grid-outline" onPress={onExcel} wide />
         </View>
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

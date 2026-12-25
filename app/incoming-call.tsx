@@ -5,7 +5,7 @@
 // /videocall or /voicecall with isIncoming=true so the call screen
 // answers the carried offer instead of creating a new one.
 
-import { dismissIncomingNotification, setInAppRinging } from '../lib/CallService';
+import { dismissIncomingNotification, setInAppRinging, setRingOverLockScreen } from '../lib/CallService';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
@@ -46,6 +46,7 @@ export default function IncomingCallScreen() {
   useEffect(() => {
     startRingtone();
     cancelIncomingCall();   // dismiss the OS full-screen call notification — in-app UI now owns the ring
+    setRingOverLockScreen(true);
     setInAppRinging(true);  // …and the native push ring, which otherwise rings on top of this screen
     // Clear the ring-tracker when this screen goes away (so a fresh call from
     // the same person isn't de-duped away) — unless it has moved on to another
@@ -54,6 +55,7 @@ export default function IncomingCallScreen() {
       stopRingtone();
       if (getRingingPeer() === peerUid) setRingingPeer(null);
       cancelIncomingCall();
+      setRingOverLockScreen(false);
       setInAppRinging(false);
     };
   }, [peerUid]);
@@ -68,6 +70,7 @@ export default function IncomingCallScreen() {
     if (leftRef.current) return;
     if (!focusedRef.current) { leavePendingRef.current = true; return; }
     leftRef.current = true;
+    setRingOverLockScreen(false);   // before the screen underneath comes into view
     router.back();
   }, [router]);
   useFocusEffect(useCallback(() => {
@@ -143,6 +146,7 @@ export default function IncomingCallScreen() {
       const cur = getActiveCall();
       if (cur && !cur.peerUid && cur.chatId === chatId) { leave(); return; }
       if (isWaiting) holdActiveCall();
+      setRingOverLockScreen(false, true);
       router.replace({ pathname: '/group-call-active' as any, params: { chatId, video: type === 'video' ? '1' : '0', name: groupName || peerName } });
       return;
     }
@@ -171,6 +175,7 @@ export default function IncomingCallScreen() {
     }
     decidedRef.current = true;
     if (isWaiting) holdActiveCall();   // put the call we're on now on hold
+    setRingOverLockScreen(false, true);
     const route = type === 'video' ? '/videocall' : '/voicecall';
     router.replace({
       pathname: route as any,

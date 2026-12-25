@@ -9,9 +9,25 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { formatINR } from './interest';
 
 // ── PDF ─────────────────────────────────────────────────────────────
+// An export is the whole ledger in readable form, and it used to stay in the
+// app's cache for good. It cannot go the moment the share sheet closes: on
+// Android the app that was picked may still be reading it. So each export
+// removes the ones before it.
+const EXPORT_DIR = `${FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? ''}finance-export/`;
+async function freshExportDir(): Promise<string> {
+  await FileSystem.deleteAsync(EXPORT_DIR, { idempotent: true }).catch(() => {});
+  await FileSystem.makeDirectoryAsync(EXPORT_DIR, { intermediates: true });
+  return EXPORT_DIR;
+}
+
 /** Render an HTML string to a PDF and open the share sheet. Returns the file uri. */
-export async function sharePdf(html: string, _name = 'vault-finance'): Promise<string | null> {
-  const { uri } = await Print.printToFileAsync({ html });
+export async function sharePdf(html: string, name = 'vault-finance'): Promise<string | null> {
+  const printed = (await Print.printToFileAsync({ html })).uri;
+  let uri = printed;
+  try {
+    uri = `${await freshExportDir()}${name.replace(/[\\/:*?"<>|\s]+/g, '-')}.pdf`;
+    await FileSystem.moveAsync({ from: printed, to: uri });
+  } catch { uri = printed; }
   if (await Sharing.isAvailableAsync()) {
     await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: 'Share PDF' });
   }
@@ -52,7 +68,7 @@ export function htmlTable(headers: string[], rows: (string | number)[][]): strin
 /** Escape a value for CSV (quote if it contains a comma/quote/newline). */
 function csvCell(v: string | number): string {
   const s = String(v ?? '');
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 export function toCsv(headers: string[], rows: (string | number)[][]): string {
@@ -76,8 +92,7 @@ ${rows.map(row).join('\n')}
 
 /** Write a text file to cache and open the share sheet. */
 export async function shareTextFile(filename: string, content: string, mime: string): Promise<string | null> {
-  const dir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? '';
-  const uri = `${dir}${filename}`;
+  const uri = `${await freshExportDir()}${filename}`;
   await FileSystem.writeAsStringAsync(uri, content, { encoding: FileSystem.EncodingType.UTF8 });
   if (await Sharing.isAvailableAsync()) {
     await Sharing.shareAsync(uri, { mimeType: mime, dialogTitle: `Share ${filename}` });

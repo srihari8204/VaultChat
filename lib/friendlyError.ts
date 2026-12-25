@@ -114,7 +114,7 @@ const NOISE: RegExp[] = [
   /\b\w*(Error|Exception)\b\s*[:(]|\b(exception|invariant|unhandled|assertion)\b/i,
   /native ?module|turbomodule|requireNativeComponent/i,
   /\b(java|javax|kotlin|kotlinx|android|androidx|com|org|expo|okhttp3)\.[a-z]\w*\.\w/,   // package names
-  /NS\w*ErrorDomain|Error Domain=|\bCode=-?\d+|\berrno\b/,
+  /NS\w*ErrorDomain|Error Domain=|\bCode=-?\d+|^Error code:? \d+|\berrno\b/,
   /\bE(ACCES|AGAIN|BADF|BUSY|EXIST|INVAL|IO|ISDIR|MFILE|NOENT|NOMEM|NOSPC|NOTDIR|NOTEMPTY|PERM|PIPE|ROFS)\b|\b[A-Z][A-Z0-9]+_[A-Z0-9_]+\b/,   // ENOENT, SQLITE_BUSY, ERR_X
   /\bhttp\s*\d{3}\b|\bstatus( code)?:? ?\d{3}\b|^[45]\d\d\b[\s:–-]*(page|not found|bad|internal|forbidden|unauthori|service|gateway|error|$)/i,
   /^(internal server error|bad gateway|service unavailable|gateway time-?out|bad request|not found|forbidden|unauthori[sz]ed|too many requests|conflict|unprocessable entity)\.?$/i,

@@ -40,7 +40,7 @@ const SECURE_ACCOUNT_KEYS = [
   'vc_search_k_v1', 'vc_cache_dek', 'vc_session_salt', 'vc_session_sealed',
   'vc_did_ed25519_priv', 'vc_did_record', 'vaultchat_private_key', 'vaultchat_vault_id',
   'vc_secret_code_hash', 'vc_shadow_code_hash', 'vc_family_bg_key',
-  'vault_pin', 'vault_fake_pin', 'vault_manifest', 'vault_salt', 'vault_last_backup',
+  'vault_pin', 'vault_fake_pin', 'vault_manifest', 'vault_salt', 'vault_last_backup', 'vault_pin_fails',
   'vault_chat_code', 'vault_chat_code_expiry', 'vault_features_settings',
   'security_answers', 'user_profile', 'active_sessions', 'setup_complete',
   // The duress vault's wrapped keys, the wrong-PIN count that escalates towards
@@ -52,18 +52,18 @@ const quiet = async (fn: () => any) => { try { await fn(); } catch {} };
 
 // Folders the capture / pick / edit / print libraries leave their output in,
 // under the cache directory. All of it is the signed-in person's own media.
-const CACHE_OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
+const CACHE_OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|vault_open|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
 
 /**
- * Remove the previous account's readable media from the cache directory:
- * decrypted copies of received photos, videos and files (dec_*), viewer and
- * share copies, interrupted uploads, and camera / picker / editor output.
- * Sign-out used to leave all of it on disk. Everything here is re-creatable.
+ * Remove the account's readable media from the cache directory: decrypted
+ * copies of received photos, videos and files (dec_*), viewer and share copies,
+ * interrupted uploads, and camera / picker / editor output. Runs on sign-out
+ * and on an account switch. Everything here is re-creatable. Never throws.
  * Library-owned folders we don't recognise are left alone (deleting a disk
  * cache out from under a running library is not safe); the image library's own
  * cache is emptied through its API instead.
  */
-async function purgeCacheFiles(): Promise<void> {
+export async function purgeCacheFiles(): Promise<void> {
   const dir = (FileSystem as any).cacheDirectory as string | null;
   if (dir) {
     let names: string[] = [];
@@ -95,8 +95,8 @@ export async function quiesceAccount(): Promise<void> {
   // and kept publishing / alarming after sign-out.
   await quiet(() => require('./family/watch').stopFamilyWatch());
   await quiet(() => require('./liveShareSession').stopLiveShare());
+  await quiet(() => require('./family/presence').setSharing(false));   // the background publisher too, and tells the circles
   await quiet(() => require('./family/presence').stopPresence());
-  await quiet(() => require('./family/background').stopBackgroundPresence());
   await quiet(() => require('./family/escalationService').stopEscalationTicker());
   await quiet(() => require('./lock/lockService').stopLockAlarm());
   await quiet(() => require('./lock/background').stopLockBackground());
@@ -167,7 +167,7 @@ export async function purgeAccountData(): Promise<void> {
   await quiet(() => require('./storageRoots').purgeUserContent());
   const doc = (FileSystem as any).documentDirectory as string | null;
   if (doc) {
-    for (const dir of ['vault/', 'outbox/']) {
+    for (const dir of ['vault/', 'outbox/', 'wallpapers/']) {
       await quiet(() => FileSystem.deleteAsync(doc + dir, { idempotent: true }));
     }
   }

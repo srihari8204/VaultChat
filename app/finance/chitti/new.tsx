@@ -3,7 +3,7 @@
 import React, { useRef, useState } from 'react';
 import { View, ScrollView, StyleSheet, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { FinHeader, Label, Field, Btn, DateField, Segment, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Btn, DateField, Segment, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertGroup, type ChittiStatus } from '../../../db/chitti';
@@ -88,7 +88,7 @@ export default function NewChitti() {
           <View style={{ marginTop: 20 }}>
             <Btn label="Create Group" icon="checkmark" onPress={onSave} wide disabled={busy} />
           </View>
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
       </KeyboardAvoid>
       {picker.element}

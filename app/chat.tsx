@@ -69,7 +69,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { getWallpaper, type WallpaperConfig } from './chat-wallpaper';
 import { getBubbleColors } from './chat-themes';
 import { getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
-import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, markViewedOnce } from '../lib/viewOnceStore';
+import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, onViewedOnce } from '../lib/viewOnceStore';
 import { preloadRevoked, isRevokedSync, wipeRevokedMedia } from '../lib/protectedMedia';
 
 // Pick black or white text for legibility on an arbitrary bubble color.
@@ -4207,6 +4207,7 @@ function MessageBubble({
     if (viewOnce) {
       params.viewOnce = '1';        // viewer loads to cache + marks viewed after load
       params.chatId = chatId;       // so the protected viewer can alert the sender on capture
+      params.msgId = String(msg.id);   // the viewer records the view, once the media is on screen
     } else if (msg.meta?.viewOnce) {
       params.noExport = '1';        // sender's own view-once: viewable, but no Share/Save buttons
     }
@@ -4223,7 +4224,7 @@ function MessageBubble({
       params.mime = String(msg.meta?.mime || '');
     } else { openingRef.current = false; return; }
     bubbleRouter.push({ pathname: '/media-viewer' as any, params });
-  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, msg.meta?.viewOnce, msg.meta?.mime, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
+  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, msg.meta?.viewOnce, msg.meta?.mime, msg.id, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
   const isSticker = msg.type === 'sticker' && !!msg.content && !!plain && plain !== UNDECRYPTED;
   const isPoll  = msg.type === 'poll' && Array.isArray(msg.meta?.options);
   const isLocation = msg.type === 'location';
@@ -4241,6 +4242,7 @@ function MessageBubble({
   useEffect(() => {
     if (isViewOnceMedia && !isMine) {
       isViewedOnce(String(msg.id)).then(v => { if (v) setTombstoned(true); });
+      return onViewedOnce((id) => { if (id === String(msg.id)) setTombstoned(true); });
     }
   }, [isViewOnceMedia, isMine, msg.id]);
   // ── Revoked gate (VaultView) ─────────────────────────────
@@ -4263,12 +4265,10 @@ function MessageBubble({
       }
       await parseMediaContent(attId, plain).catch(() => {});
     }
-    markViewedOnce(String(msg.id));   // persist locally so it never re-appears
-    setTombstoned(true);              // bubble becomes "viewed" immediately
     // Open full-screen as view-once: the viewer downloads to CACHE (never the
-    // browsable folder) and marks the server "viewed" only AFTER the media has
-    // loaded — otherwise the POST /viewed races the GET and the GET 410s
-    // ("Failed to load media").
+    // browsable folder) and marks it viewed — here and on the server — only once
+    // the media is on screen. Marking it here, before opening, used up the one
+    // view when the download failed or a screen recording was running.
     openFullScreen(isVideo ? 'video' : 'image', true);
   }, [tombstoned, isRevokedMedia, isEncMedia, plain, attId, msg.id, isVideo, openFullScreen]);
 

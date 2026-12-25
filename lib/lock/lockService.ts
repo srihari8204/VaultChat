@@ -13,6 +13,7 @@ import { useSyncExternalStore } from 'react';
 import notifee, { EventType } from '@notifee/react-native';
 import { router } from 'expo-router';
 import { type LatLng } from '../nav/geo';
+import { getPosition } from '../currentPosition';
 import { startNavigation, stopNavigation } from '../nav/navigationService';
 import { type Costing } from '../nav/routing';
 import { initialSnapshot, zoneColor, type ZoneState } from './zoneMachine';
@@ -199,8 +200,13 @@ export async function armLock(center: LatLng, radius: number): Promise<ArmResult
   const perm = await Location.requestForegroundPermissionsAsync();
   if (perm.status !== 'granted') return { ok: false, killSafe: false, reason: 'Location permission is required to lock a location.' };
 
-  const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-  const fix = toZoneFix(cur);
+  // Bounded, and recent: a lock armed on an old position could start "outside"
+  // its own zone and sound the alarm at once.
+  const cur = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 15_000, maxAgeMs: 60_000 });
+  if (!cur) {
+    return { ok: false, killSafe: false, reason: "We couldn't get your current position. Check that location is switched on, or move somewhere with a clearer view of the sky, then try again." };
+  }
+  const fix = toZoneFix(cur.location);
   const alerts = { ...getLockSettings().alerts };
   const sessionId = await createSession(center, radius, fix.t);
 

@@ -13,7 +13,7 @@ cleanable; the planner *refuses* anything else — including `chats`, `keys`,
 plan. There is no id you can pass that deletes user data, and the Node self-test
 asserts exactly that. On disk, cache lives under `cacheDirectory` while user data
 lives under `documentDirectory` / SecureStore, so the two are physically
-separate and the manager only ever touches cache dirs.
+separate and the manager only ever descends from the cache directory.
 
 ## Files
 
@@ -36,14 +36,29 @@ separate and the manager only ever touches cache dirs.
 - **Exclude offline files** — offline downloads are not a cache category and live
   outside `cacheDirectory`, so they are structurally excluded.
 
+## What is on disk
+
+The app's cache is loose files at the top of `cacheDirectory` (decrypted media
+copies `dec_*`, interrupted uploads `enc_*` / `mp_*` / `ct_*`, viewer, share and
+export copies) plus the output folders of the capture / pick / edit / print
+libraries. `cacheManager.scanCache()` is the one scanner; `measureCacheSizes()`
+and `executeCleanup()` both use it, so what is shown is what is cleared.
+
+`cachePlan.classifyCacheEntry()` decides, per top-level entry, whether it is ours.
+Folders owned by other libraries (HTTP cache, WebView, crash reporter …) are
+neither counted nor touched. The image library's cache is counted under "Image
+cache" and emptied through `Image.clearDiskCache()`, not by deleting its files.
+Thumbnails, AI and search have no files under the cache directory and read 0 B.
+
+Automatic cleanup leaves files modified in the last 10 minutes alone: it runs at
+launch, while interrupted sends are resuming.
+
 ## Pending on-device (verify on the dev build)
 
-- Confirm each `CACHE_DIRS` path against how each subsystem actually writes its
-  cache (expo-image, media store, doc viewer, AI, search) — the current paths are
-  sensible defaults, not verified.
-- The screen, confirm dialog, and settings are built (`app/cache-cleanup.tsx`);
-  verify measurement/cleanup run smoothly and consider moving a very large scan
-  fully off the UI thread.
+- Sizes and deletion against a real device cache directory (proved here only
+  against a temporary directory with the file-system module stubbed).
+- `app/cache-cleanup.tsx` should call `measureCacheSizes()` and
+  `executeCleanup(plan)` and show `res.freedBytes`, instead of its own scan.
 
 ## Test
 

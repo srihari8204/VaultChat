@@ -4,7 +4,7 @@ import React, { useCallback, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
-import { FinHeader, Card, HeroCard, RowLine, Pill, EmptyState, statusColors, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { FinHeader, Card, HeroCard, RowLine, Pill, EmptyState, statusColors, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { LoadError } from '../../../components/ui/LoadError';
 import { formatINR, fmtDate, fmtDateTime, PERIOD_LABEL } from '../../../utils/financeFormat';
 import { getLedger, deleteLedger, type LedgerEntry } from '../../../db/ledger';
@@ -92,7 +92,7 @@ export default function LedgerDetail() {
           <Pill label={sc.label} fg={sc.fg} bg={sc.bg} />
         </View>
 
-        <HeroCard colors={lent ? [FIN.good, '#0f7a38'] : [FIN.bad, '#991b1b']}>
+        <HeroCard colors={lent ? [FIN.goodFill, '#0f7a38'] : [FIN.badFill, '#991b1b']}>
           <Text style={s.heroLabel}>{lent ? 'LENT AMOUNT (P + I)' : 'BORROWED AMOUNT (P + I)'}</Text>
           <Text style={s.heroVal}>{formatINR(c.total)}</Text>
           <Text style={s.heroSub}>Principal {formatINR(e.principal)} · Interest {formatINR(c.interest)}</Text>
@@ -142,7 +142,7 @@ export default function LedgerDetail() {
             ))}
           </View>
         )}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

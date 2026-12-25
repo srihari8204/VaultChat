@@ -3,7 +3,7 @@
 
 import React, { useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
-import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDate, num } from '../../utils/financeFormat';
 import { round2, formatINR, type InterestType } from '../../utils/interest';
@@ -148,7 +148,7 @@ export default function InterestCalc() {
 
           {res && (
             <>
-              <HeroCard colors={[FIN.good, '#0f7a38']}>
+              <HeroCard colors={[FIN.goodFill, '#0f7a38']}>
                 <Text style={s.heroLabel}>TOTAL (P + I)</Text>
                 <Text style={s.heroVal}>{formatINR(res.total)}</Text>
               </HeroCard>
@@ -163,7 +163,7 @@ export default function InterestCalc() {
               </View>
             </>
           )}
-          <View style={{ height: 30 }} />
+          <EndSpace />
         </ScrollView>
       </KeyboardAvoid>
       {picker.element}

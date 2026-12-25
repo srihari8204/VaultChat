@@ -38,6 +38,10 @@ notifee.onBackgroundEvent(async ({ type, detail }) => {
     }
     return;
   }
+  if (data?.type === 'missed_call') {
+    if (type === EventType.PRESS) setPendingCall({ action: 'open_calls', data });
+    return;
+  }
   if (data?.type !== 'call') return;
   const id = detail?.pressAction?.id;
   if (type === EventType.ACTION_PRESS && id === 'decline') {

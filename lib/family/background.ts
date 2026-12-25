@@ -158,10 +158,12 @@ export async function startBackgroundPresence(o: StartBackgroundOpts): Promise<b
 }
 
 /** Stop background publishing and forget the persisted key + context. */
-export async function stopBackgroundPresence(): Promise<void> {
+export async function stopBackgroundPresence(): Promise<string[]> {
+  const circles = (await readCtx())?.circleIds ?? [];
   try { if (await isBackgroundRunning()) await Location.stopLocationUpdatesAsync(BG_TASK); } catch {}
   try { await AsyncStorage.removeItem(K_CTX); } catch {}
   try { await SecureStore.deleteItemAsync(S_KEY); } catch {}
+  return circles;
 }
 
 /** Rotate the persisted session key without restarting the task. */

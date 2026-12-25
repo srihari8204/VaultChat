@@ -449,7 +449,8 @@ const (
 	authGuessWindowSec = 900 // … within this many seconds
 )
 
-// authBeginGuess records an attempt of the given kind ("mpin" | "recover") for
+// authBeginGuess records an attempt of the given kind ("mpin" | "recover" | "pin",
+// the last being the signed-in check that opens hidden chats) for
 // an existing user as FAILED and returns its row id; authGuessOK flips it once
 // the secret has checked out. When the account already has authGuessLimit
 // failures inside the window (counted since its last success) nothing is
@@ -459,8 +460,11 @@ const (
 // parallel requests cannot each see "no failures yet".
 func authBeginGuess(ctx context.Context, userID, ip, kind string) (id string, locked bool, waitSec int64, err error) {
 	clearedBy := "'recover'"
-	if kind == "mpin" {
+	switch kind {
+	case "mpin":
 		clearedBy = "'mpin','recover'" // passing recovery lifts an MPIN lockout
+	case "pin":
+		clearedBy = "'pin','mpin','recover'" // so does signing in with the MPIN
 	}
 	err = authTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
@@ -498,6 +502,11 @@ func authGuessOK(ctx context.Context, id string) {
 }
 
 func authLockedErr(w http.ResponseWriter, waitSec int64) {
+	authEnvErr(w, http.StatusLocked, "locked", authLockedMsg(waitSec))
+}
+
+// authLockedMsg is shown by the app as it is.
+func authLockedMsg(waitSec int64) string {
 	if waitSec <= 0 {
 		waitSec = authGuessWindowSec
 	}
@@ -505,8 +514,7 @@ func authLockedErr(w http.ResponseWriter, waitSec int64) {
 	if m := (waitSec + 59) / 60; m > 1 {
 		wait = fmt.Sprintf("%d minutes", m)
 	}
-	// The app shows this sentence as it is.
-	authEnvErr(w, http.StatusLocked, "locked", "Too many attempts. Try again in "+wait+".")
+	return "Too many attempts. Try again in " + wait + "."
 }
 
 // ── mail (email.js — Resend HTTPS API) + SMS (sms.js — Twilio REST) ────

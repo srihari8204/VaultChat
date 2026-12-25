@@ -6,7 +6,7 @@ import { View, Text, ScrollView, StyleSheet, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system/legacy';
-import { FinHeader, Segment, Btn, Card, useFinStyles, type FinPalette } from '../../components/finance/ui';
+import { FinHeader, Segment, Btn, Card, EndSpace, useFinStyles, type FinPalette } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDate } from '../../utils/financeFormat';
 import { listLedger, listLedgerUpdatesForUser, importLedgers, type LedgerEntry, type LedgerUpdate, type NewLedger } from '../../db/ledger';
@@ -108,7 +108,7 @@ export default function FinanceIO() {
           CSV import expects the same columns as the export:{'\n'}{LEDGER_HEADERS.join(', ')}{'\n'}
           Ledgers already in your Ledger Book are skipped, so importing a file twice does not duplicate them.
         </Text>
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
     </View>
   );

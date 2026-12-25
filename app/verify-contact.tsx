@@ -5,12 +5,12 @@
 // or side by side). The "verified" decision is the user's own and is persisted
 // (synced across their devices).
 //
-// What a match proves is limited by where the keys come from: both are fetched
-// from the server (lib/verification.ts), not read from this device's key store
-// or from the session it is actually encrypting with, and the saved "verified"
-// mark is stored per contact, not per key. The copy below therefore claims
-// only "you both see the same keys" and tells the user the mark does not clear
-// itself.
+// Your half comes from this device's own key store; the contact's half is the
+// key the server hands out for them. If the server gave either side a
+// substitute key, the two screens show different numbers. The number is not
+// tied to the session already in use, so the copy below claims only "you both
+// see the same keys". When the number differs from the one this device verified,
+// the mark is dropped and the screen says so.
 
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import React, { useCallback, useEffect, useState , useMemo} from 'react';
@@ -24,7 +24,9 @@ import { getCachedUser } from '../lib/api';
 import { friendlyError } from '../lib/friendlyError';
 import { LoadError } from '../components/ui/LoadError';
 import { computeSafetyNumber, formatSafetyNumber } from '../services/security/safetyNumber';
-import { fetchIdentityKey, getVerifiedContacts, setContactVerified } from '../lib/verification';
+import {
+  fetchIdentityKey, getVerifiedContacts, getVerifiedNumber, ownIdentityKey, rememberVerifiedNumber, setContactVerified,
+} from '../lib/verification';
 
 type State =
   | { kind: 'loading' }
@@ -48,6 +50,7 @@ export default function VerifyContactScreen() {
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [verified, setVerified] = useState(false);
   const [verifiedError, setVerifiedError] = useState<unknown>(null);
+  const [changed, setChanged] = useState(false);      // the keys are not the ones that were verified
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
@@ -60,18 +63,24 @@ export default function VerifyContactScreen() {
       // The safety number is still worth showing if only the "verified" flag
       // failed to load — but say so, rather than presenting it as unverified.
       let verifiedFailure: unknown = null;
-      const [myKey, peerKey, verifiedList] = await Promise.all([
-        fetchIdentityKey(myId),
+      const [myKey, peerKey, seenNumber, verifiedList] = await Promise.all([
+        ownIdentityKey(),
         fetchIdentityKey(peerId),
+        getVerifiedNumber(peerId),
         getVerifiedContacts().catch((e) => { verifiedFailure = e; return [] as string[]; }),
       ]);
 
-      if (!myKey) { setState({ kind: 'unavailable', reason: 'Your encryption keys aren’t published yet. Open a chat once to set up E2EE, then try again.' }); return; }
+      if (!myKey) { setState({ kind: 'unavailable', reason: 'This device doesn’t have its encryption keys yet. Open a chat once to set them up, then try again.' }); return; }
       if (!peerKey) { setState({ kind: 'unavailable', reason: `${peerName} hasn’t set up end-to-end encryption yet, so there’s no safety number to compare.` }); return; }
 
-      setVerified(verifiedList.includes(peerId));
+      const number = computeSafetyNumber(myId, myKey, peerId, peerKey);
+      const differs = seenNumber !== null && seenNumber !== number;
+      setChanged(differs);
+      setVerified(verifiedList.includes(peerId) && !differs);
       setVerifiedError(verifiedFailure);
-      setState({ kind: 'ready', number: computeSafetyNumber(myId, myKey, peerId, peerKey) });
+      setState({ kind: 'ready', number });
+      // Your other devices read the mark from the server: take it down there too.
+      if (differs && verifiedList.includes(peerId)) setContactVerified(peerId, false).catch(() => {});
     } catch (e) {
       setState({ kind: 'error', error: e });
     }
@@ -80,19 +89,21 @@ export default function VerifyContactScreen() {
   useEffect(() => { load(); }, [load]);
 
   const toggleVerified = useCallback(async () => {
-    if (saving) return;
+    if (saving || state.kind !== 'ready') return;
     const next = !verified;
     setSaving(true);
     setVerified(next);
     try {
       await setContactVerified(peerId, next);
+      await rememberVerifiedNumber(peerId, next ? state.number : null).catch(() => {});
+      setChanged(false);
     } catch (e: any) {
       setVerified(!next); // revert on failure
       Alert.alert('Could not save', friendlyError(e, 'Please try again.'));
     } finally {
       setSaving(false);
     }
-  }, [saving, verified, peerId]);
+  }, [saving, verified, peerId, state]);
 
   return (
     <View style={S.container}>
@@ -134,9 +145,20 @@ export default function VerifyContactScreen() {
               changed — do not trust the chat until you re-verify.
             </Text>
             <Text style={[S.explain, { marginTop: -10 }]}>
-              Marking as verified is your own note. It is not cleared automatically if the keys
-              change, so compare again whenever either of you reinstalls VaultChat or changes phone.
+              Marking as verified is your own note. If the keys change later, this screen removes
+              the mark and tells you the next time you open it. The keys change whenever either of
+              you reinstalls VaultChat or changes phone.
             </Text>
+
+            {changed && (
+              <View style={S.changed}>
+                <Ionicons name="warning" size={20} color={colors.danger} />
+                <Text style={S.changedText}>
+                  This number is different from the one you verified. {peerName} or you may have
+                  reinstalled VaultChat or changed phone. Compare it again before you trust this chat.
+                </Text>
+              </View>
+            )}
 
             {verifiedError != null && (
               <LoadError compact error={verifiedError} fallback="Couldn't check whether you've already verified this contact." onRetry={load} style={{ paddingHorizontal: 0, marginBottom: 12 }} />
@@ -181,6 +203,9 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   number: { color: c.text, fontSize: 22, fontWeight: '700', letterSpacing: 2, textAlign: 'center', lineHeight: 34, fontVariant: ['tabular-nums'] },
 
   explain: { color: c.textDim, fontSize: 13.5, lineHeight: 20, marginTop: 18, marginBottom: 22 },
+
+  changed: { flexDirection: 'row', gap: 10, alignItems: 'flex-start', borderWidth: 1, borderColor: c.danger, borderRadius: 14, padding: 14, marginBottom: 16 },
+  changedText: { flex: 1, color: c.text, fontSize: 13.5, lineHeight: 20 },
 
   verifyBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 15, borderRadius: 14, borderWidth: 1 },
   verifyBtnOn: { backgroundColor: c.primary, borderColor: c.primary },

@@ -111,6 +111,7 @@ function makeBackend() {
   await oa.ensurePublished();
   const idAfter = await aliceKV.get('vc_e2ee_identity');
   check('ensurePublished() does not regenerate identity', idBefore === idAfter);
+  check('ownIdentityKey() is the key the backend was given', (await oa.ownIdentityKey()) === (backend.store.get('alice') as BackendEntry).identityKey);
 
   // Re-key recovery: a peer reinstalls (fresh identity) and re-initiates. The
   // other side has a now-DEAD session and must adopt the fresh one instead of

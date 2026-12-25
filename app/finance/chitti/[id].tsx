@@ -5,7 +5,7 @@ import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, TextInput, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
-import { FinHeader, HeroCard, Segment, StatTile, Field, Btn, EmptyState, useFinStyles, type FinPalette } from '../../../components/finance/ui';
+import { FinHeader, HeroCard, Segment, StatTile, Field, Btn, EmptyState, EndSpace, useFinStyles, type FinPalette } from '../../../components/finance/ui';
 import { LoadError } from '../../../components/ui/LoadError';
 import KeyboardAvoid from '../../../components/ui/KeyboardAvoid';
 import { addMonths, startOfDay } from '../../../components/finance/calc';
@@ -264,7 +264,7 @@ export default function ChittiDetail() {
             ))}
           </>
         )}
-        <View style={{ height: 30 }} />
+        <EndSpace />
       </ScrollView>
       </KeyboardAvoid>
     </View>

@@ -12,7 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { useLockView } from '../lib/lock/lockService';
 import { friendlyError } from '../lib/friendlyError';
-import LoadError from '../components/ui/LoadError';
+import { LoadError } from '../components/ui/LoadError';
 import {
   getSessions, getEvents, statsForRange, deleteSession, clearAllHistory,
   exportHistoryJSON, exportHistoryCSV,

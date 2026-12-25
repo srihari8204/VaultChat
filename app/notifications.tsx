@@ -124,7 +124,7 @@ function NotificationsContent() {
     try {
       let lat: number | null = null, lng: number | null = null;
       let where = 'without a location';
-      let noPermission = false;
+      let noPermission = false, ageMs = 0;
       try {
         // No permission prompt here: a system dialog would hold the alert back
         // until it was answered. It is asked for when the button is armed.
@@ -136,20 +136,27 @@ function NotificationsContent() {
           const fix = await getPosition({ accuracy: Location.Accuracy.Balanced, timeoutMs: 6000, maxAgeMs: SOS_MAX_FIX_AGE_MS });
           if (fix) {
             lat = fix.location.coords.latitude; lng = fix.location.coords.longitude;
+            ageMs = fix.ageMs;
             where = fix.stale ? `with your last known location (${describeAge(fix.ageMs)})` : 'with your current location';
           }
         }
       } catch {}
-      const r = await sendSOS(lat, lng, false);
+      const r = await sendSOS(lat, lng, false, undefined, ageMs);
+      const total = Math.max(r.contactsNotified, Number(r.contactsTotal) || 0);
       if (r.contactsNotified > 0) {
         Alert.alert(
           'Emergency alert sent',
-          `Sent to ${r.contactsNotified} trusted contact${r.contactsNotified === 1 ? '' : 's'}, ${where}.`
+          (total > r.contactsNotified
+            ? `Sent to ${r.contactsNotified} of your ${total} trusted contacts, ${where}. The others have no phone that can receive alerts right now.`
+            : `Sent to ${r.contactsNotified} trusted contact${r.contactsNotified === 1 ? '' : 's'}, ${where}.`)
             + (lat == null ? (noPermission ? ' Location access is off for VaultChat.' : " We couldn't get a GPS fix.") : ''),
           noPermission ? [{ text: 'Open settings', onPress: () => { Linking.openSettings(); } }, { text: 'OK' }] : undefined,
         );
       } else {
-        Alert.alert('Nobody was alerted', 'You have no trusted contacts, so the alert reached no one. If you are in danger, call your local emergency number.');
+        Alert.alert('Nobody was alerted', (total > 0
+          ? 'None of your trusted contacts has a phone that can receive alerts right now.'
+          : 'You have no trusted contacts, so the alert reached no one.')
+          + ' If you are in danger, call your local emergency number.');
       }
       loadSos();
     } catch (e: any) {

@@ -25,6 +25,9 @@ export type FinPalette = { readonly [K in keyof typeof FIN_LIGHT]: string } & {
   readonly isDark: boolean;
   /** Filled brand surfaces that carry white text (primary button, FAB). */
   readonly brandFill: string;
+  /** Green and red surfaces that carry white text (totals card, badge). */
+  readonly goodFill: string;
+  readonly badFill: string;
   readonly heroFrom: string;
   readonly heroTo: string;
   readonly snackBg: string;
@@ -37,6 +40,8 @@ const LIGHT: FinPalette = {
   ...FIN_LIGHT,
   isDark: false,
   brandFill: FIN_LIGHT.brandDeep,
+  goodFill: FIN_LIGHT.good,
+  badFill: FIN_LIGHT.bad,
   heroFrom: FIN_LIGHT.brandDeep,
   heroTo: FIN_LIGHT.brand,
   snackBg: '#171320',
@@ -46,10 +51,9 @@ const LIGHT: FinPalette = {
 
 /**
  * Dark: the app's own dark surfaces and text, with the finance accents re-tuned
- * for them. Every accent is used both as text on a card and as a fill under
- * white text, so each sits in the band that reads both ways. `brandDeep` is
- * the one that cannot (it is the accent's text colour here), which is why
- * filled buttons take `brandFill`.
+ * for them: lighter, so they read as text and icons on a dark card. A colour
+ * that light no longer carries white text, which is why filled surfaces take
+ * the `…Fill` tokens instead.
  */
 const DARK: FinPalette = {
   brand:      FIN_LIGHT.brand,
@@ -79,6 +83,8 @@ const DARK: FinPalette = {
 
   isDark: true,
   brandFill: '#7A4BB8',
+  goodFill: FIN_LIGHT.good,
+  badFill: FIN_LIGHT.bad,
   heroFrom: FIN_LIGHT.brandDeep,
   heroTo: FIN_LIGHT.brand,
   snackBg: '#2B2C38',
@@ -128,6 +134,13 @@ export function FinHeader({ title, right }: { title: string; right?: React.React
       <View style={s.hRight}>{right}</View>
     </View>
   );
+}
+
+/** The gap that ends a scrolling screen. It clears the system navigation bar,
+ *  which the app draws under (edge to edge) and whose height differs by phone. */
+export function EndSpace() {
+  const insets = useSafeAreaInsets();
+  return <View style={{ height: 30 + insets.bottom }} />;
 }
 
 export function Label({ children, hint }: { children: React.ReactNode; hint?: string }) {
@@ -240,9 +253,9 @@ export function StatTile({ value, label, tone = 'plain' }: {
   return (
     <View style={s.tile}>
       <Text style={[s.tileVal, { color: c }]} numberOfLines={1} adjustsFontSizeToFit>{value}</Text>
-      {/* Four tiles share a phone's width, so a label gets two lines (and may
-          shrink a little) rather than being cut off with "…". */}
-      <Text style={s.tileLbl} numberOfLines={2} adjustsFontSizeToFit minimumFontScale={0.8}>{label}</Text>
+      {/* Four tiles share a phone's width: a label wraps onto as many lines as it
+          needs (longer translations, larger system fonts) and is never cut off. */}
+      <Text style={s.tileLbl}>{label}</Text>
     </View>
   );
 }
@@ -348,7 +361,7 @@ const makeStyles = (FIN: FinPalette) => StyleSheet.create({
   btn: { flexDirection: 'row', borderRadius: 10, paddingVertical: 13, paddingHorizontal: 22, alignItems: 'center', justifyContent: 'center' },
   btnPrimary: { backgroundColor: FIN.brandFill },
   btnGhost: { backgroundColor: FIN.brandSoft, borderWidth: 1, borderColor: FIN.brand },
-  btnDanger: { backgroundColor: FIN.bad },
+  btnDanger: { backgroundColor: FIN.badFill },
   btnTxt: { color: '#fff', fontSize: 15, fontWeight: '800' },
 
   card: { backgroundColor: FIN.card, borderRadius: 14, padding: 16, borderWidth: 1, borderColor: FIN.border },

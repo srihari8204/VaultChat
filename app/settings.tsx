@@ -33,7 +33,7 @@ import { readCache } from '../lib/localCache';
 import { LoadError } from '../components/ui/LoadError';
 import { getAutoDownload, setAutoDownload, type AutoDownloadPolicy } from '../lib/mediaPrefs';
 import { useTheme, type ThemePref } from '../lib/theme';
-import { type Palette, brandAlpha } from '../constants/theme';
+import { type Palette } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 
 /** Memoized themed stylesheet for this screen. */

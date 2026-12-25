@@ -21,6 +21,7 @@ import { decryptMediaFile, decryptMediaB64 } from '../lib/mediaCrypto';
 import { friendlyError } from '../lib/friendlyError';
 import { getAccessToken } from '../lib/api';
 import { attachmentUrl, markAttachmentViewed, reportScreenshotCaptured } from '../lib/chatService';
+import { markViewedOnce } from '../lib/viewOnceStore';
 import { getCurrentUserAsync } from './(constants)/authService';
 import ProtectedMediaView from '../components/ProtectedMediaView';
 import { onScreenshot } from '../lib/screenGuard';
@@ -99,7 +100,7 @@ function ImageViewer({ fileUri, headers, setLoading, setError, onViewed }: {
     <View style={s.full} {...panResponder.panHandlers}>
       {!imgLoaded && <ActivityIndicator color={C.accent} style={s.center} />}
       <Animated.Image source={headers ? { uri: fileUri, headers } : { uri: fileUri }} style={[s.fullImg, { transform: [{ scale }] }]} resizeMode="contain"
-        onLoad={() => { setImgLoaded(true); setLoading(false); onViewed(); }} onError={() => { setError('Failed to load image'); setLoading(false); }} />
+        onLoad={() => { setImgLoaded(true); setLoading(false); onViewed(); }} onError={() => { setError("This photo couldn't be displayed."); setLoading(false); }} />
     </View>
   );
 }
@@ -122,8 +123,10 @@ function VideoPlayer({ fileUri, ext, setLoading, setError, onViewed }: {
     <TouchableOpacity style={s.full} activeOpacity={1} onPress={() => setCtrl(!ctrl)}>
       <Video ref={videoRef} source={{ uri: playUri }} style={s.fullVid} resizeMode={ResizeMode.CONTAIN}
         shouldPlay={shouldPlay} isLooping={false} useNativeControls={false} progressUpdateIntervalMillis={250}
-        onPlaybackStatusUpdate={(status) => { if (!status.isLoaded) return; setSt(status); if (status.didJustFinish) setShouldPlay(false); }}
-        onLoad={() => { setLoading(false); onViewed(); }} onError={() => { setError('Failed to load video'); setLoading(false); }} />
+        // onViewed here as well as in onLoad: a video that is playing has been
+        // seen, whichever callback the platform delivers first (it is idempotent).
+        onPlaybackStatusUpdate={(status) => { if (!status.isLoaded) return; onViewed(); setSt(status); if (status.didJustFinish) setShouldPlay(false); }}
+        onLoad={() => { setLoading(false); onViewed(); }} onError={() => { setError("This video couldn't be played."); setLoading(false); }} />
       {st.isBuffering && !st.isPlaying && <View style={s.bufOverlay}><ActivityIndicator color={C.accent} size="large" /><Text style={s.bufTxt}>Streaming...</Text></View>}
       {ctrl && (
         <View style={[s.vidCtrl, { paddingBottom: 16 + insets.bottom }]}>
@@ -304,7 +307,7 @@ function GenericViewer({ fileName, fileSize, setLoading, onSave }: {
 }
 
 export default function MediaViewerScreen() {
-  const { uri, mediaUrl, attachmentId, needsAuth, isMine, mime, filename, msgType, viewOnce, chatId, noExport } = useLocalSearchParams();
+  const { uri, mediaUrl, attachmentId, needsAuth, isMine, mime, filename, msgType, viewOnce, chatId, noExport, msgId } = useLocalSearchParams();
   const isViewOnce = viewOnce === '1';
   const hideExport = isViewOnce || noExport === '1';   // noExport: the sender's own view-once media
   const initialUri = (mediaUrl || uri || '') + '';
@@ -343,18 +346,32 @@ export default function MediaViewerScreen() {
   // BEFORE anything is written, so a failed or abandoned load is covered too.
   // Removed on unmount; lib/mediaCacheGC.purgeEphemeralMedia() covers a crash.
   const ephemeral = useRef<Set<string>>(new Set()).current;
+  // The sweep in flight, so a retry never starts writing a file that an earlier
+  // sweep is still about to delete.
+  const dropping = useRef<Promise<unknown>>(Promise.resolve());
   const dropEphemeral = useRef(() => {
-    ephemeral.forEach((p) => { FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {}); });
+    dropping.current = Promise.all([...ephemeral].map((p) => FileSystem.deleteAsync(p, { idempotent: true }).catch(() => {})));
   }).current;
   useEffect(() => dropEphemeral, [dropEphemeral]);
   // Mark the server "viewed" only AFTER the media has loaded — never before, or
   // the POST /viewed flips viewed_at while the GET is still in flight and the GET
   // 410s. View-once is also downloaded to cache (below), never persisted.
+  // Until this runs the one view has not been used: a failed download can be
+  // tried again (below) and the server still serves it.
   const markViewedAfterLoad = () => {
-    if (isViewOnce && voId && !viewedRef.current) {
-      viewedRef.current = true;
-      markAttachmentViewed(voId).catch(() => {});
-    }
+    if (!isViewOnce || viewedRef.current) return;
+    viewedRef.current = true;
+    // The chat's own "viewed" record, for a caller that passes the message id
+    // and leaves the marking to the moment the media was really shown.
+    if (msgId) markViewedOnce(String(msgId)).catch(() => {});
+    if (!voId) return;
+    // The server copy is only burned by this call, so one dropped request must
+    // not leave it downloadable. Deliberately not tied to the screen: closing
+    // the viewer straight after looking is the normal case.
+    const burn = (left: number) => {
+      markAttachmentViewed(voId).catch(() => { if (left > 0) setTimeout(() => burn(left - 1), 4000); });
+    };
+    burn(3);
   };
   const fileName = (filename || 'file') + '';
   // For our own /uploads images we attach the Bearer header so Fresco serves the
@@ -367,14 +384,20 @@ export default function MediaViewerScreen() {
   // What to call it when the message carried no file name.
   const label = filename ? fileName : fileType === 'image' ? 'Photo' : fileType === 'video' ? 'Video' : fileType === 'audio' ? 'Audio' : 'File';
   const mediaExt = extOf(fileName) || (fileType === 'video' ? 'mp4' : fileType === 'audio' ? 'm4a' : 'jpg');
+  const noun = fileType === 'image' ? 'photo' : fileType === 'video' ? 'video' : 'file';
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  // Nothing a retry could fetch: the server no longer has it, or there was
+  // never anything to load.
+  const [final, setFinal] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   const [fileSize, setFileSize] = useState(0);
 
   // View-once: get exactly one readable copy into an EPHEMERAL cache file
   // (vo_*, never the browsable media folder) and return it.
   const resolveViewOnce = async (): Promise<string> => {
     const cache = FileSystem.cacheDirectory || '';
+    await dropping.current;
     if (initialUri) {
       if (isRemote(initialUri) || !initialUri.startsWith(cache)) return initialUri;
       // The bubble's decrypted copy sits in the shared decrypt cache, which
@@ -388,7 +411,7 @@ export default function MediaViewerScreen() {
         return dest;
       } catch { return initialUri; }   // shown from where it is; still removed on close
     }
-    if (!voId) throw new Error('view-once: nothing to load');
+    if (!voId) throw Object.assign(new Error('view-once: nothing to load'), { gone: true });
     const dest = cache + 'vo_' + voId + '.' + mediaExt;
     const ct = cache + 'vo_' + voId + '.ct';
     ephemeral.add(dest); ephemeral.add(ct); ephemeral.add(dest + '.vctmp');
@@ -422,7 +445,9 @@ export default function MediaViewerScreen() {
   const [fileUri, setFileUri] = useState<string>(isViewOnce ? '' : initialUri);
   useEffect(() => {
     let cancel = false;
-    const onErr = (msg = 'Failed to load media') => { if (!cancel) { setError(msg); setLoading(false); } };
+    const onErr = (msg = `Couldn't load this ${noun}. Check your connection and try again.`, last = false) => {
+      if (!cancel) { setError(msg); setFinal(last); setLoading(false); }
+    };
     if (isViewOnce) {
       (async () => {
         try {
@@ -431,15 +456,20 @@ export default function MediaViewerScreen() {
           // was complete, so sweep again.
           if (cancel) { dropEphemeral(); return; }
           setFileUri(u);
+          // The viewer shows its own progress from here; the screen's spinner
+          // would otherwise sit on top of the "recording detected" notice,
+          // which renders no media and so never clears it.
+          setLoading(false);
         } catch (e: any) {
           dropEphemeral();   // nothing half-written is left behind
-          onErr(e?.gone ? 'This media is no longer available.' : undefined);
+          if (e?.gone) onErr(`This ${noun} is no longer available.`, true);
+          else onErr();
         }
       })();
       return () => { cancel = true; };
     }
     if (initialUri) return;
-    if (!attachmentId) { onErr(); return; }
+    if (!attachmentId) { onErr(`This ${noun} is no longer available.`, true); return; }
     getMedia(String(attachmentId), {
       kind: msgType === 'video' ? 'video' : 'image',
       isMine: isMine === '1',
@@ -449,8 +479,20 @@ export default function MediaViewerScreen() {
       .then(u => { if (!cancel) setFileUri(u); })
       .catch(() => onErr());
     return () => { cancel = true; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- resolved once per opened attachment
-  }, [attachmentId]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- resolved once per opened attachment (and per retry)
+  }, [attachmentId, attempt]);
+
+  // "Try again" after a failure. A view-once that has not been on screen yet is
+  // fetched afresh: its view is only spent in markViewedAfterLoad, so the
+  // server still serves it. Anything whose file is already here is simply
+  // shown again — clearing the error remounts the viewer on it.
+  const retry = () => {
+    if (final) return;
+    setError('');
+    setLoading(true);
+    if (isViewOnce && !initialUri && !viewedRef.current) { setFileUri(''); setAttempt((a) => a + 1); }
+    else if (!fileUri) setAttempt((a) => a + 1);
+  };
 
   useEffect(() => {
     if (fileUri.startsWith('http')) fetch(fileUri, { method: 'HEAD' }).then(r => setFileSize(parseInt(r.headers.get('content-length') || '0'))).catch(() => {});
@@ -522,8 +564,17 @@ export default function MediaViewerScreen() {
       <View style={s.container}>
         <StatusBar barStyle="light-content" backgroundColor="#000" />
         {loading && !error && <ActivityIndicator color={C.accent} style={s.center} />}
-        {error ? <Text style={{color:'#FF3C6E',textAlign:'center',padding:20}}>{error}</Text> : null}
-        {!fileUri ? null : (
+        {error ? (
+          <View style={s.errWrap}>
+            <Ionicons name="cloud-offline-outline" size={40} color="#9CA3AF" />
+            <Text style={s.errTxt}>{error}</Text>
+            {!final && (
+              <TouchableOpacity style={s.errBtn} onPress={retry} accessibilityRole="button">
+                <Text style={s.errBtnTxt}>Try again</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        ) : !fileUri ? null : (
           // Protected media renders inside the VaultView guard: watermarked, and
           // refused outright while a recording/mirror is active. Everything else
           // renders exactly as before.
@@ -575,6 +626,10 @@ const s = StyleSheet.create({
   audioTime:{color:'#9CA3AF',fontSize:11},
   audioCtrlRow:{flexDirection:'row',alignItems:'center',gap:24,marginTop:20},
   audioPlayBtn:{width:64,height:64,borderRadius:32,backgroundColor:C.accent,justifyContent:'center',alignItems:'center'},
+  errWrap:{flex:1,justifyContent:'center',alignItems:'center',paddingHorizontal:32,gap:14},
+  errTxt:{color:'#E5E7EB',fontSize:15,lineHeight:22,textAlign:'center'},
+  errBtn:{marginTop:4,borderWidth:1,borderColor:C.accent,borderRadius:22,paddingVertical:11,paddingHorizontal:26},
+  errBtnTxt:{color:C.accent,fontSize:14,fontWeight:'700'},
   audioErr:{color:'#FF3C6E',fontSize:14,marginTop:24,textAlign:'center'},
   audioRetry:{marginTop:16,backgroundColor:C.accent,borderRadius:14,paddingVertical:12,paddingHorizontal:28},
   audioRetryTxt:{color:'#000',fontSize:14,fontWeight:'800'},
