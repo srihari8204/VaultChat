@@ -28,6 +28,7 @@ import * as Sharing from 'expo-sharing';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as IntentLauncher from 'expo-intent-launcher';
 import { getAccessToken } from '../lib/api';
+import { friendlyError } from '../lib/friendlyError';
 import { Buffer } from 'buffer';
 import { docKind, MAX_DOC_BYTES } from '../lib/docText';
 import { decodeWindow, WINDOW_BYTES } from '../lib/textWindow';
@@ -581,7 +582,9 @@ function FileViewerScreen() {
       try {
         let local = fileUri;
         if (fileUri.startsWith('http')) {
-          local = await downloadAuthed(fileUri, FileSystem.cacheDirectory + 'temp_view_' + Date.now());
+          // vv_: swept at boot and on sign-out (lib/mediaCacheGC). Under a
+          // name of its own the downloaded file stayed in the cache for good.
+          local = await downloadAuthed(fileUri, FileSystem.cacheDirectory + 'vv_view_' + Date.now());
         }
         // WINDOWED, not whole-file. readAsStringAsync materialises everything it
         // reads as one JS string, so reading a multi-hundred-MB .log in one call
@@ -611,7 +614,7 @@ function FileViewerScreen() {
       try {
         let local = fileUri;
         if (fileUri.startsWith('http')) {
-          local = await downloadAuthed(fileUri, FileSystem.cacheDirectory + 'temp_doc_' + Date.now());
+          local = await downloadAuthed(fileUri, FileSystem.cacheDirectory + 'vv_doc_' + Date.now());
         }
         setDocLocalUri(local);
         // SIZE CHECK BEFORE READING, not after.
@@ -640,6 +643,7 @@ function FileViewerScreen() {
       }
     };
     const loadAudioInEffect = async () => {
+      const run = runRef.current;
       try {
         await Audio.setAudioModeAsync({ allowsRecordingIOS: false, playsInSilentModeIOS: true, staysActiveInBackground: true });
         const { sound: snd } = await Audio.Sound.createAsync(
@@ -653,10 +657,13 @@ function FileViewerScreen() {
             }
           }
         );
+        // Closed (or another file opened) while it was loading: the cleanup
+        // below has already run and would never release this one.
+        if (runRef.current !== run) { snd.unloadAsync().catch(() => {}); return; }
         soundRef.current = snd;
         setSound(snd);
       } catch {
-        setError('Could not load audio');
+        if (runRef.current === run) setError('Could not load audio');
       }
     };
     const loadFileMeta = async () => {
@@ -671,7 +678,7 @@ function FileViewerScreen() {
         else if (fileType === 'office' || fileType === 'pdf') setDocLoading(false);
         setLoading(false);
       } catch (e: any) {
-        setError(e.message || 'Failed to load file');
+        setError(friendlyError(e, 'Failed to load file'));
         setLoading(false);
       }
     };
@@ -785,7 +792,7 @@ function FileViewerScreen() {
         setError('No app on this device can open this file type.');
       }
     } catch (e: any) {
-      setError(e?.message ?? 'Could not open this file');
+      setError(friendlyError(e, 'Could not open this file'));
     } finally {
       setOpeningExternally(false);
     }

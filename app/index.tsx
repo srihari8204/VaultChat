@@ -12,6 +12,7 @@ import { useEffect } from "react";
 import { Image, StyleSheet, View } from "react-native";
 import { launchAllowed } from "../lib/launchGate";
 import { shouldCheckRestore } from "../lib/restoreGate";
+import { getHold } from "../lib/sessionLock";
 
 export default function IndexScreen() {
   useEffect(() => {
@@ -41,7 +42,10 @@ export default function IndexScreen() {
         // way. Cannot deadlock: settleLaunchGate is called on every settlement
         // of the root's Promise.all — both redirect branches, the allow branch
         // and the catch — and a Promise.all has no fourth outcome.
-        if (!(await launchAllowed)) return;
+        // `getHold()` is null again once the user has unlocked or signed in: a
+        // later visit to "/" (a call that ended with no history, a bare
+        // vaultchat:// link) must go on to the chats, not sit on this logo.
+        if (!(await launchAllowed) && getHold()) return;
 
         if (await shouldCheckRestore()) { router.replace("/restore-backup" as any); return; }
 

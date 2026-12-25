@@ -9,12 +9,15 @@
 //   • initiateCall/cancelCall — ring/dismiss the callee via the backend FCM push.
 //   • drainDeclinedCall()     — pick up a decline made from the lock-screen
 //                               notification while the app was killed.
+//   • drainNativeCallLog()    — move rings that ended while the app was not
+//                               running (missed / declined) into the call log.
 //
 // Graceful: every native call is guarded so the app still runs in Expo Go / web
 // (where the native module is absent).
 
 import { NativeModules, Platform } from 'react-native';
 import { api, getAccessToken } from './api';
+import { importNativeCalls } from './callLog';
 import { SERVER_URL } from '../constants/server';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
@@ -144,6 +147,33 @@ export async function refreshCallRegistration(): Promise<void> {
   await registerForCalls();
 }
 
+/**
+ * Sign-out: this phone must stop ringing and buzzing for the account that is
+ * leaving, and must not hand what the native side kept for it (chat names, the
+ * access token, the last caller, calls not yet logged) to the next one. Needs a
+ * session that still works for the server half.
+ */
+export async function unregisterForCalls(): Promise<void> {
+  if (!has()) return;
+  try {
+    const token = await VaultCalls.getFcmToken();
+    // The server keeps the FCM token as a device row of its own, keyed
+    // "fcm:<first 40 characters>" (registerFcmDevice in devices_push.go).
+    if (token) await api('/user/devices', { method: 'DELETE', json: { pushToken: 'fcm:' + String(token).slice(0, 40) } });
+  } catch {}
+  forgetCallContext();
+  // Or the next sign-in would look already registered (see shouldReregister).
+  try { await AsyncStorage.multiRemove([LAST_TOKEN_KEY, LAST_OUTCOME_KEY]); } catch {}
+}
+
+/** The on-device half of the above, for a session that is already gone. */
+export function forgetCallContext(): void {
+  if (!has()) return;
+  try { VaultCalls.setApiContext(SERVER_URL, ''); } catch {}
+  try { VaultCalls.setChatDirectory?.('{}'); } catch {}
+  try { VaultCalls.forgetAccount?.(); } catch {}
+}
+
 /** Keep audio alive while a call is connected. */
 export function startCallForeground(callId: string, otherName: string, otherDpUrl: string, isVideo: boolean): void {
   if (!has()) return;
@@ -159,6 +189,24 @@ export function stopCallForeground(): void {
 export function dismissIncomingNotification(): void {
   if (!has()) return;
   try { VaultCalls.dismissIncoming(); } catch {}
+}
+
+/**
+ * The in-app ring screen rings now, so the notification must stop — but the
+ * call is not decided yet, and if it ends unanswered while the app is behind
+ * something else it still has to become a "Missed call". Older native builds
+ * can only do the full dismiss.
+ */
+export function quietIncomingNotification(): void {
+  if (!has()) return;
+  try { if (VaultCalls.quietIncoming) VaultCalls.quietIncoming(); else VaultCalls.dismissIncoming(); } catch {}
+}
+
+/** Whether what is on screen may be seen over the phone's lock screen: only a
+ *  call may (see CallModule.setOverLockScreen). No-op on older native builds. */
+export function setOverLockScreen(active: boolean): void {
+  if (!has()) return;
+  try { VaultCalls.setOverLockScreen?.(active); } catch {}
 }
 
 /** Clear native message notifications for a chat. */
@@ -184,15 +232,34 @@ export async function cancelCall(calleeId: string, callId: string): Promise<void
   try { await api('/call/cancel', { method: 'POST', json: { calleeId, callId } }); } catch {}
 }
 
-/** A decline tapped on the lock-screen notification while the app was killed.
- *  Returns the callId so the caller can be notified over the socket on launch. */
-export async function drainDeclinedCall(): Promise<string | null> {
+/** A decline tapped on the lock-screen notification that the native side could
+ *  not pass on itself, so the caller can be told over the socket. Null once the
+ *  ring it answered must be over: an end signal sent then could only cut off a
+ *  newer call with the same person. */
+export async function drainDeclinedCall(): Promise<{ chatId: string; callerId: string } | null> {
   if (!has()) return null;
-  try { return (await VaultCalls.consumeDeclinedCall()) || null; } catch { return null; }
+  try {
+    // "callId|callerId|epochMs" (older native builds: the callId alone, which
+    // cannot be delivered — the relay addresses a person, not a chat).
+    const [chatId, callerId, at] = String((await VaultCalls.consumeDeclinedCall()) || '').split('|');
+    if (!chatId || !callerId || !(Date.now() - Number(at) < 60_000)) return null;
+    return { chatId, callerId };
+  } catch { return null; }
+}
+
+/** Calls that rang and ended while the app was not running — missed, or
+ *  declined from the notification — are held by the native side. Move them into
+ *  the call log; resolves to how many were added. */
+export async function drainNativeCallLog(): Promise<number> {
+  if (!has()) return 0;
+  try {
+    const raw = await VaultCalls.consumePendingCallLog?.();
+    return raw ? await importNativeCalls(JSON.parse(raw)) : 0;
+  } catch { return 0; }
 }
 
 export type InitialCallIntent = {
-  action: 'incoming_call' | 'answer' | 'open_chat' | 'open_game' | string;
+  action: 'incoming_call' | 'answer' | 'open_chat' | 'open_game' | 'open_calls' | 'open_push' | string;
   callId?: string; callerId?: string; callerName?: string; isVideo?: boolean;
   /** True when the ring was for a GROUP call. Absent on older native builds,
    *  which is why the router treats undefined as 1:1 — the behaviour it had. */
@@ -200,6 +267,8 @@ export type InitialCallIntent = {
   chatId?: string;   // set for action 'open_chat' (message-notification tap, F2)
   // set for action 'open_game' (VaultGames turn/invite tap) — the table to open
   game?: string; room?: string;
+  // set for action 'open_push' — the push's own data, as JSON (lib/push.ts)
+  pushData?: string;
 };
 
 /** If the app was opened by tapping the full-screen call notification, returns

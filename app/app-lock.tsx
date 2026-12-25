@@ -19,6 +19,8 @@ import { promptBiometricUnlock } from '../lib/mfa';
 import { verifyMpinRemote, onboardingError } from '../lib/onboarding';
 import { AppText as Text, AuroraBackground, KeyboardSafe } from '../components/ui';
 import { resetTo } from '../lib/authNav';
+import { adoptCurrentOwner } from '../lib/accountData';
+import { holdAt, markUnlocked } from '../lib/sessionLock';
 
 export default function AppLock() {
   const { colors } = useTheme();
@@ -34,7 +36,7 @@ export default function AppLock() {
   const shake = useRef(new Animated.Value(0)).current;
   const doShake = () => { shake.setValue(0); Animated.sequence([12, -12, 8, -8, 0].map(t => Animated.timing(shake, { toValue: t, duration: 55, useNativeDriver: true }))).start(); };
 
-  const enter = () => resetTo('/(tabs)/chats');
+  const enter = () => { markUnlocked(); resetTo('/(tabs)/chats'); };
 
   // BACK MUST NOT WALK AROUND THE LOCK.
   //
@@ -84,8 +86,11 @@ export default function AppLock() {
     [
       { text: 'Keep trying', style: 'cancel' },
       { text: 'Sign in again', style: 'destructive', onPress: async () => {
+        // Whose data stays here, so a different account is asked before erasing it.
+        await adoptCurrentOwner(userId ?? '');
         await clearTokens().catch(() => {});
         await setCachedUser(null).catch(() => {});
+        holdAt('/onboard');
         resetTo('/onboard');
       } },
     ],
@@ -162,6 +167,11 @@ export default function AppLock() {
             <TouchableOpacity onPress={tryBiometric} style={{ marginTop: 16 }}>
               <Text style={s.alt}>Use biometrics</Text>
             </TouchableOpacity>
+            {!!userId && (
+              <TouchableOpacity onPress={() => router.push({ pathname: '/mpin-recover', params: { userId } } as any)} style={{ marginTop: 16 }}>
+                <Text style={s.alt}>Forgot MPIN?</Text>
+              </TouchableOpacity>
+            )}
           </>
         )}
       </ScrollView>

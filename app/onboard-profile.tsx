@@ -21,7 +21,7 @@ import * as ImagePicker from 'expo-image-picker';
 import { Stack, useRouter } from 'expo-router';
 import { useMemo, useState } from 'react';
 import {
-  Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
+  Alert, Image, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { BRAND_GRADIENT_CTA } from '../constants/theme';
@@ -68,13 +68,15 @@ export default function OnboardProfile() {
   const [firstName, setFirstName] = useState(st.firstName);
   const [lastName, setLastName] = useState(st.lastName);
   const [status, setStatus] = useState(st.status);
-  const [dob, setDob] = useState<Date | null>(st.dob ? new Date(st.dob) : null);
+  const [dob, setDob] = useState<Date | null>(st.dob ? new Date(`${st.dob}T00:00:00`) : null);   // local, like iso()
   const [showPicker, setShowPicker] = useState(false);
   const [pic, setPic] = useState<string | null>(st.profilePicLocalUri);
   // 4 buttons when a photo exists — over Android's 3-button ceiling.
   const [sheet, setSheet] = useState<{ title: string; message?: string; actions: SheetAction[] } | null>(null);
 
-  const pickFrom = async (source: 'camera' | 'gallery') => {
+  const pickFrom = (source: 'camera' | 'gallery') =>
+    openPicker(source).catch(() => Alert.alert('Could not open it', `The ${source} did not open. Try again, or skip the photo for now.`));
+  const openPicker = async (source: 'camera' | 'gallery') => {
     const perm = source === 'camera'
       ? await ImagePicker.requestCameraPermissionsAsync()
       : await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -107,6 +109,7 @@ export default function OnboardProfile() {
       email: email.trim().toLowerCase(),
       firstName: firstName.trim(), lastName: lastName.trim(),
       status: status.slice(0, 139), dob: iso(dob),
+      userId: null, setupTicket: null,        // send these again if an earlier try already created the row
     });
     router.push('/onboard-security' as any);
   };
@@ -194,7 +197,7 @@ export default function OnboardProfile() {
                 mode="date"
                 maximumDate={new Date()}
                 display={Platform.OS === 'ios' ? 'spinner' : 'default'}
-                onChange={(_, d) => { setShowPicker(Platform.OS === 'ios'); if (d) setDob(d); }}
+                onChange={(e, d) => { setShowPicker(Platform.OS === 'ios'); if (d && e.type !== 'dismissed') setDob(d); }}
               />
             )}
 

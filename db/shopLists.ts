@@ -14,12 +14,18 @@ export interface ShopList {
   created_at: number;   // epoch ms
 }
 
-let _db: SQLite.SQLiteDatabase | null = null;
+let _db: Promise<SQLite.SQLiteDatabase> | null = null;
 
-async function db(): Promise<SQLite.SQLiteDatabase> {
-  if (_db) return _db;
-  _db = await SQLite.openDatabaseAsync('shopbook_lists.db');
-  await _db.execAsync(`
+// Kept only once the table exists: a failed first open used to leave a handle
+// without the table cached, so every later call failed until the app restarted.
+function db(): Promise<SQLite.SQLiteDatabase> {
+  _db ??= open().catch((e) => { _db = null; throw e; });
+  return _db;
+}
+
+async function open(): Promise<SQLite.SQLiteDatabase> {
+  const d = await SQLite.openDatabaseAsync('shopbook_lists.db');
+  await d.execAsync(`
     CREATE TABLE IF NOT EXISTS shop_lists (
       id         TEXT PRIMARY KEY,
       user_id    TEXT NOT NULL,
@@ -29,7 +35,7 @@ async function db(): Promise<SQLite.SQLiteDatabase> {
     );
     CREATE INDEX IF NOT EXISTS idx_shop_lists_user ON shop_lists(user_id, created_at DESC);
   `);
-  return _db;
+  return d;
 }
 
 function uuid(): string {

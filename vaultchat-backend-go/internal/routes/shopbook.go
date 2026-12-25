@@ -18,6 +18,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -811,6 +812,7 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 
 	var orderID string
 	var priced sbPriced
+	repeated := false
 	err := db.WithUser(ctx, user.ID, func(tx pgx.Tx) error {
 		p, err := sbPriceLines(ctx, tx, body.ShopID, in, body.CouponCode, deliveryFee)
 		if err != nil {
@@ -820,6 +822,16 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 		// Never silently re-price a customer. They confirm, then we commit.
 		if len(p.Changes) > 0 && !body.ConfirmPricing {
 			return errSBPriceChanged
+		}
+		if idem == "" { // an older app: a resend can only be recognised by its contents
+			dup, err := sbSameRecentOrder(ctx, tx, body.ShopID, user.ID, body.Note, body.Address, delivery, p)
+			if err != nil {
+				return err
+			}
+			if dup != "" {
+				orderID, repeated = dup, true
+				return nil
+			}
 		}
 		snap, _ := json.Marshal(p.TaxSnapshot)
 		if err := tx.QueryRow(ctx,
@@ -882,6 +894,12 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusInternalServerError, "could not place order")
 		return
 	}
+	if repeated {
+		httpx.JSON(w, 200, map[string]any{
+			"id": orderID, "status": "pending", "total": priced.Total.Float(), "duplicate": true,
+		})
+		return
+	}
 	// Notify the shop owner of the new order.
 	var ownerID string
 	if db.Pool.QueryRow(ctx, `SELECT owner_user_id FROM shopbook_shop WHERE id=$1`, body.ShopID).Scan(&ownerID) == nil && ownerID != "" {
@@ -895,6 +913,53 @@ func sbPlaceOrder(w http.ResponseWriter, r *http.Request) {
 		"taxTotal": priced.TaxTotal.Float(), "deliveryFee": priced.DeliveryFee.Float(),
 		"total": priced.Total.Float(),
 	})
+}
+
+// sbSameRecentOrder finds a still-pending order this customer sent this shop in
+// the last two minutes with exactly the same contents, or "". It holds a lock
+// until the transaction ends, so two simultaneous sends cannot both miss.
+func sbSameRecentOrder(ctx context.Context, tx pgx.Tx, shopID, custID, note, address string, delivery bool, p sbPriced) (string, error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
+		"shopbook_order:"+shopID+":"+custID); err != nil {
+		return "", err
+	}
+	line := func(name, brand, unit, note string, qty, price int64) string {
+		return fmt.Sprintf("%q %q %q %q %d %d", name, brand, unit, note, qty, price)
+	}
+	want := make([]string, 0, len(p.Lines))
+	for _, l := range p.Lines {
+		want = append(want, line(l.Name, l.Brand, l.Unit, l.Note, l.Qty100, int64(l.Price)))
+	}
+	sort.Strings(want)
+
+	rows, err := tx.Query(ctx, `
+		SELECT o.id, i.name, i.brand, i.unit, i.note, `+sbCents("i.qty")+`, `+sbCents("i.price")+`
+		  FROM shopbook_order o JOIN shopbook_order_item i ON i.order_id=o.id
+		 WHERE o.shop_id=$1 AND o.customer_user_id=$2 AND o.status='pending'
+		   AND o.created_at > NOW() - INTERVAL '2 minutes'
+		   AND o.note=$3 AND o.address=$4 AND o.coupon_code=$5 AND o.delivery=$6
+		   AND o.total=`+sbAmt("$7"),
+		shopID, custID, note, address, p.Coupon, delivery, int64(p.Total))
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	found := map[string][]string{}
+	for rows.Next() {
+		var id, name, brand, unit, inote string
+		var qty, price int64
+		if err := rows.Scan(&id, &name, &brand, &unit, &inote, &qty, &price); err != nil {
+			return "", err
+		}
+		found[id] = append(found[id], line(name, brand, unit, inote, qty, price))
+	}
+	for id, got := range found {
+		sort.Strings(got)
+		if slices.Equal(got, want) {
+			return id, nil
+		}
+	}
+	return "", rows.Err()
 }
 
 // errSBPriceChanged aborts the pricing transaction so the customer can be
@@ -1265,6 +1330,8 @@ func sbCustomerDecision(w http.ResponseWriter, r *http.Request) {
 	if body.Accept {
 		q = `UPDATE shopbook_order_item SET availability='available',
 		       name  = COALESCE(NULLIF(alt_name,''), name),
+		       -- a different product now, so it must not draw the original's stock
+		       product_id = CASE WHEN alt_name <> '' THEN NULL ELSE product_id END,
 		       price = CASE WHEN alt_price > 0 THEN alt_price ELSE price END
 		     WHERE id=$1 AND order_id=$2 AND availability='alternative'`
 	}
@@ -1305,6 +1372,16 @@ func ledgerJSON(ctx context.Context, w http.ResponseWriter, shopID, partyID stri
 	if isKhata {
 		partyCol = "l.khata_customer_id"
 	}
+	// The balance covers the whole khata; the list below is only the newest 200.
+	var purchase, paid float64
+	if err := db.Pool.QueryRow(ctx,
+		`SELECT COALESCE(SUM(l.amount) FILTER (WHERE l.type='purchase'),0),
+		        COALESCE(SUM(l.amount) FILTER (WHERE l.type<>'purchase'),0)
+		   FROM shopbook_ledger l WHERE l.shop_id=$1 AND `+partyCol+`=$2`,
+		shopID, partyID).Scan(&purchase, &paid); err != nil {
+		httpx.Err(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	// Lines come back with their entry in one query. A per-entry follow-up
 	// would be 200 round trips to render one khata screen.
 	rows, err := db.Pool.Query(ctx,
@@ -1321,7 +1398,6 @@ func ledgerJSON(ctx context.Context, w http.ResponseWriter, shopID, partyID stri
 	}
 	defer rows.Close()
 	entries := []map[string]any{}
-	var purchase, paid float64
 	for rows.Next() {
 		var id, typ, remark string
 		var amount float64
@@ -1329,11 +1405,6 @@ func ledgerJSON(ctx context.Context, w http.ResponseWriter, shopID, partyID stri
 		var items []byte
 		if err := rows.Scan(&id, &typ, &amount, &remark, &created, &items); err != nil {
 			continue
-		}
-		if typ == "purchase" {
-			purchase += amount
-		} else {
-			paid += amount
 		}
 		entries = append(entries, map[string]any{
 			"id": id, "type": typ, "amount": amount, "remark": remark, "createdAt": httpx.JST(&created),
@@ -1424,14 +1495,14 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusBadRequest, "unknown country")
 		return
 	}
-	taxCfg := []byte(`{}`)
-	if len(b.TaxConfig) > 0 {
+	var taxCfg any // nil = not sent, keep what the shop has
+	if len(b.TaxConfig) > 0 && string(b.TaxConfig) != "null" {
 		probe := map[string]any{}
 		if json.Unmarshal(b.TaxConfig, &probe) != nil {
 			httpx.Err(w, http.StatusBadRequest, "taxConfig must be an object")
 			return
 		}
-		taxCfg = b.TaxConfig
+		taxCfg = sbJSON(b.TaxConfig)
 	}
 	pickup := true
 	if b.Pickup != nil {
@@ -1441,13 +1512,9 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 	if b.PrepMins != nil {
 		prep = *b.PrepMins
 	}
-	delivery := false
-	if b.Delivery != nil {
-		delivery = *b.Delivery
-	}
-	deliveryFee := 0.0
-	if b.DeliveryFee != nil {
-		deliveryFee = *b.DeliveryFee
+	if b.DeliveryFee != nil && *b.DeliveryFee < 0 {
+		httpx.Err(w, http.StatusBadRequest, "deliveryFee cannot be negative")
+		return
 	}
 	// A verified shop's pin is fixed (P1-D). Customers walk to it, so moving
 	// it after a badge was granted goes through review, not a settings save.
@@ -1505,16 +1572,20 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 		   lunch_start, lunch_end, country, currency, tax_config,
 		   front_photo_key, logo_key, email, description, timezone, round_off_enabled,
 		   origin_lat, origin_lng)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+		        COALESCE($14,FALSE), COALESCE($15::numeric,0), $16,$17,$18,$19, COALESCE($20::jsonb,'{}'),
 		        COALESCE($21,''), COALESCE($22,''), COALESCE($23,''), COALESCE($24,''),
 		        COALESCE($25,''), COALESCE($26,FALSE), $5, $6)
 		ON CONFLICT (owner_user_id) DO UPDATE SET
 		  name=$2, category=$3, address=$4, lat=$5, lng=$6, phone=$7,
 		  open_time=$8, close_time=$9, weekly_holiday=$10, status=$11,
-		  pickup=$12, prep_mins=$13, delivery=$14, delivery_fee=$15,
-		  lunch_start=$16, lunch_end=$17, country=$18, currency=$19, tax_config=$20,
+		  pickup=$12, prep_mins=$13,
+		  lunch_start=$16, lunch_end=$17, country=$18, currency=$19,
 		  -- Each optional field is only overwritten when the client actually
 		  -- sent it; a settings screen that omits a field must not blank it.
+		  delivery          = COALESCE($14, shopbook_shop.delivery),
+		  delivery_fee      = COALESCE($15::numeric, shopbook_shop.delivery_fee),
+		  tax_config        = COALESCE($20::jsonb, shopbook_shop.tax_config),
 		  front_photo_key   = COALESCE($21, shopbook_shop.front_photo_key),
 		  logo_key          = COALESCE($22, shopbook_shop.logo_key),
 		  email             = COALESCE($23, shopbook_shop.email),
@@ -1524,8 +1595,8 @@ func sbUpsertShop(w http.ResponseWriter, r *http.Request) {
 		  updated_at=NOW()
 		RETURNING id, approved`,
 		user.ID, b.Name, b.Category, b.Address, b.Lat, b.Lng, b.Phone,
-		b.OpenTime, b.CloseTime, b.WeeklyHoliday, b.Status, pickup, prep, delivery, deliveryFee,
-		b.LunchStart, b.LunchEnd, b.Country, currency, sbJSON(taxCfg),
+		b.OpenTime, b.CloseTime, b.WeeklyHoliday, b.Status, pickup, prep, b.Delivery, b.DeliveryFee,
+		b.LunchStart, b.LunchEnd, b.Country, currency, taxCfg,
 		b.FrontPhotoKey, b.LogoKey, b.Email, b.Description, b.Timezone, b.RoundOff).
 		Scan(&id, &approved)
 	if err != nil {
@@ -1964,6 +2035,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 	var b struct {
 		Status string `json:"status"`
 		Reason string `json:"reason"` // rejection code or cancellation text
+		Note   string `json:"note"`   // the owner's own words when the code is "other"
 	}
 	_ = httpx.Body(r, &b)
 	if b.Status == "new" { // legacy client alias
@@ -1976,6 +2048,15 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 				"reason must be one of out_of_stock|shop_closed|quantity|outside_hours|technical|other")
 			return
 		}
+	}
+	// "Other" with something typed is stored and shown as what was typed.
+	rejectReason, rejectLabel := b.Reason, sbRejectReasons[b.Reason]
+	if note := []rune(strings.TrimSpace(b.Note)); b.Reason == "other" && len(note) > 0 {
+		if len(note) > 200 {
+			note = note[:200]
+		}
+		rejectReason = string(note)
+		rejectLabel = rejectReason
 	}
 	if b.Status == "cancelled" && strings.TrimSpace(b.Reason) == "" {
 		httpx.Err(w, http.StatusBadRequest, "cancellation reason required")
@@ -2100,7 +2181,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 		switch b.Status {
 		case "rejected":
 			set = `status=$1, reject_reason=$4, updated_at=NOW()`
-			args = append(args, b.Reason)
+			args = append(args, rejectReason)
 		case "cancelled":
 			set = `status=$1, cancel_reason=$4, cancelled_by='owner', updated_at=NOW()`
 			args = append(args, b.Reason)
@@ -2115,7 +2196,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 		for _, ev := range events {
 			note := ""
 			if ev == "rejected" {
-				note = sbRejectReasons[b.Reason]
+				note = rejectLabel
 			} else if ev == "cancelled" || ev == "not_collected" {
 				note = b.Reason
 			} else if ev == "collected" && ownerAsserted {
@@ -2166,7 +2247,7 @@ func sbOwnerSetStatus(w http.ResponseWriter, r *http.Request) {
 			"ready":         "Your order is ready to collect 🎉",
 			"collected":     "Order collected — thank you!",
 			"completed":     "Order completed — thank you!",
-			"rejected":      "Your order was rejected: " + sbRejectReasons[b.Reason],
+			"rejected":      "Your order was rejected: " + rejectLabel,
 			"cancelled":     "Your order was cancelled: " + b.Reason,
 			"not_collected": "The shop marked your order as not collected: " + b.Reason,
 		}[b.Status]
@@ -2955,10 +3036,13 @@ func sbLoyalty(w http.ResponseWriter, r *http.Request) {
 	user := httpx.UserFrom(r)
 	var points, orders int
 	var spent float64
-	_ = db.Pool.QueryRow(r.Context(), `
+	if err := db.Pool.QueryRow(r.Context(), `
 		SELECT COALESCE(SUM(points_earned),0), COUNT(*), COALESCE(SUM(total),0)
 		  FROM shopbook_order WHERE customer_user_id=$1 AND status='completed'`,
-		user.ID).Scan(&points, &orders, &spent)
+		user.ID).Scan(&points, &orders, &spent); err != nil {
+		httpx.Err(w, http.StatusInternalServerError, "db error")
+		return
+	}
 	httpx.JSON(w, 200, map[string]any{
 		"points": points, "completedOrders": orders, "totalSpent": math.Round(spent*100) / 100,
 	})
@@ -3010,6 +3094,14 @@ func sbSaveCoupon(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := httpx.Body(r, &b); err != nil || b.Code == "" || (b.Kind != "percent" && b.Kind != "flat") || b.Value <= 0 {
 		httpx.Err(w, http.StatusBadRequest, "code, kind(percent|flat) and positive value required")
+		return
+	}
+	if b.Kind == "percent" && b.Value > 100 {
+		httpx.Err(w, http.StatusBadRequest, "A percentage coupon can't be more than 100%")
+		return
+	}
+	if b.MinOrder < 0 {
+		httpx.Err(w, http.StatusBadRequest, "minOrder cannot be negative")
 		return
 	}
 	active := true
@@ -3264,7 +3356,7 @@ func sbReports(w http.ResponseWriter, r *http.Request) {
 	_ = db.Pool.QueryRow(ctx, `
 		SELECT COALESCE(SUM(pending),0), COUNT(*) FILTER (WHERE pending > 0) FROM (
 			SELECT SUM(CASE WHEN type='purchase' THEN amount ELSE -amount END) AS pending
-			  FROM shopbook_ledger WHERE shop_id=$1 GROUP BY customer_user_id
+			  FROM shopbook_ledger WHERE shop_id=$1 GROUP BY customer_user_id, khata_customer_id
 		) t WHERE pending > 0`, shopID).Scan(&pendingTotal, &debtors)
 
 	out := map[string]any{
@@ -3298,9 +3390,11 @@ func sbReports(w http.ResponseWriter, r *http.Request) {
 
 		// Best sellers by quantity + revenue.
 		prows, err := db.Pool.Query(ctx, `
-			SELECT oi.name, SUM(oi.qty) AS q, COALESCE(SUM(oi.qty*oi.price),0) AS rev
+			SELECT oi.name, SUM(COALESCE(oi.fulfilled_qty, oi.qty)) AS q,
+			       COALESCE(SUM(COALESCE(oi.fulfilled_qty, oi.qty)*oi.price),0) AS rev
 			  FROM shopbook_order_item oi JOIN shopbook_order o ON o.id=oi.order_id
 			 WHERE o.shop_id=$1 AND o.status='completed'
+			   AND oi.availability <> 'unavailable' AND NOT oi.removed
 			 GROUP BY oi.name ORDER BY q DESC LIMIT 10`, shopID)
 		top := []map[string]any{}
 		if err == nil {
@@ -3340,9 +3434,11 @@ func sbReports(w http.ResponseWriter, r *http.Request) {
 
 		// Product performance — last 30 days movement.
 		perfRows, err := db.Pool.Query(ctx, `
-			SELECT oi.name, SUM(oi.qty) AS q, COALESCE(SUM(oi.qty*oi.price),0) AS rev
+			SELECT oi.name, SUM(COALESCE(oi.fulfilled_qty, oi.qty)) AS q,
+			       COALESCE(SUM(COALESCE(oi.fulfilled_qty, oi.qty)*oi.price),0) AS rev
 			  FROM shopbook_order_item oi JOIN shopbook_order o ON o.id=oi.order_id
 			 WHERE o.shop_id=$1 AND o.status='completed' AND o.created_at >= NOW() - INTERVAL '30 days'
+			   AND oi.availability <> 'unavailable' AND NOT oi.removed
 			 GROUP BY oi.name ORDER BY rev DESC LIMIT 20`, shopID)
 		perf := []map[string]any{}
 		if err == nil {
@@ -3483,6 +3579,9 @@ func sbBulkProducts(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(it.Name) == "" {
 				continue
 			}
+			if it.Price < 0 || it.TaxPercent < 0 || it.TaxPercent > 100 {
+				return errSBBadQty
+			}
 			if _, err := tx.Exec(ctx,
 				`INSERT INTO shopbook_product (shop_id, name, brand, category, unit, price, tax_percent)
 				 VALUES ($1,$2,$3,$4,$5,$6,$7)`,
@@ -3493,6 +3592,10 @@ func sbBulkProducts(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	})
+	if errors.Is(err, errSBBadQty) {
+		httpx.Err(w, http.StatusBadRequest, "Prices can't be negative and tax must be 0–100%")
+		return
+	}
 	if err != nil {
 		httpx.Err(w, http.StatusInternalServerError, "could not add products")
 		return

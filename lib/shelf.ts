@@ -30,6 +30,7 @@ export interface ShelfFile {
   createdAt: string;
   kind: ShelfKind;
   pinned?: boolean;
+  encrypted?: boolean;
 }
 
 const EXT: Record<string, ShelfKind> = {};

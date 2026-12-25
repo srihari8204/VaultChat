@@ -54,8 +54,13 @@ class CallForegroundService : Service() {
                 putExtra(EXTRA_NAME, callerName)
                 putExtra(EXTRA_VIDEO, isVideo)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
-            else ctx.startService(i)
+            // Android 12+ refuses this with an exception when the app is not in
+            // front (the call connected after the user switched away). Thrown out
+            // of a native-module method it would take the app, and the call, down.
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i)
+                else ctx.startService(i)
+            } catch (_: Throwable) {}
         }
 
         /**
@@ -106,7 +111,13 @@ class CallForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null) {
+            // Android restarting the service after killing the process: the call
+            // is gone, so there is nothing to keep alive.
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent.action == ACTION_STOP) {
             // Satisfy the startForegroundService contract before standing down.
             //
             // stop() now delivers this via startForegroundService so it works
@@ -143,7 +154,7 @@ class CallForegroundService : Service() {
         // before capture (where 10-13 needs it) and again after consent (where
         // 14+ accepts it). Both calls are idempotent, and a refusal is caught:
         // a failure here must never take the CALL down with it.
-        if (intent?.action == ACTION_PROJECTION) {
+        if (intent.action == ACTION_PROJECTION) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     ensureChannel()
@@ -156,12 +167,12 @@ class CallForegroundService : Service() {
                     )
                 }
             } catch (_: Throwable) { /* 14+ before consent — retried after it */ }
-            return START_STICKY
+            return START_NOT_STICKY
         }
 
-        val callId = intent?.getStringExtra(EXTRA_CALL_ID) ?: ""
-        val name = intent?.getStringExtra(EXTRA_NAME) ?: "crazzychat call"
-        val isVideo = intent?.getBooleanExtra(EXTRA_VIDEO, false) ?: false
+        val callId = intent.getStringExtra(EXTRA_CALL_ID) ?: ""
+        val name = intent.getStringExtra(EXTRA_NAME) ?: "crazzychat call"
+        val isVideo = intent.getBooleanExtra(EXTRA_VIDEO, false)
         lastName = name
         lastVideo = isVideo
 
@@ -188,7 +199,9 @@ class CallForegroundService : Service() {
         }
 
         acquireWakeLock()
-        return START_STICKY
+        // Not sticky: restarted without its call, it showed "in progress" and held
+        // the wake lock for an hour with no call behind it.
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

@@ -163,7 +163,8 @@ func sbSendDailySummaries(ctx context.Context) {
 		       COALESCE(o.cnt,0), COALESCE(o.sales,0), COALESCE(p.pending,0), COALESCE(st.low,0)
 		  FROM shopbook_shop s
 		  LEFT JOIN LATERAL (
-			SELECT COUNT(*) AS cnt, SUM(total) AS sales FROM shopbook_order
+			SELECT COUNT(*) FILTER (WHERE status NOT IN ('cancelled','rejected','not_collected')) AS cnt,
+			       SUM(total) FILTER (WHERE status='completed') AS sales FROM shopbook_order
 			 WHERE shop_id=s.id AND created_at::date = NOW()::date) o ON TRUE
 		  LEFT JOIN LATERAL (
 			SELECT SUM(CASE WHEN type='purchase' THEN amount ELSE -amount END) AS pending
@@ -221,6 +222,7 @@ func sbSendWeeklyReminders(ctx context.Context) {
 		SELECT l.shop_id, s.name, s.currency, l.customer_user_id,
 		       SUM(CASE WHEN l.type='purchase' THEN l.amount ELSE -l.amount END) AS pending
 		  FROM shopbook_ledger l JOIN shopbook_shop s ON s.id=l.shop_id
+		 WHERE l.customer_user_id IS NOT NULL -- a walk-in has no account to notify
 		 GROUP BY l.shop_id, s.name, s.currency, l.customer_user_id
 		HAVING SUM(CASE WHEN l.type='purchase' THEN l.amount ELSE -l.amount END) > 0`)
 	if err != nil {

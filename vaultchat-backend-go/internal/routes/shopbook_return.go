@@ -115,22 +115,27 @@ func sbRequestReturn(w http.ResponseWriter, r *http.Request) {
 			// the order line. The client names the line and how much of it is
 			// coming back; it does not get to say what that is worth.
 			var name, unit string
-			var price, taxPct, billedQty int64
+			var price, lineTax, lineTotal, billedQty, returnedQty int64
 			if err := tx.QueryRow(ctx, `
-				SELECT i.name, i.unit, `+sbCents("i.price")+`, `+sbCents("i.tax_percent")+`,
-				       `+sbCents("COALESCE(i.fulfilled_qty, i.qty)")+`
+				SELECT i.name, i.unit, `+sbCents("i.price")+`, `+sbCents("i.line_tax")+`,
+				       `+sbCents("i.line_total")+`, `+sbCents("COALESCE(i.fulfilled_qty, i.qty)")+`,
+				       (SELECT `+sbCents("COALESCE(SUM(ri.qty),0)")+` FROM shopbook_return_item ri
+				          JOIN shopbook_return rr ON rr.id = ri.return_id
+				         WHERE ri.order_item_id = i.id AND rr.status <> 'rejected')
 				  FROM shopbook_order_item i
 				 WHERE i.id=$1 AND i.order_id=$2 AND i.availability <> 'unavailable' AND NOT i.removed`,
-				it.OrderItemID, orderID).Scan(&name, &unit, &price, &taxPct, &billedQty); err != nil {
+				it.OrderItemID, orderID).Scan(&name, &unit, &price, &lineTax, &lineTotal, &billedQty, &returnedQty); err != nil {
 				return fmt.Errorf("bad line")
 			}
 			qty100 := int64(math.Round(it.Qty * 100))
-			if qty100 > billedQty {
+			if qty100 > billedQty-returnedQty {
 				return fmt.Errorf("over qty:%s", name)
 			}
-			base := money(price).mulQty(qty100)
-			tax := base.pctOf(taxPct)
-			refund += base + tax
+			// The share of what this line was actually billed at, after its
+			// discount and with only the tax that was charged.
+			tax := money(divRound(lineTax*qty100, billedQty))
+			back := money(divRound(lineTotal*qty100, billedQty))
+			refund += back
 			var pid *string
 			if err := tx.QueryRow(ctx,
 				`SELECT product_id::text FROM shopbook_order_item WHERE id=$1`,
@@ -143,7 +148,7 @@ func sbRequestReturn(w http.ResponseWriter, r *http.Request) {
 				   line_tax, line_total)
 				VALUES ($1,$2,$3,$4,$5,`+sbAmt("$6")+`,`+sbAmt("$7")+`,`+sbAmt("$8")+`,`+sbAmt("$9")+`)`,
 				returnID, it.OrderItemID, pid, name, unit,
-				qty100, price, int64(tax), int64(base+tax)); err != nil {
+				qty100, price, int64(tax), int64(back)); err != nil {
 				return err
 			}
 		}
@@ -158,7 +163,7 @@ func sbRequestReturn(w http.ResponseWriter, r *http.Request) {
 		return
 	case err != nil && strings.HasPrefix(err.Error(), "over qty:"):
 		httpx.Err(w, http.StatusBadRequest,
-			"You cannot return more "+strings.TrimPrefix(err.Error(), "over qty:")+" than you were billed for")
+			"You cannot return more "+strings.TrimPrefix(err.Error(), "over qty:")+" than you were billed for and have not already returned")
 		return
 	case err != nil && err.Error() == "bad line":
 		httpx.Err(w, http.StatusBadRequest, "That item is not on this order")

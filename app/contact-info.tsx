@@ -18,12 +18,14 @@ import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { E2EE_ENABLED } from '../constants/flags';
 import {
-  getChat, getMessages, muteChat, listBlocks, blockUser, unblockUser, reportUser,
+  getChat, getMessages, muteChat, listBlocks, blockUser, unblockUser, reportUser, looksEncrypted,
   attachmentUrl, getCommonGroups, type Message, type ChatMember,
 } from '../lib/chatService';
 import SharedMediaThumb from '../components/chat/SharedMediaThumb';
 import { readCache, writeCache } from '../lib/localCache';
 import { unionWithLocalHistory } from '../lib/messageHistory';
+import { getCachedMessages } from '../lib/localDb';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 import { AppText as Text, Avatar, AuroraBackground } from '../components/ui';
 import { HEADER_TOP } from '../constants/layout';
 
@@ -33,14 +35,19 @@ interface LinkHit { id: number; url: string }
 interface FileHit { id: number; name: string }
 
 // Shape persisted to the local-first cache so a re-open paints instantly.
+// No media, file names or links: that cache is not encrypted, and those carry
+// decrypted text and media keys. They are read from the sealed message store.
 interface ContactInfoCache {
   peer: ChatMember | null;
   muted: boolean;
   blocked: boolean;
-  media: Message[];
-  files: FileHit[];
-  links: LinkHit[];
 }
+
+// Never shown here: view-once media (only the chat bubble's protected viewer may
+// open it, and fetching it here would spend the one view), and disappearing
+// messages whose time is up.
+const listable = (m: Message) =>
+  !m.deletedAt && !m.meta?.viewOnce && !(m.expiresAt && Date.parse(m.expiresAt) <= Date.now());
 
 function useS() {
   // Reactive size. The module-level Dimensions.get above is captured ONCE at
@@ -99,12 +106,12 @@ export default function ContactInfoScreen() {
         if (cached.peer) setPeer(cached.peer);
         setMuted(cached.muted);
         setBlocked(cached.blocked);
-        setMedia(cached.media);
-        setFiles(cached.files);
-        setLinks(cached.links);
         setLoading(false);
         painted = true;
       }
+      const local = chatId ? await getCachedMessages(String(chatId), 1000).catch(() => [] as Message[]) : [];
+      if (!active) return;
+      if (local.length) { classify(local); setLinks(linksIn(local)); }
 
       try {
 
@@ -130,12 +137,12 @@ export default function ContactInfoScreen() {
         // server list alone drops shared media the device can still render —
         // and writing that back to the cache erased it for good.
         const unioned = await unionWithLocalHistory(chatId, (msgs as Message[]) ?? [], 400);
-        const buckets = unioned.length ? classify(unioned) : { media, files, links };
+        if (!active) return;
+        if (unioned.length) classify(unioned);
 
         if (chatId || peerUid) {
           writeCache<ContactInfoCache>(cacheKey, {
             peer: nextPeer, muted: nextMuted, blocked: nextBlocked,
-            media: buckets.media, files: buckets.files, links: buckets.links,
           });
         }
       } catch {
@@ -148,26 +155,34 @@ export default function ContactInfoScreen() {
   }, [chatId, peerUid]);
 
   const classify = (msgs: Message[]) => {
-    const med: Message[] = [], fil: FileHit[] = [], lnk: LinkHit[] = [];
+    const med: Message[] = [], fil: FileHit[] = [];
     for (const m of msgs) {
-      if (m.deletedAt) continue;
+      if (!listable(m)) continue;
       if (m.type === 'image' || m.type === 'video') med.push(m);
-      else if (m.type === 'file') fil.push({ id: m.id, name: m.meta?.fileName || m.meta?.name || 'File' });
-      else if (m.type === 'text' && m.content) {
-        const found = m.content.match(URL_RE);
-        if (found) for (const u of found) lnk.push({ id: m.id, url: u });
+      else if (m.type === 'file') fil.push({ id: m.id, name: m.meta?.filename || m.meta?.fileName || m.meta?.name || 'File' });
+    }
+    setMedia(med.slice(0, 9));
+    setFiles(fil.slice(0, 5));
+  };
+
+  // Links come only from this device's own store: the server holds message text
+  // as ciphertext, so no URL can be found in what it returns.
+  const linksIn = (msgs: Message[]): LinkHit[] => {
+    const lnk: LinkHit[] = [];
+    for (const m of msgs) {
+      if (lnk.length >= 5) break;
+      if (!listable(m) || m.type !== 'text' || !m.content || looksEncrypted(m.content)) continue;
+      for (const u of m.content.match(URL_RE) ?? []) {
+        lnk.push({ id: m.id, url: u.replace(/[.,;:!?'"]+$/, '') });   // sentence punctuation is not part of the link
       }
     }
-    const out = { media: med.slice(0, 9), files: fil.slice(0, 5), links: lnk.slice(0, 5) };
-    setMedia(out.media);
-    setFiles(out.files);
-    setLinks(out.links);
-    return out;
+    return lnk.slice(0, 5);
   };
 
   const lastSeenText = useCallback(() => {
-    if (peer?.online) return 'Online';
-    if (peer?.lastSeenAt) {
+    if (!peer) return '';   // not loaded (or the load failed): nothing is known yet
+    if (peer.online) return 'Online';
+    if (peer.lastSeenAt) {
       try { return 'Last seen ' + new Date(peer.lastSeenAt).toLocaleString(); } catch { /* noop */ }
     }
     return 'Last seen recently';
@@ -229,6 +244,10 @@ export default function ContactInfoScreen() {
       <Text style={[s.actionLabel, { color: active ? colors.primary : colors.textDim }]}>{label}</Text>
     </TouchableOpacity>
   );
+
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(chatId);
+  if (accessBlocked) return <View style={[s.root, { backgroundColor: colors.bg }]} />;
 
   return (
     <View style={s.root}>

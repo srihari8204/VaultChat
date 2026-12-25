@@ -1,16 +1,18 @@
 // app/finance/interest.tsx — Interest Calculator (simple/compound, %/₹, by
 // dates or duration). Saves to on-device history; result exports to PDF.
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useFinanceTheme } from '../../components/finance/useFinanceTheme';
 import { KeyboardSafe } from '../../components/ui';
 import { View, Text, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { FIN_HERO, TABULAR, type FinancePalette } from '../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Radio, Btn, DateField, HeroCard, Card, RowLine } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
 import { fmtDate, num } from '../../utils/financeFormat';
-import { simpleInterest, compoundInterest, round2, formatINR, type InterestType } from '../../utils/interest';
+import { round2, formatINR, type InterestType } from '../../utils/interest';
+import { daysBetween, interestFor } from '../../components/finance/calc';
+import { useDatePicker } from '../../components/ui/DatePicker';
+import { friendlyError } from '../../lib/friendlyError';
 import { periodRateToAnnualPct, type LedgerPeriod } from '../../utils/finance';
 import { insertInterest } from '../../db/interestHistory';
 import { sharePdf, pdfDocument, kvTable } from '../../utils/financeIO';
@@ -28,22 +30,31 @@ export default function InterestCalc() {
   const [from, setFrom] = useState<number | null>(null);
   const [to, setTo] = useState<number>(Date.now());
   const [durY, setDurY] = useState(''); const [durM, setDurM] = useState(''); const [durD, setDurD] = useState('');
-  const [res, setRes] = useState<{ interest: number; total: number; years: number } | null>(null);
+  // The result keeps the inputs it was worked out from. The PDF used to re-read
+  // the live form, so editing a field without recalculating shared a document
+  // whose interest did not belong to the principal and rate printed above it.
+  const [res, setRes] = useState<{ interest: number; total: number; years: number; days: number | null; type: InterestType; principal: number; rate: string } | null>(null);
+  const picker = useDatePicker();
+  const lastSaved = useRef('');
 
-  const pick = (which: 'from' | 'to') => {
-    const cur = which === 'from' ? (from ?? Date.now()) : to;
-    DateTimePickerAndroid.open({ value: new Date(cur), mode: 'date', onChange: (_e, d) => { if (d) which === 'from' ? setFrom(d.getTime()) : setTo(d.getTime()); } });
-  };
+  const pick = (which: 'from' | 'to') => picker.open({
+    value: which === 'from' ? from : to, mode: 'date', title: which === 'from' ? 'From Date' : 'To Date',
+    onPick: (d) => { if (which === 'from') setFrom(d.getTime()); else setTo(d.getTime()); },
+  });
 
   const onCalc = async () => {
     const P = num(principal), R = num(rate);
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
     if (!(R > 0)) return Alert.alert('Rate', 'Enter a rate greater than 0.');
     let years: number;
+    let days: number | null = null;
     if (timeMode === 'dates') {
       if (!from) return Alert.alert('From date', 'Pick a start date.');
-      if (to <= from) return Alert.alert('Dates', 'End date must be after start date.');
-      years = (to - from) / 31536000000;
+      // Whole days on a 365-day year, the same count the Ledger Book uses: only
+      // dates are shown, so the time of day they were picked at earns nothing.
+      days = daysBetween(from, to);
+      if (!(days > 0)) return Alert.alert('Dates', 'End date must be after start date.');
+      years = days / 365;
     } else {
       // `|| 0` SWALLOWED THE HARDENED PARSER (2026-09-17). num() returns NaN
       // for a half-typed "1,2" so that `!(x > 0)` can reject it — but `|| 0`
@@ -61,7 +72,7 @@ export default function InterestCalc() {
       if (!(years > 0)) return Alert.alert('Duration', 'Enter a duration greater than 0.');
     }
     const annual = periodRateToAnnualPct(R, rateMode, period);
-    const r = type === 'simple' ? simpleInterest(P, annual, years) : compoundInterest(P, annual, years, 1);
+    const r = interestFor(type, P, annual, years);
     // Nothing bounds the rate or the duration, and compounding overflows fast:
     // a daily rate annualises to ×365 and P·(1+r)^(n·T) with T = 999999999 is
     // Infinity. round2(Infinity) is Infinity, so the hero card read "₹∞" and
@@ -73,12 +84,15 @@ export default function InterestCalc() {
     if (!Number.isFinite(r.total) || Math.abs(r.total) > Number.MAX_SAFE_INTEGER) {
       return Alert.alert('Out of range', 'That rate and duration produce a number too large to calculate. Try a shorter duration or a lower rate.');
     }
-    const out = { interest: round2(r.interest), total: round2(r.total), years };
+    const out = { interest: round2(r.interest), total: round2(r.total), years, days, type, principal: P, rate: `${R}${rateMode === 'rupees' ? '₹ per ₹100' : '%'} ${period}` };
     setRes(out);
-    if (me) {
+    // Calculate again on the same inputs must not add a second history row.
+    const sig = [type, P, R, rateMode, period, years].join('|');
+    if (me && sig !== lastSaved.current) {
       try {
         await insertInterest({ user_id: me.id, user_name: me.name, type, principal: P, rate: R, time_years: round2(years), frequency: type === 'compound' ? 1 : null, interest: out.interest, total_amount: out.total });
-      } catch (e: any) {
+        lastSaved.current = sig;
+      } catch (e) {
         // `catch {}` made this file's own header comment ("Saves to on-device
         // history") a lie (2026-09-22). The result above is real and on screen,
         // but it is ephemeral — onClear and navigating away destroy it, and
@@ -87,24 +101,26 @@ export default function InterestCalc() {
         // has been lost". Announced exactly as a failed write is in
         // ledger/new.tsx; the title differs from that screen's 'Could not save'
         // because here the calculation itself DID succeed.
-        Alert.alert('Not saved to history', `The result above is correct, but it could not be written to Saved & History. ${e?.message ?? 'Try again.'}`);
+        Alert.alert('Not saved to history', `The result above is correct, but it could not be written to Saved & History. ${friendlyError(e, 'Please try again.')}`);
       }
     }
   };
 
   const onClear = () => { setPrincipal(''); setRate(''); setFrom(null); setTo(Date.now()); setDurY(''); setDurM(''); setDurD(''); setRes(null); };
 
+  const duration = !res ? '' : res.days == null ? `${res.years.toFixed(2)} years` : `${res.days} day${res.days === 1 ? '' : 's'} (${res.years.toFixed(2)} years)`;
+
   const onShare = async () => {
     if (!res) return;
     const html = pdfDocument('Interest Calculation', kvTable([
-      { k: 'Interest type', v: type === 'simple' ? 'Simple' : 'Compound' },
-      { k: 'Principal', v: formatINR(num(principal)) },
-      { k: 'Rate', v: `${rate}${rateMode === 'rupees' ? '₹ per ₹100' : '%'} ${period}` },
-      { k: 'Duration', v: `${res.years.toFixed(2)} years` },
+      { k: 'Interest type', v: res.type === 'simple' ? 'Simple' : 'Compound' },
+      { k: 'Principal', v: formatINR(res.principal) },
+      { k: 'Rate', v: res.rate },
+      { k: 'Duration', v: duration },
       { k: 'Interest', v: formatINR(res.interest) },
       { k: 'Total payable', v: formatINR(res.total), tot: true },
     ]));
-    try { await sharePdf(html, 'interest'); } catch (e: any) { Alert.alert('Share failed', e?.message ?? 'Try again'); }
+    try { await sharePdf(html, 'interest'); } catch (e) { Alert.alert('Share failed', friendlyError(e, 'Could not create the PDF. Please try again.')); }
   };
 
   const monthly = res ? round2(res.interest / (res.years * 12 || 1)) : 0;
@@ -171,7 +187,7 @@ export default function InterestCalc() {
                 <RowLine k="Interest" v={formatINR(res.interest)} bold />
                 <RowLine k="Monthly interest" v={formatINR(monthly)} />
                 <RowLine k="Daily interest" v={formatINR(daily)} />
-                <RowLine k="Duration" v={`${res.years.toFixed(2)} years`} />
+                <RowLine k="Duration" v={duration} />
               </Card>
               <View style={s.btnRow}>
                 <Btn label="Share PDF" kind="ghost" icon="share-outline" onPress={onShare} wide />
@@ -181,6 +197,7 @@ export default function InterestCalc() {
           <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardSafe>
+      {picker.element}
     </View>
   );
 }

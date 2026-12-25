@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
-
 	"vaultchat/backend-go/internal/db"
+	"vaultchat/backend-go/internal/emitx"
 	"vaultchat/backend-go/internal/fcm"
 	"vaultchat/backend-go/internal/httpx"
 	"vaultchat/backend-go/internal/vault"
@@ -21,6 +21,50 @@ func RegisterCalls(mux *http.ServeMux) {
 	mux.HandleFunc("POST /call/token", httpx.RequireAuth(callToken))
 	mux.HandleFunc("POST /call/initiate", httpx.RequireAuth(callInitiate))
 	mux.HandleFunc("POST /call/cancel", httpx.RequireAuth(callCancel))
+	// Not behind RequireAuth: see callDecline.
+	mux.HandleFunc("POST /call/decline", callDecline)
+}
+
+// callDeclineTicket names exactly one ring: who called whom, in which chat. The
+// chat goes last because the caller's app chose that text: in front, it could
+// have been written to read as another caller.
+func callDeclineTicket(callID, callerID, calleeID string) string {
+	return "calldecline:" + callerID + ":" + calleeID + ":" + callID
+}
+
+// callDecline — Decline pressed on the ring notification while the app is not
+// running. The phone has no socket then, so the caller kept hearing it ring
+// until their own time-out. Sends them exactly what the app's own Decline sends.
+//
+// The proof is the ticket callInitiate put in the ring push, not an access
+// token: an access token lives 15 minutes and only the app can renew it, so a
+// phone whose app has been closed for longer — the case this exists for — has
+// none that works. The ticket allows this one thing, for this one ring, for two
+// minutes.
+func callDecline(w http.ResponseWriter, r *http.Request) {
+	var b struct {
+		CallID   any `json:"callId"`
+		CallerID any `json:"callerId"`
+		CalleeID any `json:"calleeId"`
+		Ticket   any `json:"ticket"`
+	}
+	_ = httpx.Body(r, &b)
+	callID := fmt.Sprintf("%v", orEmpty(b.CallID))
+	callerID := fmt.Sprintf("%v", orEmpty(b.CallerID))
+	calleeID := fmt.Sprintf("%v", orEmpty(b.CalleeID))
+	ticket := fmt.Sprintf("%v", orEmpty(b.Ticket))
+	if callID == "" || callerID == "" || calleeID == "" || ticket == "" {
+		httpx.Err(w, 400, "callId, callerId, calleeId and ticket required")
+		return
+	}
+	if !vault.VerifyTicket(ticket, callDeclineTicket(callID, callerID, calleeID)) {
+		httpx.Err(w, 403, "This call can no longer be declined")
+		return
+	}
+	emitx.ToUids([]string{callerID}, "webrtc_end", map[string]any{
+		"to": callerID, "chatId": callID, "from": calleeID, "fromUid": calleeID,
+	})
+	httpx.JSON(w, 200, map[string]any{"ok": true})
 }
 
 func callerIdentity(ctx context.Context, uid string) (string, string) {
@@ -117,7 +161,7 @@ func callInitiate(w http.ResponseWriter, r *http.Request) {
 		video = "true"
 	}
 	// The SDP offer is deliberately NOT included (F6) — same as Node.
-	res := fcm.SendCallMessage(tokens, map[string]string{
+	push := map[string]string{
 		"type":        "incoming_call",
 		"callId":      callID,
 		"callerId":    user.ID,
@@ -125,7 +169,14 @@ func callInitiate(w http.ResponseWriter, r *http.Request) {
 		"callerDpUrl": dp,
 		"isVideo":     video,
 		"ts":          fmt.Sprintf("%d", time.Now().UnixMilli()),
-	}, 30000)
+	}
+	// Lets the notification's Decline button reach the caller without the app
+	// (POST /call/decline). Without a ticket the phone still rings.
+	if ticket, err := vault.SignTicket(callDeclineTicket(callID, user.ID, calleeID), 120); err == nil {
+		push["calleeId"] = calleeID
+		push["declineTicket"] = ticket
+	}
+	res := fcm.SendCallMessage(tokens, push, 30000)
 
 	if len(res.Dead) > 0 {
 		_, _ = db.Pool.Exec(ctx,

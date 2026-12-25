@@ -99,7 +99,10 @@ async function ensureDistributed(chatId: string, me: string): Promise<void> {
   //
   // Checking BEFORE ensureOwn is what makes this work: distribute() calls
   // ensureOwn itself, so the key minted below is the one that gets published.
-  if (!(await loadOwn(chatId))) { await distribute(chatId, me, others); return; }
+  //
+  // The old member list goes first: if publishing fails, the key is already saved
+  // and the list would say everyone has it.
+  if (!(await loadOwn(chatId))) { await kv.del(MEMBERS(chatId)); await distribute(chatId, me, others); return; }
   const lastRaw = await kv.get(MEMBERS(chatId));
   const last: string[] | null = lastRaw ? JSON.parse(lastRaw) : null;
   if (!last) { await distribute(chatId, me, others); return; }

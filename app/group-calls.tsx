@@ -20,9 +20,10 @@
 import { useAuthHeader } from '../hooks/useAuthHeader';
 import { HEADER_TOP } from '../constants/layout';
 import { brandAlpha, type Palette } from '../constants/theme';
-import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
-import React, { useCallback, useEffect, useState , useMemo} from 'react';
+import { useFocusEffect, useLocalSearchParams, useRouter, Stack } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import { FlatList, StyleSheet, Text, TouchableOpacity, View, ActivityIndicator, Image } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { CALL_ENGINE_V2 } from '../constants/flags';
 import { useTheme } from '../lib/theme';
@@ -30,6 +31,7 @@ import { getChat, attachmentUrl, type ChatMember } from '../lib/chatService';
 import { getSocket } from '../lib/socket';
 import { getCurrentUserAsync } from './(constants)/authService';
 import { AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 import { initialOf } from '../lib/format';
 
 type CallMode = 'voice' | 'video';
@@ -43,28 +45,46 @@ export default function GroupCallsScreen() {
   const { colors } = useTheme();
   const s = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const { chatId, groupName, mode: modeParam } = useLocalSearchParams<{ chatId: string; groupName: string; mode?: string }>();
   const [mode, setMode] = useState<CallMode>((modeParam as CallMode) || 'voice');
   const [members, setMembers] = useState<ChatMember[]>([]);
   const authHeader = useAuthHeader();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [attempt, setAttempt] = useState(0);   // bumped by "Try again"
 
   useEffect(() => {
     let active = true;
+    setLoading(true);
     (async () => {
       try {
         const [chat, me] = await Promise.all([chatId ? getChat(chatId) : Promise.resolve(null as any), getCurrentUserAsync()]);
-        if (active && chat) {
-          setMembers(chat.members.filter((m: ChatMember) => !m.leftAt && m.userId !== me?.id));
-        }
-      } catch { /* leaves empty */ } finally {
+        if (!active) return;
+        if (chat) setMembers(chat.members.filter((m: ChatMember) => !m.leftAt && m.userId !== me?.id));
+        setLoadError(null);
+      } catch (e) {
+        // Not "No other members to call": we do not know who is in the group.
+        if (active) setLoadError(e ?? new Error());
+      } finally {
         if (active) setLoading(false);
       }
     })();
     return () => { active = false; };
-  }, [chatId]);
+  }, [chatId, attempt]);
+
+  // The roster is what gets rung. A call started before it has loaded opened
+  // with an empty list and rang nobody.
+  const nobodyToRing = members.length === 0;
+
+  // One call per tap: a second tap while the call screen was still opening
+  // pushed a second one. Released when this screen is in front again.
+  const opening = useRef(false);
+  useFocusEffect(useCallback(() => { opening.current = false; }, []));
 
   const callMember = (m: ChatMember) => {
+    if (opening.current) return;
+    opening.current = true;
     router.push({
       pathname: mode === 'video' ? '/videocall' : '/voicecall',
       params: { chatId, peerUid: m.userId, peerName: m.name || m.email || 'Member' },
@@ -81,6 +101,8 @@ export default function GroupCallsScreen() {
   // Both emit the same `call_incoming` payload, so a caller on either build is
   // indistinguishable to the callee.
   const startGroupCall = useCallback(async () => {
+    if (opening.current) return;
+    opening.current = true;
     const uids = members.map(m => m.userId);
     if (!CALL_ENGINE_V2) {
       try {
@@ -123,7 +145,7 @@ export default function GroupCallsScreen() {
         ))}
       </View>
 
-      <TouchableOpacity style={s.startBtn} activeOpacity={0.85} onPress={startGroupCall}>
+      <TouchableOpacity style={[s.startBtn, nobodyToRing && { opacity: 0.5 }]} activeOpacity={0.85} onPress={startGroupCall} disabled={nobodyToRing}>
         <Ionicons name={mode === 'video' ? 'videocam' : 'call'} size={20} color="#fff" />
         <Text style={s.startTxt}>Start {mode} group call</Text>
       </TouchableOpacity>
@@ -131,11 +153,13 @@ export default function GroupCallsScreen() {
 
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
+      ) : loadError != null && nobodyToRing ? (
+        <LoadError error={loadError} fallback="Couldn't load this group's members." onRetry={() => setAttempt(n => n + 1)} />
       ) : (
         <FlatList
           data={members}
           keyExtractor={m => m.userId}
-          contentContainerStyle={{ padding: 16, gap: 8 }}
+          contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 16, gap: 8 }}
           renderItem={({ item }) => {
             const name = item.name || item.email || 'Member';
             return (

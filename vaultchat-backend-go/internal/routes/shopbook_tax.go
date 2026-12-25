@@ -185,10 +185,10 @@ func sbCreateInvoice(ctx context.Context, tx pgx.Tx, orderID string) error {
 	_ = tx.QueryRow(ctx, `SELECT COALESCE(name,'') FROM users WHERE id=$1`, custID).Scan(&custName)
 
 	rows, err := tx.Query(ctx,
-		`SELECT name, brand, unit, `+sbCents("qty")+`, `+sbCents("price")+`,
+		`SELECT name, brand, unit, `+sbCents("COALESCE(fulfilled_qty, qty)")+`, `+sbCents("price")+`,
 		        `+sbCents("tax_percent")+`, `+sbCents("line_discount")+`,
 		        `+sbCents("line_tax")+`, `+sbCents("line_total")+`, availability
-		   FROM shopbook_order_item WHERE order_id=$1 ORDER BY id`, orderID)
+		   FROM shopbook_order_item WHERE order_id=$1 AND NOT removed ORDER BY id`, orderID)
 	if err != nil {
 		return err
 	}

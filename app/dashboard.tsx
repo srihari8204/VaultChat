@@ -21,7 +21,9 @@ const NAV = [
   {id:'alerts',icon:'notifications-outline',label:'Alerts',route:'/notifications'},
 ] as const;
 
-type Check = { name: string; icon: React.ComponentProps<typeof Ionicons>['name']; ok: boolean; desc: string };
+// `info` rows only report a number: they are shown, but are not a pass/fail
+// check and do not count towards the score.
+type Check = { name: string; icon: React.ComponentProps<typeof Ionicons>['name']; ok: boolean; desc: string; info?: boolean };
 
 function buildChecks(ov: SecurityOverview): Check[] {
   return [
@@ -33,7 +35,7 @@ function buildChecks(ov: SecurityOverview): Check[] {
       desc: ov.settings.readReceipts === false ? 'Read receipts are off' : 'Read receipts are on' },
     { name: 'Undiscoverable', icon: 'person-remove-outline', ok: ov.settings.discoverable === false,
       desc: ov.settings.discoverable === false ? "You're not discoverable by search" : "You're discoverable by phone/handle" },
-    { name: 'Blocked Contacts', icon: 'ban-outline', ok: true,
+    { name: 'Blocked Contacts', icon: 'ban-outline', ok: true, info: true,
       desc: `${ov.blockedContacts} contact${ov.blockedContacts === 1 ? '' : 's'} blocked` },
     // `ov.linkedDevices` is deliberately NOT shown here or in the stats row.
     //
@@ -66,7 +68,7 @@ function DashboardContent() {
   const S = useS();
   const { colors } = useTheme();
   const router = useRouter();
-  const [activeTab, setActiveTab] = useState('shield');
+  const activeTab = 'shield';   // this screen IS the Shield tab of the bar below
   const [overview, setOverview] = useState<SecurityOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -100,12 +102,12 @@ function DashboardContent() {
   }, [load, fadeAnim, pulseAnim, radarAnim]);
 
   const handleNav = (item: (typeof NAV)[number]) => {
-    setActiveTab(item.id);
     if (item.id !== 'shield') router.push(item.route as any);
   };
 
   const checks = overview ? buildChecks(overview) : [];
-  const score = checks.length ? Math.round((checks.filter(c => c.ok).length / checks.length) * 100) : 0;
+  const scored = checks.filter(c => !c.info);
+  const score = scored.length ? Math.round((scored.filter(c => c.ok).length / scored.length) * 100) : 0;
   const scoreColor = score >= 80 ? colors.accent : score >= 50 ? colors.accent : colors.danger;
   const radarDeg = radarAnim.interpolate({inputRange:[0,1],outputRange:['0deg','360deg']});
 
@@ -137,7 +139,7 @@ function DashboardContent() {
               <Text style={S.scoreLabel}>Security score</Text>
               <View style={{flexDirection:'row',alignItems:'center',gap:4,marginTop:3}}>
                 <View style={{width:6,height:6,borderRadius:3,backgroundColor:scoreColor}}/>
-                <Text style={{color:scoreColor,fontSize:12,fontWeight:'700'}}>{score>=80?'STRONG':score>=50?'FAIR':'REVIEW'}</Text>
+                <Text style={{color:scoreColor,fontSize:12,fontWeight:'700'}}>{!overview?'NOT LOADED':score>=80?'STRONG':score>=50?'FAIR':'REVIEW'}</Text>
               </View>
             </View>
           </Animated.View>
@@ -173,7 +175,7 @@ function DashboardContent() {
                   <View style={{flexDirection:'row',flexWrap:'wrap',alignItems:'center',gap:8,marginBottom:4}}>
                     <Text style={{color:colors.text,fontSize:15,fontWeight:'700',flexShrink:1}}>{c.name}</Text>
                     <View style={{backgroundColor:col+'18',borderRadius:5,paddingHorizontal:5,paddingVertical:2,borderWidth:1,borderColor:col}}>
-                      <Text style={{color:col,fontSize:11,fontWeight:'800'}}>{c.ok?'OK':'REVIEW'}</Text>
+                      <Text style={{color:col,fontSize:11,fontWeight:'800'}}>{c.info?'INFO':c.ok?'OK':'REVIEW'}</Text>
                     </View>
                   </View>
                   <Text style={{color:colors.textDim,fontSize:13,lineHeight:19}}>{c.desc}</Text>

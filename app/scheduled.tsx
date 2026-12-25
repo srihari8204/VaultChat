@@ -32,8 +32,30 @@ import { cancelTrigger } from '../lib/scheduledRunner';
 import { getScheduledCopy, deleteScheduledCopy } from '../lib/scheduledLocalCopy';
 import { AuroraBackground } from '../components/ui';
 import { AppText as Text } from '../components/ui/Text';
+import { LoadError } from '../components/ui/LoadError';
+import { getCachedChat } from '../lib/localDb';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 
+// Holds the server's rows only (E2EE envelopes): this cache is not encrypted, so
+// the sender's readable copies are merged in on the way to the screen instead.
 const CACHE_KEY = 'scheduled';
+
+// The server holds ciphertext the sender cannot decrypt; show this device's own
+// plaintext copy, saved when the message was scheduled. Not for a chat that is
+// locked or hidden (no cached row = possibly hidden): this list is behind no PIN.
+async function withLocalCopies(list: ScheduledMessageRow[]): Promise<ScheduledMessageRow[]> {
+  return Promise.all(list.map(async r => {
+    if (await chatNeedsUnlock(r.chatId).catch(() => true) || !(await getCachedChat(r.chatId).catch(() => null))) {
+      return { ...r, chatName: 'Locked chat', content: r.type === 'text' ? 'Message in a locked chat' : null };
+    }
+    if (r.type === 'text') {
+      const plain = await getScheduledCopy(String(r.id));
+      if (plain != null) return { ...r, content: plain };
+      if (!r.sentAt) return { ...r, content: '🔒 Encrypted scheduled message' };
+    }
+    return r;
+  }));
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -47,7 +69,7 @@ export default function ScheduledScreen() {
   const [rows,       setRows]       = useState<ScheduledMessageRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error,      setError]      = useState<string | null>(null);
+  const [error,      setError]      = useState<unknown>(null);
 
   const load = useCallback(async () => {
     try {
@@ -60,33 +82,22 @@ export default function ScheduledScreen() {
           sendAt: new Date(it.sendAt).toISOString(), sentAt: null,
         } as any));
       } else {
-        list = await listScheduledMessages();
-        // Server holds E2E-ciphertext; show the sender's own local plaintext copy.
-        list = await Promise.all(list.map(async r => {
-          if (r.type === 'text') {
-            const plain = await getScheduledCopy(String(r.id));
-            if (plain != null) return { ...r, content: plain };
-            if (!r.sentAt) return { ...r, content: '🔒 Encrypted scheduled message' };
-          }
-          return r;
-        }));
+        const server = await listScheduledMessages();
+        writeCache(CACHE_KEY, server);
+        list = await withLocalCopies(server);
       }
       setRows(list);
       setError(null);
-      writeCache(CACHE_KEY, list);
-    } catch (e: any) {
-      // Keep cached rows if we have them; only surface the error on a cold load.
-      setRows(prev => {
-        if (prev.length === 0) setError(e?.message ?? 'Failed to load');
-        return prev;
-      });
+    } catch (e) {
+      // Cached rows stay on screen, marked as possibly stale (see render).
+      setError(e);
     }
   }, []);
 
   useEffect(() => {
     (async () => {
-      const cached = await readCache<ScheduledMessageRow[]>(CACHE_KEY);
-      if (cached) { setRows(cached); setLoading(false); }
+      const cached = SCHEDULED_LOCAL ? null : await readCache<ScheduledMessageRow[]>(CACHE_KEY);
+      if (cached) { setRows(await withLocalCopies(cached)); setLoading(false); }
       await load();
       setLoading(false);
     })();
@@ -100,7 +111,13 @@ export default function ScheduledScreen() {
 
   const removeRow = useCallback(async (row: ScheduledMessageRow) => {
     if (SCHEDULED_LOCAL) { await cancelScheduled(row.id); await cancelTrigger(row.id); }
-    else { await cancelScheduledMessage(row.id); await deleteScheduledCopy(String(row.id)); }
+    else {
+      await cancelScheduledMessage(row.id);
+      await deleteScheduledCopy(String(row.id));
+      // Or the cancelled row is back as "pending" the next time this opens offline.
+      const cached = await readCache<ScheduledMessageRow[]>(CACHE_KEY);
+      if (cached) await writeCache(CACHE_KEY, cached.filter(r => String(r.id) !== String(row.id)));
+    }
     setRows(prev => prev.filter(r => r.id !== row.id));
   }, []);
 
@@ -144,14 +161,18 @@ export default function ScheduledScreen() {
         <Text style={S.title}>Scheduled</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {error != null && rows.length > 0 && (
+        <LoadError compact error={error} fallback="Couldn't refresh your scheduled messages." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && error != null ? (
+        <LoadError style={{ flex: 1 }} error={error} fallback="Couldn't load your scheduled messages." onRetry={onRefresh} retrying={refreshing} />
+      ) : rows.length === 0 ? (
         <ScrollView contentContainerStyle={[S.center, { flexGrow: 1, padding: 32, gap: 12 }]}>
           <Ionicons name="time-outline" size={48} color={colors.primary} />
           <Text style={S.emptyTitle}>No scheduled messages</Text>
           <Text style={S.emptySub}>
-            Open any chat, long-press the Send button, and pick a future time to schedule a message.
+            Open any chat → ⋮ menu → Schedule a message, and pick a future time.
           </Text>
         </ScrollView>
       ) : (
@@ -231,7 +252,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },
 
-  errorTxt:      { color: c.danger, paddingHorizontal: 16, paddingVertical: 8, fontSize: 12 },
   emptyTitle:    { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 8, textAlign: 'center' },
   emptySub:      { color: c.textDim, fontSize: 13, lineHeight: 18, textAlign: 'center' },
 

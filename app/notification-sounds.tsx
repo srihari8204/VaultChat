@@ -4,33 +4,37 @@
 // vibration. Theme-aware (light + dark). Prefs persist via lib/sounds.
 
 import { HEADER_TOP } from '../constants/layout';
-import React, { useEffect, useMemo, useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, ScrollView, Switch } from 'react-native';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, ScrollView, Switch, Platform } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import {
-  getSoundPrefs, setSoundPrefs, previewRingtone, stopRingtone, RINGTONES, type SoundPrefs,
+  getSoundPrefs, setSoundPrefs, previewRingtone, stopRingtone, usesSystemRingtone, RINGTONES, type SoundPrefs,
 } from '../lib/sounds';
 import { AuroraBackground } from '../components/ui';
 
 export default function NotificationSoundsScreen() {
   const router = useRouter();
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const s = useMemo(() => makeStyles(colors), [colors]);
   const [prefs, setPrefs] = useState<SoundPrefs | null>(null);
 
+  const open = useRef(true);
   useEffect(() => {
+    open.current = true;
     getSoundPrefs().then(setPrefs);
-    return () => { stopRingtone(); };
+    return () => { open.current = false; stopRingtone(); };
   }, []);
 
   const patch = async (p: Partial<SoundPrefs>) => setPrefs(await setSoundPrefs(p));
 
   const pickRingtone = async (id: string) => {
     await patch({ ringtone: id });
-    previewRingtone(id);   // play it once so they hear the choice
+    if (open.current) previewRingtone(id);   // play it once so they hear the choice
   };
 
   if (!prefs) return <View style={s.root} />;
@@ -46,7 +50,7 @@ export default function NotificationSoundsScreen() {
         <Text style={s.headerTitle}>Notifications & Sounds</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ paddingBottom: 40 }}>
+      <ScrollView contentContainerStyle={{ paddingBottom: 40 + insets.bottom }}>
         {/* Message tones */}
         <Text style={s.section}>MESSAGES</Text>
         <View style={s.row}>
@@ -63,9 +67,9 @@ export default function NotificationSoundsScreen() {
           />
         </View>
 
-        {/* Calls */}
-        <Text style={s.section}>CALLS</Text>
-        <View style={s.row}>
+        {/* Calls. lib/sounds only ever vibrates on Android. */}
+        {Platform.OS === 'android' && <Text style={s.section}>CALLS</Text>}
+        {Platform.OS === 'android' && <View style={s.row}>
           <Ionicons name="phone-portrait-outline" size={22} color={colors.text} />
           <View style={s.rowBody}>
             <Text style={s.rowTitle}>Vibrate on incoming call</Text>
@@ -76,10 +80,20 @@ export default function NotificationSoundsScreen() {
             trackColor={{ true: colors.primary, false: colors.border }}
             thumbColor="#fff"
           />
-        </View>
+        </View>}
 
         <Text style={[s.section, { marginTop: 18 }]}>RINGTONE</Text>
-        {RINGTONES.map(rt => {
+        {/* Where calls ring with the phone's own ringtone (Android), the choice
+            below was ignored: picking Chime played it once here, and never again. */}
+        {usesSystemRingtone() ? (
+          <View style={s.row}>
+            <Ionicons name="musical-note-outline" size={22} color={colors.text} />
+            <View style={s.rowBody}>
+              <Text style={s.rowTitle}>Your phone’s ringtone</Text>
+              <Text style={s.rowSub}>Calls ring with the ringtone set on this phone. To change it, use your phone’s sound settings.</Text>
+            </View>
+          </View>
+        ) : RINGTONES.map(rt => {
           const on = prefs.ringtone === rt.id;
           return (
             <TouchableOpacity key={rt.id} style={s.row} onPress={() => pickRingtone(rt.id)} activeOpacity={0.7}>
@@ -93,8 +107,8 @@ export default function NotificationSoundsScreen() {
         })}
 
         <Text style={s.note}>
-          Notifications when the app is closed use your phone’s system notification sound. A custom
-          per-chat notification sound is coming in a future build.
+          Notifications when the app is closed use your phone’s system notification sound.
+          {Platform.OS === 'android' ? ' To give one chat its own sound, open the chat’s menu and choose “Notification sound”.' : ''}
         </Text>
       </ScrollView>
     </View>

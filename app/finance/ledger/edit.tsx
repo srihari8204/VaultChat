@@ -5,9 +5,12 @@ import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
 import { KeyboardSafe } from '../../../components/ui';
 import { View, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { type FinancePalette } from '../../../constants/financeTheme';
-import { FinHeader, Label, Field, Segment, Btn, DateField } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Segment, Btn, DateField, EmptyState, LoadingState, ErrorState } from '../../../components/finance/ui';
+import { useLoadStatus } from '../../../components/finance/useLoad';
+import { startOfDay } from '../../../components/finance/calc';
+import { useDatePicker } from '../../../components/ui/DatePicker';
+import { friendlyError } from '../../../lib/friendlyError';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { getLedger, updateLedgerDetails, type LedgerEntry } from '../../../db/ledger';
 import type { LedgerPeriod } from '../../../utils/finance';
@@ -30,7 +33,14 @@ export default function EditLedger() {
   const [end, setEnd] = useState<number | null>(null);
   const [notes, setNotes] = useState('');
 
-  const load = useCallback(() => { if (id) getLedger(id).then(setE); }, [id]);
+  const picker = useDatePicker();
+  const { status, begin, done, fail } = useLoadStatus();
+
+  const load = useCallback(() => {
+    if (!id) { done(); return; }
+    begin();
+    getLedger(id).then(row => { setE(row); done(); }).catch(fail);
+  }, [id, begin, done, fail]);
   useEffect(load, [load]);
 
   useEffect(() => {
@@ -41,8 +51,8 @@ export default function EditLedger() {
   }, [e]);
 
   const pickDate = (which: 'start' | 'end') => {
-    const cur = which === 'start' ? start : (end ?? Date.now());
-    DateTimePickerAndroid.open({ value: new Date(cur), mode: 'date', onChange: (_ev, d) => { if (d) which === 'start' ? setStart(d.getTime()) : setEnd(d.getTime()); } });
+    if (which === 'start') picker.open({ value: start, mode: 'date', title: 'Start Date', onPick: (d) => setStart(d.getTime()) });
+    else picker.open({ value: end ?? Date.now(), mode: 'date', title: 'End Date', onPick: (d) => setEnd(d.getTime()), onClear: () => setEnd(null) });
   };
 
   const onSave = async () => {
@@ -57,16 +67,24 @@ export default function EditLedger() {
     // positive — NaN (a half-typed "1,2") and negatives are still refused.
     // app/finance/emi.tsx has used this exact shape since 2026-09-17.
     if (!Number.isFinite(R) || R < 0) return Alert.alert('Rate', 'Enter an interest rate of 0 or more.');
+    if (end != null && startOfDay(end) < startOfDay(start)) return Alert.alert('End date', 'The end date cannot be before the start date.');
     try {
       await updateLedgerDetails(e.id, {
         name: name.trim(), mobile: mobile.trim() || null, interest_type: itype, principal: P,
         rate: R, rate_mode: rateMode, period, start_date: start, end_date: end, notes: notes.trim() || null,
       });
       router.back();
-    } catch (err: any) { Alert.alert('Could not save', err?.message ?? 'Try again'); }
+    } catch (err) { Alert.alert('Could not save', friendlyError(err, 'Could not save your changes. Please try again.')); }
   };
 
-  if (!e) return <View style={s.screen}><FinHeader title="Edit Ledger" /></View>;
+  if (!e) return (
+    <View style={s.screen}>
+      <FinHeader title="Edit Ledger" />
+      {status === 'loading' ? <LoadingState label="Loading this ledger" />
+        : status === 'error' ? <ErrorState title="Could not load this ledger" sub="It could not be read. Nothing has been lost." onRetry={load} />
+        : <EmptyState icon="document-outline" title="Ledger not found" sub="It may have been deleted." />}
+    </View>
+  );
 
   return (
     <View style={s.screen}>
@@ -99,6 +117,7 @@ export default function EditLedger() {
           <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardSafe>
+      {picker.element}
     </View>
   );
 }

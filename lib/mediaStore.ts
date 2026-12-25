@@ -31,7 +31,7 @@ import * as RNFS from '@dr.pogodin/react-native-fs';
 import { attachmentUrl } from './chatService';
 import { getAccessToken } from './api';
 import { getMediaKey } from './mediaKeyStore';
-import { getDecryptedAttachmentUri } from './mediaAttachments';
+import { downloadRefused, getDecryptedAttachmentUri } from './mediaAttachments';
 import { MEDIA_ROOT, THUMB_ROOT, APP_CACHE, ATTACHMENT_ROOT, ensureDir as ensureDirRoot } from './storageRoots';
 
 export type MediaKind = 'image' | 'video' | 'audio' | 'voice' | 'file';
@@ -237,10 +237,27 @@ export async function getMedia(attachmentId: string, opts: MediaOpts & { cacheOn
   // Cache-only probe (for the auto-download gate): don't hit the network.
   if (opts.cacheOnly) return '';
 
+  // One download per file: the bubble and the viewer can ask for it at the same
+  // time, and two writers on one `.part` leave a half file under the final name.
+  let job = downloads.get(path);
+  if (!job) {
+    job = download(attachmentId, folder, path, opts).finally(() => { downloads.delete(path); });
+    downloads.set(path, job);
+  }
+  return job;
+}
+
+const downloads = new Map<string, Promise<string>>();
+
+async function download(
+  attachmentId: string, folder: string, path: string,
+  opts: MediaOpts & { onProgress?: (pct: number) => void },
+): Promise<string> {
   // Ensure the folder tree exists, then download into it.
   await ensureTree(opts, folder);
 
   const token = await getAccessToken();
+  const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
   // Download to `.part`, then move. The existence check above accepts any file
   // at `path`, so writing there directly meant an interrupted transfer left a
   // TRUNCATED file that every later call returned as if it were finished — a
@@ -252,7 +269,7 @@ export async function getMedia(attachmentId: string, opts: MediaOpts & { cacheOn
     const res = await RNFS.downloadFile({
       fromUrl: attachmentUrl(attachmentId),
       toFile: part,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      headers,
       progressInterval: 150,
       progress: opts.onProgress
         ? (p: any) => { if (p.contentLength > 0) opts.onProgress!(Math.min(1, p.bytesWritten / p.contentLength)); }
@@ -260,7 +277,7 @@ export async function getMedia(attachmentId: string, opts: MediaOpts & { cacheOn
     }).promise;
 
     if (res.statusCode && res.statusCode >= 400) {
-      throw new Error(`attachment ${attachmentId} download failed (${res.statusCode})`);
+      throw await downloadRefused(attachmentId, res.statusCode, headers);
     }
     await RNFS.moveFile(part, path);
     return `file://${path}`;

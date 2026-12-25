@@ -15,6 +15,7 @@
 
 import { useMemo, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { SCREEN_BOTTOM } from '../../constants/layout';
 import { AUTH_FIELDS, type FieldColors } from '../../constants/authTheme';
 import { useTheme } from '../../lib/theme';
 
@@ -91,7 +92,7 @@ export function PhoneField({
 
       <Modal visible={pick} transparent animationType="fade" onRequestClose={() => setPick(false)}>
         <Pressable style={s.backdrop} onPress={() => setPick(false)}>
-          <View style={s.sheet}>
+          <View style={[s.sheet, { paddingBottom: 16 + SCREEN_BOTTOM }]}>
             <Text style={s.sheetTitle}>Select country</Text>
             <ScrollView>
               {COUNTRIES.map(item => (

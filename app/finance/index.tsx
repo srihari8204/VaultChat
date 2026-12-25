@@ -6,8 +6,8 @@
 // both of which are device assumptions. See the 320 / 390 / 744 artboards in
 // Figma N5Y6KcMUPA3LgtWjfHPctz.
 //
-// The data path below is unchanged: same queries, same paise-exact
-// accumulation via sumRupees, same totals.
+// The totals come from components/finance/calc, the same maths as the ledger and
+// the reports, accumulated in paise.
 
 import React, { useCallback, useState } from 'react';
 import { useFinanceTheme } from '../../components/finance/useFinanceTheme';
@@ -25,17 +25,14 @@ import { inrShort } from '../../utils/financeFormat';
 import { listLedger } from '../../db/ledger';
 import { listGroups } from '../../db/chitti';
 import { listReminders } from '../../db/reminders';
-import { round2 } from '../../utils/interest';
-import { sumRupees } from '../../utils/money';
-import { periodRateToAnnualPct } from '../../utils/finance';
+import { occursOn, summarize } from '../../components/finance/calc';
+import { LoadError } from '../../components/ui/LoadError';
 
 interface Totals {
   lent: number; borrowed: number; earned: number; pending: number;
   active: number; overdue: number; today: number; chitti: number;
 }
 const ZERO: Totals = { lent: 0, borrowed: 0, earned: 0, pending: 0, active: 0, overdue: 0, today: 0, chitti: 0 };
-
-const startOfDay = (ms: number) => { const d = new Date(ms); d.setHours(0, 0, 0, 0); return d.getTime(); };
 
 export default function FinanceDashboard() {
   const { scheme } = useTheme();
@@ -45,6 +42,7 @@ export default function FinanceDashboard() {
   const me = useMe();
   const insets = useSafeAreaInsets();
   const [t, setT] = useState<Totals>(ZERO);
+  const [failed, setFailed] = useState(false);
 
   const reload = useCallback(() => {
     if (!me) return;
@@ -52,30 +50,21 @@ export default function FinanceDashboard() {
       const [ledgers, groups, reminders] = await Promise.all([
         listLedger(me.id), listGroups(me.id), listReminders(me.id),
       ]);
-      const acc = { ...ZERO };
-      const todayStart = startOfDay(Date.now());
-      const todayEnd = todayStart + 86400000;
-      for (const l of ledgers) {
-        const annual = periodRateToAnnualPct(l.rate, l.rate_mode, l.period);
-        const years = l.end_date ? Math.max(0, (l.end_date - l.start_date) / 31536000000) : 1;
-        const interest = round2((l.principal * annual * years) / 100);
-        // Accumulate in paise: `acc.lent += l.principal` over many rows drifts,
-        // and these are the headline numbers on the dashboard.
-        if (l.direction === 'lend') {
-          acc.lent = sumRupees([acc.lent, l.principal]);
-          if (l.status === 'completed') acc.earned = sumRupees([acc.earned, interest]);
-          else acc.pending = sumRupees([acc.pending, interest]);
-        } else { acc.borrowed = sumRupees([acc.borrowed, l.principal]); }
-        if (l.status === 'running') acc.active += 1;
-        if (l.status === 'overdue') acc.overdue += 1;
-      }
-      acc.chitti = groups.filter(g => g.status === 'active').length;
-      acc.today = reminders.filter(r => r.status === 'active' && r.next_at >= todayStart && r.next_at < todayEnd).length;
-      setT(acc);
-    })();
+      const now = Date.now();
+      const { lent, borrowed, earned, pending, active, overdue } = summarize(ledgers, [], -Infinity, Infinity, now);
+      setT({
+        lent, borrowed, earned, pending, active, overdue,
+        chitti: groups.filter(g => g.status === 'active').length,
+        today: reminders.filter(r => r.status === 'active' && occursOn(r.freq, r.next_at, now)).length,
+      });
+      setFailed(false);
+    })().catch(() => setFailed(true));
   }, [me]);
 
   useFocusEffect(reload);
+
+  // Figures that could not be read are not zero.
+  const fig = (v: string) => (failed ? '—' : v);
 
   const go = (path: string) => router.push(path as any);
 
@@ -118,36 +107,38 @@ export default function FinanceDashboard() {
 
           {/* Overview hero */}
           <HeroCard>
-            <Text style={s.heroLabel}>TOTAL OVERVIEW · THIS MONTH</Text>
+            <Text style={s.heroLabel}>TOTAL OVERVIEW · ALL TIME</Text>
             <View style={{ marginTop: 12 }}>
               <HeroSplit>
                 <View>
                   <Text style={s.heroKey}>Total Lent</Text>
                   <Text style={s.heroVal} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
-                    {inrShort(t.lent)}
+                    {fig(inrShort(t.lent))}
                   </Text>
                 </View>
                 <View>
                   <Text style={s.heroKey}>Total Borrowed</Text>
                   <Text style={s.heroVal} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>
-                    {inrShort(t.borrowed)}
+                    {fig(inrShort(t.borrowed))}
                   </Text>
                 </View>
               </HeroSplit>
             </View>
             <View style={s.heroFoot}>
-              <Text style={s.heroFootTxt} numberOfLines={1}>Interest earned {inrShort(t.earned)}</Text>
-              <Text style={s.heroFootTxt} numberOfLines={1}>Pending {inrShort(t.pending)}</Text>
+              <Text style={s.heroFootTxt} numberOfLines={1}>Interest earned {fig(inrShort(t.earned))}</Text>
+              <Text style={s.heroFootTxt} numberOfLines={1}>Pending {fig(inrShort(t.pending))}</Text>
             </View>
           </HeroCard>
+
+          {failed && <LoadError compact fallback="Your figures could not be read. Nothing has been lost." onRetry={reload} style={{ marginTop: 12 }} />}
 
           {/* Health tiles */}
           <View style={{ marginTop: 16 }}>
             <TileGrid>
-              <StatTile value={String(t.active)} label="Active loans" tone="good" />
-              <StatTile value={String(t.overdue)} label="Overdue" tone="bad" />
-              <StatTile value={String(t.today)} label="Today's dues" tone="warn" />
-              <StatTile value={String(t.chitti)} label="Lucky Draw groups" tone="brand" />
+              <StatTile value={fig(String(t.active))} label="Active loans" tone="good" />
+              <StatTile value={fig(String(t.overdue))} label="Overdue" tone="bad" />
+              <StatTile value={fig(String(t.today))} label="Today's dues" tone="warn" />
+              <StatTile value={fig(String(t.chitti))} label="Lucky Draw groups" tone="brand" />
             </TileGrid>
           </View>
 

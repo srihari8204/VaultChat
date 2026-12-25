@@ -31,6 +31,7 @@ import {
   type SessionRow,
 } from '../lib/chatService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 
 const CACHE_KEY = 'sessions';
 
@@ -46,20 +47,18 @@ export default function LoginHistoryScreen() {
   const [rows,       setRows]       = useState<SessionRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error,      setError]      = useState<string | null>(null);
+  const [loadError,  setLoadError]  = useState<unknown>(null);
 
   const fetchAll = useCallback(async () => {
     try {
       const list = await listSessions();
       setRows(list);
-      setError(null);
+      setLoadError(null);
       writeCache(CACHE_KEY, list);
-    } catch (e: any) {
-      // Keep cached rows if we have them; only surface the error on a cold load.
-      setRows(prev => {
-        if (prev.length === 0) setError(e?.message ?? 'Failed to load sessions');
-        return prev;
-      });
+    } catch (e) {
+      // Keep the rows already on screen (cached or from the last load), but say
+      // so: this list is how someone checks for a device that is not theirs.
+      setLoadError(e ?? true);
     }
   }, []);
 
@@ -88,7 +87,11 @@ export default function LoginHistoryScreen() {
         { text: 'Sign out', style: 'destructive', onPress: async () => {
             try {
               await revokeSession(row.id);
-              setRows(prev => prev.filter(r => r.id !== row.id));
+              setRows(prev => {
+                const next = prev.filter(r => r.id !== row.id);
+                writeCache(CACHE_KEY, next);   // or the signed-out device is back on the next (offline) open
+                return next;
+              });
             } catch (e: any) {
               Alert.alert('Could not revoke', e?.message ?? 'Try again');
             }
@@ -128,6 +131,9 @@ export default function LoginHistoryScreen() {
   }
 
   const others = rows.filter(r => !r.isCurrent);
+  // The server flags no row when it cannot tell which one is this device. Every
+  // row would then offer "Sign out" — including this one. Offer none until it can.
+  const hasCurrent = rows.some(r => r.isCurrent);
 
   return (
     <View style={S.screen}>
@@ -139,8 +145,14 @@ export default function LoginHistoryScreen() {
         <Text style={S.title}>Active devices</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {loadError != null && rows.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your devices." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
+      {/* No rows and a failed load: "0 signed-in devices" would be a false statement. */}
+      {loadError != null && rows.length === 0 ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your signed-in devices." onRetry={onRefresh} retrying={refreshing} />
+      ) : (
       <FlatList
         data={rows}
         keyExtractor={(r) => r.id}
@@ -149,7 +161,9 @@ export default function LoginHistoryScreen() {
         ListHeaderComponent={
           <View style={S.intro}>
             <Text style={S.introTxt}>
-              {rows.length} signed-in device{rows.length === 1 ? '' : 's'}. Tap any other device to sign it out remotely.
+              {rows.length} signed-in device{rows.length === 1 ? '' : 's'}. {hasCurrent || rows.length === 0
+                ? 'Tap any other device to sign it out remotely.'
+                : "This device couldn't be picked out of the list, so signing out from here is off for now. Pull down to refresh."}
             </Text>
           </View>
         }
@@ -158,10 +172,10 @@ export default function LoginHistoryScreen() {
             style={[S.row, r.isCurrent && S.rowCurrent]}
             onPress={() => onRevoke(r)}
             activeOpacity={r.isCurrent ? 1 : 0.7}
-            disabled={r.isCurrent}
+            disabled={r.isCurrent || !hasCurrent}
             accessibilityRole="button"
             accessibilityLabel={r.isCurrent ? `${describeDevice(r.userAgent)}, this device` : `Sign out ${describeDevice(r.userAgent)}`}
-            accessibilityState={{ disabled: r.isCurrent }}
+            accessibilityState={{ disabled: r.isCurrent || !hasCurrent }}
           >
             <View style={{ flex: 1 }}>
               <View style={S.rowTop}>
@@ -173,17 +187,18 @@ export default function LoginHistoryScreen() {
               </Text>
               <Text style={S.rowSubSmall}>Signed in {formatRelative(r.createdAt)} · expires {formatRelative(r.expiresAt)}</Text>
             </View>
-            {!r.isCurrent && <Text style={S.revokeTxt}>Sign out</Text>}
+            {!r.isCurrent && hasCurrent && <Text style={S.revokeTxt}>Sign out</Text>}
           </TouchableOpacity>
         )}
         ListFooterComponent={
-          others.length > 0 ? (
+          hasCurrent && others.length > 0 ? (
             <TouchableOpacity accessibilityRole="button" style={S.revokeAllBtn} onPress={onRevokeAllOthers} activeOpacity={0.85}>
               <Text style={S.revokeAllTxt}>Sign out all other devices ({others.length})</Text>
             </TouchableOpacity>
           ) : null
         }
       />
+      )}
     </View>
   );
 }
@@ -228,8 +243,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backBtn:       { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   backTxt:       { color: c.text, fontSize: 26, fontWeight: '600' },
   title:         { color: c.text, fontSize: 22, fontWeight: '800' },
-
-  errorTxt:      { color: c.danger, paddingHorizontal: 16, paddingVertical: 8, fontSize: 12 },
 
   intro:         { marginHorizontal: 16, marginTop: 12, marginBottom: 8, padding: 14, borderRadius: 16, backgroundColor: c.glass, borderWidth: StyleSheet.hairlineWidth, borderColor: c.glassStroke },
   introTxt:      { color: c.textDim, fontSize: 12, lineHeight: 16 },

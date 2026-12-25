@@ -82,22 +82,22 @@ export default function PermissionsScreen() {
   const requestAll = async () => {
     setLoading(true);
     const r: Record<string,boolean> = {};
-    try {
-      r.camera   = (await Camera.requestCameraPermissionsAsync()).granted;
-      r.mic      = (await Camera.requestMicrophonePermissionsAsync()).granted;
-      r.contacts = Platform.OS === 'web' ? true : (await Contacts.requestPermissionsAsync()).granted;
-      r.location = (await Location.requestForegroundPermissionsAsync()).granted;
-      // Background location MUST follow a granted foreground grant — both
-      // platforms reject the always-on prompt otherwise. Family Space only keeps
-      // sharing while the app is closed if this one lands.
-      if (r.location) {
-        try { r.background = (await Location.requestBackgroundPermissionsAsync()).granted; } catch { r.background = false; }
-      }
-      // Motion is an iOS-only prompt; Android resolves granted with no dialog.
-      try { r.motion = (await Pedometer.requestPermissionsAsync()).granted; } catch { r.motion = false; }
-      r.notifs   = (await Notifications.requestPermissionsAsync()).granted;
-      setGranted(r);
-    } catch {}
+    // Each on its own: one request that throws must not skip all the ones after it.
+    const ask = async (request: () => Promise<{ granted: boolean }>) => {
+      try { return (await request()).granted; } catch { return false; }
+    };
+    r.camera   = await ask(Camera.requestCameraPermissionsAsync);
+    r.mic      = await ask(Camera.requestMicrophonePermissionsAsync);
+    r.contacts = Platform.OS === 'web' ? true : await ask(Contacts.requestPermissionsAsync);
+    r.location = await ask(Location.requestForegroundPermissionsAsync);
+    // Background location MUST follow a granted foreground grant — both
+    // platforms reject the always-on prompt otherwise. Family Space only keeps
+    // sharing while the app is closed if this one lands.
+    if (r.location) r.background = await ask(Location.requestBackgroundPermissionsAsync);
+    // Motion is an iOS-only prompt; Android resolves granted with no dialog.
+    r.motion = await ask(() => Pedometer.requestPermissionsAsync());
+    r.notifs = await ask(() => Notifications.requestPermissionsAsync());
+    setGranted(r);
     const fsi = await canUseFullScreenIntent().catch(() => true);
     setFsiOk(fsi);
     setAsked(true);

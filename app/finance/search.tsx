@@ -7,8 +7,9 @@ import { View, Text, ScrollView, StyleSheet, TextInput, TouchableOpacity } from 
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { financeStatusColors, TABULAR, type FinancePalette } from '../../constants/financeTheme';
-import { FinHeader, Pill, EmptyState } from '../../components/finance/ui';
+import { FinHeader, Pill, EmptyState, ErrorState } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
+import { ledgerStatus } from '../../components/finance/calc';
 import { formatINR, inrShort, num } from '../../utils/financeFormat';
 import { listLedger, type LedgerEntry } from '../../db/ledger';
 import { listGroups, type ChittiGroup } from '../../db/chitti';
@@ -22,11 +23,13 @@ export default function FinanceSearch() {
   const [q, setQ] = useState('');
   const [ledgers, setLedgers] = useState<LedgerEntry[]>([]);
   const [groups, setGroups] = useState<ChittiGroup[]>([]);
+  const [failed, setFailed] = useState(false);
 
   const reload = useCallback(() => {
     if (!me) return;
-    listLedger(me.id).then(setLedgers).catch(() => {});
-    listGroups(me.id).then(setGroups).catch(() => {});
+    Promise.all([listLedger(me.id), listGroups(me.id)])
+      .then(([l, g]) => { setLedgers(l); setGroups(g); setFailed(false); })
+      .catch(() => setFailed(true));
   }, [me]);
   useFocusEffect(reload);
 
@@ -39,12 +42,14 @@ export default function FinanceSearch() {
   const amount = num(q.replace(/[₹\s]/g, ''));
   const hasAmount = Number.isFinite(amount) && amount > 0;
 
+  // A typed number is an exact amount, never "at least this much": looking for
+  // 500, or for part of a phone number, listed every bigger loan in the book.
   const matchedLedgers = useMemo(() => {
     if (!query) return [];
     return ledgers.filter(l =>
       l.name.toLowerCase().includes(query) ||
       (l.mobile ?? '').toLowerCase().includes(query) ||
-      (hasAmount && (Math.abs(l.principal - amount) < 1 || l.principal >= amount)),
+      (hasAmount && Math.abs(l.principal - amount) < 1),
     ).slice(0, 40);
   }, [ledgers, query, amount, hasAmount]);
 
@@ -53,11 +58,11 @@ export default function FinanceSearch() {
     return groups.filter(g =>
       g.name.toLowerCase().includes(query) ||
       (g.foreman ?? '').toLowerCase().includes(query) ||
-      (hasAmount && g.chit_value >= amount),
+      (hasAmount && Math.abs(g.chit_value - amount) < 1),
     ).slice(0, 20);
   }, [groups, query, amount, hasAmount]);
 
-  const empty = query.length > 0 && matchedLedgers.length === 0 && matchedGroups.length === 0;
+  const empty = !failed && query.length > 0 && matchedLedgers.length === 0 && matchedGroups.length === 0;
 
   return (
     <View style={s.screen}>
@@ -72,12 +77,13 @@ export default function FinanceSearch() {
       </View>
 
       <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-        {query.length === 0 && <EmptyState icon="search-outline" title="Search your finances" sub="Find ledgers and Lucky Draw groups by name, mobile number or amount." />}
+        {failed && <ErrorState title="Could not load your finance data" sub="It could not be read. Nothing has been lost." onRetry={reload} />}
+        {!failed && query.length === 0 && <EmptyState icon="search-outline" title="Search your finances" sub="Find ledgers and Lucky Draw groups by name, mobile number or amount." />}
         {empty && <EmptyState icon="sad-outline" title="No matches" sub={`Nothing found for “${q}”.`} />}
 
         {matchedLedgers.length > 0 && <Text style={s.section}>Ledgers · {matchedLedgers.length}</Text>}
         {matchedLedgers.map(e => {
-          const sc = STATUS_COLORS[e.status];
+          const sc = STATUS_COLORS[ledgerStatus(e)];
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}
               onPress={() => router.push({ pathname: '/finance/ledger/[id]', params: { id: e.id } })}>

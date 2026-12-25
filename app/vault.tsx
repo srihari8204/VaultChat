@@ -1,24 +1,27 @@
 import { AppText as Text } from '../components/ui/Text';
 import { AuroraBackground } from '../components/ui';
 // app/vault.tsx
-// Real 8-PIN gated secure storage
+// PIN-gated secure storage
 // AES-256-GCM encrypted files via d2deService
 // Tabs: Documents / Photos / Voice / Videos
 // Upload files — stored encrypted in app's secure directory
-// 30-day auto backup — email option
-// PIN stored in hardware-backed SecureStore
+// Export of the file LIST only (share sheet) — the files are not backed up
+// The Vault has its own PIN: services/security/vaultPin
 
 import { BRAND_ACCENT } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View, TouchableOpacity, StyleSheet,
   FlatList, Alert, Vibration, ActivityIndicator,
-  Modal, TextInput,
+  Modal,
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import * as SecureStore from 'expo-secure-store';
-import * as pinStore from '../services/security/pinStore';
+import {
+  NEW_PIN_LENGTH, VAULT_MANIFEST_KEY as MANIFEST_KEY,
+  clearVaultPin, createVaultPin, tryVaultPin, vaultPinState,
+} from '../services/security/vaultPin';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -28,6 +31,8 @@ import type { Palette } from '../constants/theme';
 import { useColors, useTheme } from '../lib/theme';
 import { HEADER_TOP } from '../constants/layout';
 import { permissionDenied } from '../lib/permissionDenied';
+import { friendlyError } from '../lib/friendlyError';
+import { LoadError } from '../components/ui/LoadError';
 
 // ─────────────────────────────────────────────────────────────────
 // Types
@@ -57,7 +62,13 @@ const TAB_CONFIG: Record<VaultTab, { icon: string; color: string; accept: string
 };
 
 const VAULT_DIR = (FileSystem as any).documentDirectory + 'vault/';
-const MANIFEST_KEY = 'vault_manifest'; // SecureStore key for file list
+// Readable copies handed to the share sheet. Emptied every time the Vault is
+// opened or left; they used to be written into the cache root and stay there.
+const OPEN_DIR = (FileSystem as any).cacheDirectory + 'vault_open/';
+
+// Where a file's ciphertext lives now. The path saved in the list is absolute,
+// and iOS moves the app's folder on every update.
+const encPathOf = (f: VaultFile) => VAULT_DIR + f.id + '.enc';
 
 function formatSize(bytes: number): string {
   if (bytes < 1024)       return `${bytes} B`;
@@ -75,36 +86,100 @@ function formatDate(ms: number): string {
 // PIN Entry Component
 // ─────────────────────────────────────────────────────────────────
 
-function PinGate({ onUnlock }: { onUnlock: (pin: string) => void }) {
+function PinGate({ onUnlock, onBack }: { onUnlock: (pin: string) => void; onBack: () => void }) {
   const c = useColors();
   const { scheme } = useTheme();
   const pinStyles = useMemo(() => makePinStyles(c, scheme === 'light'), [c, scheme]);
   const [pin,   setPin]   = useState<string[]>([]);
   const [error, setError] = useState('');
   const [shake, setShake] = useState(false);
+  // null while the keystore is being read.
+  const [gate,  setGate]  = useState<Awaited<ReturnType<typeof vaultPinState>> | null>(null);
+  const [first, setFirst] = useState<string | null>(null);   // new PIN awaiting its confirmation
+  const checking = useRef(false);
+
+  const loadGate = () => {
+    vaultPinState()
+      .then(g => { setGate(g); setError(''); })
+      .catch(() => setError('Could not read your Vault PIN. Close the Vault and try again.'));
+  };
+  useEffect(loadGate, []);
+
+  const length = gate?.length ?? NEW_PIN_LENGTH;
+
+  const reject = (message: string) => {
+    Vibration.vibrate([0, 100, 100, 100]);
+    setError(message);
+    setShake(true);
+    setTimeout(() => setShake(false), 400);
+    setPin([]);
+  };
+
+  const submit = async (code: string) => {
+    if (gate?.mode !== 'create') {
+      const refused = await tryVaultPin(code);
+      if (refused) reject(refused); else onUnlock(code);
+      return;
+    }
+    // No PIN yet: enter one, then enter it again.
+    if (first === null) {
+      setFirst(code);
+      setPin([]);
+      setError('');
+    } else if (code !== first) {
+      setFirst(null);
+      reject('PINs do not match. Start again.');
+    } else {
+      await createVaultPin(code);
+      onUnlock(code);
+    }
+  };
 
   const handleKey = async (key: string) => {
+    if (!gate || checking.current) return;
     if (key === 'back') {
       setPin(p => p.slice(0, -1));
       setError('');
       return;
     }
+    if (pin.length >= length) return;
     const next = [...pin, key];
     setPin(next);
+    if (next.length < length) return;
+    checking.current = true;
+    try {
+      await submit(next.join(''));
+    } catch {
+      setFirst(null);
+      reject('Something went wrong. Try again.');
+    } finally { checking.current = false; }
+  };
 
-    if (next.length === 8) {
-      // pinStore verifies against the scrypt record (and migrates a legacy value
-      // on first success) — the PIN is no longer readable to compare against.
-      if (await pinStore.verifyPin(next.join(''))) {
-        onUnlock(next.join(''));
-      } else {
-        Vibration.vibrate([0, 100, 100, 100]);
-        setError('Incorrect PIN. Try again.');
-        setShake(true);
-        setTimeout(() => setShake(false), 400);
-        setPin([]);
-      }
-    }
+  // The files are encrypted with the PIN, so a forgotten PIN cannot be reset —
+  // only the Vault can.
+  const forgot = () => {
+    Alert.alert(
+      'Erase the Vault?',
+      'Vault files are encrypted with your PIN and cannot be opened without it. Erasing deletes every file in the Vault from this phone and lets you choose a new PIN. This cannot be undone.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Erase Vault', style: 'destructive',
+          onPress: async () => {
+            try {
+              await FileSystem.deleteAsync(VAULT_DIR, { idempotent: true });
+              await SecureStore.deleteItemAsync(MANIFEST_KEY);
+              await SecureStore.deleteItemAsync('vault_last_backup');
+              await clearVaultPin();
+              setFirst(null); setPin([]);
+              loadGate();
+            } catch {
+              setError('Could not erase the Vault. Try again.');
+            }
+          },
+        },
+      ],
+    );
   };
 
   const KEYS = [
@@ -117,13 +192,27 @@ function PinGate({ onUnlock }: { onUnlock: (pin: string) => void }) {
   return (
     <View style={pinStyles.container}>
       <AuroraBackground />
+      <TouchableOpacity
+        style={pinStyles.back}
+        onPress={onBack}
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel="Back"
+      >
+        <Ionicons name="arrow-back" size={26} color={c.primary} />
+      </TouchableOpacity>
       <Text style={pinStyles.lockIcon}>🔒</Text>
       <Text style={pinStyles.title}>Vault</Text>
-      <Text style={pinStyles.sub}>Enter 8-digit PIN to access</Text>
+      <Text style={pinStyles.sub}>
+        {!gate ? ' '
+          : gate.mode !== 'create' ? `Enter your ${length}-digit PIN to access`
+          : first !== null ? 'Enter the same PIN again to confirm'
+          : `Create a ${length}-digit Vault PIN. Your files are encrypted with it, so they cannot be recovered if you forget it.`}
+      </Text>
 
       {/* PIN dots */}
       <View style={[pinStyles.dotsRow, shake && pinStyles.shake]}>
-        {Array(8).fill(0).map((_, i) => (
+        {Array(length).fill(0).map((_, i) => (
           <View
             key={i}
             style={[
@@ -156,6 +245,12 @@ function PinGate({ onUnlock }: { onUnlock: (pin: string) => void }) {
         </View>
       ))}
 
+      {gate && gate.mode !== 'create' ? (
+        <TouchableOpacity style={pinStyles.forgot} onPress={forgot} accessibilityRole="button">
+          <Text style={pinStyles.forgotText}>Forgot PIN?</Text>
+        </TouchableOpacity>
+      ) : null}
+
       <Text style={pinStyles.note}>
         🔐 Files are AES-256-GCM encrypted
       </Text>
@@ -176,40 +271,59 @@ export default function VaultScreen() {
   const [vaultPin,    setVaultPin]    = useState('');
   const [activeTab,   setActiveTab]   = useState<VaultTab>('Documents');
   const [files,       setFiles]       = useState<VaultFile[]>([]);
+  // Nothing may be added while the list could not be read: it would be written
+  // back with only the new file in it, and every earlier file would be lost.
+  const [listState,   setListState]   = useState<'loading' | 'ready' | 'failed'>('loading');
   const [loading,     setLoading]     = useState(false);
   const [showBackup,  setShowBackup]  = useState(false);
   const [lastBackup,  setLastBackup]  = useState<string | null>(null);
+  const filesRef = useRef<VaultFile[]>([]);
+  const working  = useRef(false);
+
+  // No readable copy outlives the visit: clear them on the way in and out.
+  useEffect(() => {
+    const sweep = () => { FileSystem.deleteAsync(OPEN_DIR, { idempotent: true }).catch(() => {}); };
+    sweep();
+    return sweep;
+  }, []);
 
   // ── Load manifest on unlock ───────────────────────────────────
   useEffect(() => {
     if (unlocked) {
-      ensureVaultDir();
       loadManifest();
       loadLastBackupDate();
     }
   }, [unlocked]);
 
-  const ensureVaultDir = async () => {
-    const info = await FileSystem.getInfoAsync(VAULT_DIR);
+  const ensureDir = async (dir: string) => {
+    const info = await FileSystem.getInfoAsync(dir);
     if (!info.exists) {
-      await FileSystem.makeDirectoryAsync(VAULT_DIR, { intermediates: true });
+      await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
     }
   };
 
   const loadManifest = async () => {
+    setListState('loading');
     try {
       const raw = await SecureStore.getItemAsync(MANIFEST_KEY);
-      if (raw) setFiles(JSON.parse(raw));
-    } catch {}
+      const list = raw ? JSON.parse(raw) : [];
+      if (!Array.isArray(list)) throw new Error('bad manifest');
+      filesRef.current = list;
+      setFiles(list);
+      setListState('ready');
+    } catch {
+      setListState('failed');
+    }
   };
 
   const saveManifest = async (updated: VaultFile[]) => {
     await SecureStore.setItemAsync(MANIFEST_KEY, JSON.stringify(updated));
+    filesRef.current = updated;
     setFiles(updated);
   };
 
   const loadLastBackupDate = async () => {
-    const d = await SecureStore.getItemAsync('vault_last_backup');
+    const d = await SecureStore.getItemAsync('vault_last_backup').catch(() => null);
     if (d) setLastBackup(d);
   };
 
@@ -222,6 +336,7 @@ export default function VaultScreen() {
     type:     VaultTab,
   ): Promise<void> => {
     setLoading(true);
+    let encPath = '';
     try {
       // 1. Read file as base64
       const base64 = await FileSystem.readAsStringAsync(uri, {
@@ -233,7 +348,8 @@ export default function VaultScreen() {
 
       // 3. Save encrypted payload to disk
       const fileId  = `vault_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const encPath = VAULT_DIR + fileId + '.enc';
+      await ensureDir(VAULT_DIR);
+      encPath = VAULT_DIR + fileId + '.enc';
 
       await FileSystem.writeAsStringAsync(
         encPath,
@@ -246,12 +362,13 @@ export default function VaultScreen() {
         id: fileId, name, size, type,
         encPath, addedAt: Date.now(), mimeType,
       };
-      const updated = [...files, newFile];
-      await saveManifest(updated);
+      await saveManifest([...filesRef.current, newFile]);
 
       Alert.alert('Added to Vault', `${name} encrypted and stored.`);
     } catch (e: any) {
-      Alert.alert('Error', e.message || 'Failed to encrypt file');
+      // Not listed, so it could never be opened or deleted: don't leave it behind.
+      if (encPath) FileSystem.deleteAsync(encPath, { idempotent: true }).catch(() => {});
+      Alert.alert('Error', friendlyError(e, 'Could not encrypt that file.'));
     } finally {
       setLoading(false);
     }
@@ -259,6 +376,24 @@ export default function VaultScreen() {
 
   // ── Add file handlers per tab ─────────────────────────────────
   const handleAdd = async () => {
+    if (listState !== 'ready' || working.current) return;
+    working.current = true;
+    try {
+      await pickAndSave();
+    } catch (e: any) {
+      Alert.alert('Error', friendlyError(e, 'Could not open the file picker.'));
+    } finally {
+      working.current = false;
+    }
+  };
+
+  // The picker leaves its own, unencrypted copy of the chosen file in the cache.
+  const dropPickerCopy = (uri: string) => {
+    const cache = (FileSystem as any).cacheDirectory as string | null;
+    if (cache && uri.startsWith(cache)) FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => {});
+  };
+
+  const pickAndSave = async () => {
     if (activeTab === 'Photos') {
       const { status, canAskAgain } = await ImagePicker.requestMediaLibraryPermissionsAsync();
       if (status !== 'granted') {
@@ -273,8 +408,9 @@ export default function VaultScreen() {
         const asset = result.assets[0];
         const name  = asset.fileName || `photo_${Date.now()}.jpg`;
         await encryptAndSave(
-          asset.uri, name, asset.fileSize || 0, 'image/jpeg', 'Photos'
+          asset.uri, name, asset.fileSize || 0, asset.mimeType || 'image/jpeg', 'Photos'
         );
+        dropPickerCopy(asset.uri);
       }
     } else if (activeTab === 'Videos') {
       const { status , canAskAgain } = await ImagePicker.requestMediaLibraryPermissionsAsync();
@@ -289,8 +425,9 @@ export default function VaultScreen() {
         const asset = result.assets[0];
         const name  = asset.fileName || `video_${Date.now()}.mp4`;
         await encryptAndSave(
-          asset.uri, name, asset.fileSize || 0, 'video/mp4', 'Videos'
+          asset.uri, name, asset.fileSize || 0, asset.mimeType || 'video/mp4', 'Videos'
         );
+        dropPickerCopy(asset.uri);
       }
     } else {
       // Documents and Voice — use document picker
@@ -307,16 +444,19 @@ export default function VaultScreen() {
           asset.mimeType || 'application/octet-stream',
           activeTab,
         );
+        dropPickerCopy(asset.uri);
       }
     }
   };
 
   // ── Decrypt and open file ─────────────────────────────────────
   const handleOpen = async (file: VaultFile) => {
+    if (working.current) return;
+    working.current = true;
     setLoading(true);
     try {
       // 1. Read encrypted payload from disk
-      const raw = await FileSystem.readAsStringAsync(file.encPath, {
+      const raw = await FileSystem.readAsStringAsync(encPathOf(file), {
         encoding: 'utf8',
       });
       const payload = JSON.parse(raw);
@@ -324,25 +464,27 @@ export default function VaultScreen() {
       // 2. Decrypt with the PIN-derived key
       const base64 = vaultDecrypt(vaultPin, payload);
 
-      // 3. Write decrypted file to temp location
-      const tempPath = (FileSystem as any).cacheDirectory + file.name;
+      if (!(await Sharing.isAvailableAsync())) {
+        Alert.alert('Cannot open files here', 'This device has no way to open or share a file.');
+        return;
+      }
+
+      // 3. Write the readable copy where it is swept on leaving the Vault
+      await ensureDir(OPEN_DIR);
+      const tempPath = OPEN_DIR + encodeURIComponent(file.name.replace(/[\\/:*?"<>|]/g, '_') || file.id);
       await FileSystem.writeAsStringAsync(tempPath, base64, {
         encoding: 'base64',
       });
 
       // 4. Share/open with system viewer
-      const canShare = await Sharing.isAvailableAsync();
-      if (canShare) {
-        await Sharing.shareAsync(tempPath, {
-          mimeType: file.mimeType,
-          dialogTitle: file.name,
-        });
-      } else {
-        Alert.alert('Opened', `File decrypted to: ${tempPath}`);
-      }
-    } catch (e: any) {
-      Alert.alert('Error', 'Failed to decrypt file: ' + e.message);
+      await Sharing.shareAsync(tempPath, {
+        mimeType: file.mimeType,
+        dialogTitle: file.name,
+      });
+    } catch {
+      Alert.alert('Error', 'Could not decrypt this file.');
     } finally {
+      working.current = false;
       setLoading(false);
     }
   };
@@ -358,41 +500,45 @@ export default function VaultScreen() {
           text: 'Delete', style: 'destructive',
           onPress: async () => {
             try {
-              await FileSystem.deleteAsync(file.encPath, { idempotent: true });
-              const updated = files.filter(f => f.id !== file.id);
-              await saveManifest(updated);
-            } catch {}
+              await FileSystem.deleteAsync(encPathOf(file), { idempotent: true });
+              await saveManifest(filesRef.current.filter(f => f.id !== file.id));
+            } catch (e: any) {
+              Alert.alert('Error', friendlyError(e, 'Could not delete that file.'));
+            }
           },
         },
       ]
     );
   };
 
-  // ── Backup ────────────────────────────────────────────────────
-  // The Vault is local-first: there is no server backup endpoint, so a
-  // "backup" exports the encrypted manifest via the system share sheet so the
-  // user can stash it wherever they like. The files themselves stay in the
-  // app's encrypted vault directory.
+  // ── Export file list ──────────────────────────────────────────
+  // This is NOT a backup. It shares the manifest — the plain JSON list of
+  // vault files (names, sizes, dates) — through the system share sheet. The
+  // encrypted files stay in the app's vault directory and are not included,
+  // so nothing can be restored from the export. Every label says so.
   const handleBackup = async () => {
+    if (working.current) return;
+    working.current = true;
     setLoading(true);
     try {
       const now = new Date().toLocaleDateString();
       const manifestRaw = (await SecureStore.getItemAsync(MANIFEST_KEY)) || '[]';
-      const exportPath = (FileSystem as any).cacheDirectory + `vault_manifest_${Date.now()}.json`;
+      await ensureDir(OPEN_DIR);
+      const exportPath = OPEN_DIR + `vault_manifest_${Date.now()}.json`;
       await FileSystem.writeAsStringAsync(exportPath, manifestRaw, { encoding: 'utf8' });
 
+      setShowBackup(false);
+      if (!(await Sharing.isAvailableAsync())) {
+        Alert.alert('Cannot export here', 'This device has no way to share a file.');
+        return;
+      }
       await SecureStore.setItemAsync('vault_last_backup', now);
       setLastBackup(now);
-      setShowBackup(false);
-
-      if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(exportPath, { mimeType: 'application/json', dialogTitle: 'Export Vault manifest' });
-      } else {
-        Alert.alert('Saved', `Vault manifest exported to:\n${exportPath}`);
-      }
+      await Sharing.shareAsync(exportPath, { mimeType: 'application/json', dialogTitle: 'Vault file list' });
     } catch (e: any) {
-      Alert.alert('Error', e.message);
+      Alert.alert('Error', friendlyError(e, 'Could not export the file list.'));
     } finally {
+      working.current = false;
       setLoading(false);
     }
   };
@@ -404,7 +550,7 @@ export default function VaultScreen() {
   // Show PIN gate until unlocked
   // ─────────────────────────────────────────────────────────────
   if (!unlocked) {
-    return <PinGate onUnlock={(pin) => { setVaultPin(pin); setUnlocked(true); }} />;
+    return <PinGate onBack={() => router.back()} onUnlock={(pin) => { setVaultPin(pin); setUnlocked(true); }} />;
   }
 
   // ─────────────────────────────────────────────────────────────
@@ -426,6 +572,8 @@ export default function VaultScreen() {
         <TouchableOpacity hitSlop={4}
           style={styles.backupBtn}
           onPress={() => setShowBackup(true)}
+          accessibilityRole="button"
+          accessibilityLabel="Export file list"
         >
           <Text style={styles.backupBtnText}>💾</Text>
         </TouchableOpacity>
@@ -447,7 +595,7 @@ export default function VaultScreen() {
         <View style={styles.statDivider} />
         <View style={styles.statItem}>
           <Text style={styles.statNum}>{lastBackup || 'Never'}</Text>
-          <Text style={styles.statLabel}>Last Backup</Text>
+          <Text style={styles.statLabel}>List Exported</Text>
         </View>
       </View>
 
@@ -480,10 +628,12 @@ export default function VaultScreen() {
       </View>
 
       {/* File list */}
-      {loading ? (
+      {listState === 'failed' ? (
+        <LoadError fallback="Couldn't read your Vault file list." onRetry={loadManifest} />
+      ) : loading || listState === 'loading' ? (
         <View style={styles.loadingWrap}>
           <ActivityIndicator color={c.primary} size="large" />
-          <Text style={styles.loadingText}>Encrypting...</Text>
+          <Text style={styles.loadingText}>{listState === 'loading' ? 'Loading...' : 'Working...'}</Text>
         </View>
       ) : (
         <FlatList
@@ -538,9 +688,11 @@ export default function VaultScreen() {
       )}
 
       {/* Add file FAB */}
-      <TouchableOpacity accessibilityRole="button" accessibilityLabel="Add to vault" style={styles.fab} onPress={handleAdd}>
-        <Ionicons name="add" size={28} color="#FFFFFF" />
-      </TouchableOpacity>
+      {listState === 'ready' && !loading && (
+        <TouchableOpacity accessibilityRole="button" accessibilityLabel="Add to vault" style={styles.fab} onPress={handleAdd}>
+          <Ionicons name="add" size={28} color="#FFFFFF" />
+        </TouchableOpacity>
+      )}
 
       {/* Backup modal */}
       <Modal
@@ -556,11 +708,11 @@ export default function VaultScreen() {
         >
           <View style={styles.backupPanel}>
             <View style={styles.backupHandle} />
-            <Text style={styles.backupTitle}>Export Vault</Text>
+            <Text style={styles.backupTitle}>Export File List</Text>
             <Text style={styles.backupDesc}>
-              Export a manifest of your {files.length} vault files via the
-              share sheet. Files are AES-256-GCM encrypted with your Vault PIN —
-              only you can open it.
+              This exports the list of your {files.length} vault files (names,
+              sizes and dates) — not the files themselves, so nothing can be
+              restored from it. The list is not encrypted.
             </Text>
 
             <View style={styles.backupBtnRow}>
@@ -577,19 +729,19 @@ export default function VaultScreen() {
               >
                 {loading
                   ? <ActivityIndicator color="#FFFFFF" size="small" />
-                  : <Text style={styles.backupConfirmText}>Export</Text>
+                  : <Text style={styles.backupConfirmText}>Export List</Text>
                 }
               </TouchableOpacity>
             </View>
 
             {lastBackup && (
               <Text style={styles.backupLastText}>
-                Last export: {lastBackup}
+                List last exported: {lastBackup}
               </Text>
             )}
 
             <Text style={styles.backupNote}>
-              Auto-backup runs every 30 days · Local storage only
+              Vault files are kept only on this phone
             </Text>
           </View>
         </TouchableOpacity>
@@ -611,7 +763,8 @@ const makePinStyles = (c: Palette, light: boolean) => StyleSheet.create({
   },
   lockIcon:  { fontSize: 52, marginBottom: 12 },
   title:     { fontSize: 26, fontWeight: 'bold', color: c.text, marginBottom: 4 },
-  sub:       { fontSize: 13, color: c.textDim, marginBottom: 32 },
+  back:      { position: 'absolute', top: HEADER_TOP, left: 16, zIndex: 1 },
+  sub:       { fontSize: 13, color: c.textDim, marginBottom: 32, paddingHorizontal: 32, textAlign: 'center' },
   dotsRow:   { flexDirection: 'row', gap: 12, marginBottom: 10 },
   shake:     { transform: [{ translateX: 8 }] },
   dot: {
@@ -630,6 +783,8 @@ const makePinStyles = (c: Palette, light: boolean) => StyleSheet.create({
   },
   keyEmpty:  { width: 72, height: 72 },
   keyText:   { fontSize: 24, color: c.text, fontWeight: '600' },
+  forgot:     { minHeight: 44, justifyContent: 'center', paddingHorizontal: 16 },
+  forgotText: { fontSize: 13, color: c.primary, fontWeight: '600' },
   note:      { marginTop: 28, color: c.textDim, fontSize: 11 },
 });
 

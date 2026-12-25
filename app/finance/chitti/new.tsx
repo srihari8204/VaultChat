@@ -1,16 +1,17 @@
 // app/finance/chitti/new.tsx — Create a Lucky Draw group.
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
 import { KeyboardSafe } from '../../../components/ui';
 import { View, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { type FinancePalette } from '../../../constants/financeTheme';
 import { FinHeader, Label, Field, Btn, DateField, Segment } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertGroup, type ChittiStatus } from '../../../db/chitti';
+import { useDatePicker } from '../../../components/ui/DatePicker';
+import { friendlyError } from '../../../lib/friendlyError';
 
 export default function NewChitti() {
   const FIN = useFinanceTheme();
@@ -25,23 +26,28 @@ export default function NewChitti() {
   const [foreman, setForeman] = useState('');
   const [start, setStart] = useState<number>(Date.now());
   const [status, setStatus] = useState<ChittiStatus>('active');
+  const saved = useRef(false);
+  const picker = useDatePicker();
 
   const onSave = async () => {
-    if (!me) return;
+    if (!me || saved.current) return;   // saved: the screen is closing, a late tap must not add it again
     if (!name.trim()) return Alert.alert('Name', 'Enter a group name.');
     const cv = num(chitValue), inst = num(installment), mem = num(members), dur = num(duration);
     if (!(cv > 0)) return Alert.alert('Chit value', 'Enter a chit value greater than 0.');
     if (!(inst > 0)) return Alert.alert('Installment', 'Enter a monthly installment.');
-    if (!(mem > 0)) return Alert.alert('Members', 'Enter the number of members.');
-    if (!(dur > 0)) return Alert.alert('Duration', 'Enter the duration in months.');
+    // From 1, not above 0: 0.4 rounds to no members at all. The upper bounds catch
+    // a mistyped figure, which would draw one chip for every month of it.
+    if (!(mem >= 1 && mem <= 1000)) return Alert.alert('Members', 'Enter the number of members, from 1 to 1,000.');
+    if (!(dur >= 1 && dur <= 600)) return Alert.alert('Duration', 'Enter the duration in months, from 1 to 600.');
     try {
       const g = await insertGroup({
         user_id: me.id, name: name.trim(), chit_value: cv, installment: inst,
         members: Math.round(mem), duration: Math.round(dur), start_date: start,
         foreman: foreman.trim() || null, status,
       });
+      saved.current = true;
       router.replace({ pathname: '/finance/chitti/[id]', params: { id: g.id } });
-    } catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
+    } catch (e) { Alert.alert('Could not save', friendlyError(e, 'Could not save this group. Please try again.')); }
   };
 
   return (
@@ -73,7 +79,7 @@ export default function NewChitti() {
           <Field value={foreman} onChangeText={setForeman} placeholder="Organizer name" />
 
           <Label>Start Date</Label>
-          <DateField value={fmtDate(start)} onPress={() => DateTimePickerAndroid.open({ value: new Date(start), mode: 'date', onChange: (_e, d) => d && setStart(d.getTime()) })} />
+          <DateField value={fmtDate(start)} onPress={() => picker.open({ value: start, mode: 'date', title: 'Start Date', onPick: (d) => setStart(d.getTime()) })} />
 
           <Label>Status</Label>
           <Segment<ChittiStatus> options={[{ k: 'active', label: 'Active' }, { k: 'draft', label: 'Draft' }, { k: 'closed', label: 'Closed' }]} value={status} onChange={setStatus} small />
@@ -84,6 +90,7 @@ export default function NewChitti() {
           <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardSafe>
+      {picker.element}
     </View>
   );
 }

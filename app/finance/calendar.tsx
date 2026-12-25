@@ -6,14 +6,16 @@ import { useFinanceTheme } from '../../components/finance/useFinanceTheme';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-native';
 import { useFocusEffect } from 'expo-router';
 import { type FinancePalette } from '../../constants/financeTheme';
-import { FinHeader, EmptyState, IconBtn } from '../../components/finance/ui';
+import { FinHeader, EmptyState, ErrorState, IconBtn } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
-import { fmtDateTime } from '../../utils/financeFormat';
+import { fmtDate, fmtDateTime } from '../../utils/financeFormat';
+import { occursOn } from '../../components/finance/calc';
 import { listLedger } from '../../db/ledger';
-import { listReminders } from '../../db/reminders';
+import { listReminders, type Reminder } from '../../db/reminders';
 import { listGroups } from '../../db/chitti';
 
-interface Ev { at: number; label: string; tone: 'good' | 'bad' | 'warn' | 'brand'; }
+/** `dateOnly`: the event has no time of day worth showing. */
+interface Ev { at: number; label: string; tone: 'good' | 'bad' | 'warn' | 'brand'; dateOnly?: boolean; }
 const WD = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const MON = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const dayKey = (ms: number) => { const d = new Date(ms); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`; };
@@ -27,25 +29,40 @@ export default function FinanceCalendar() {
   const [monthIdx, setMonthIdx] = useState(today.getMonth());
   const [selected, setSelected] = useState<number>(today.getDate());
   const [events, setEvents] = useState<Ev[]>([]);
+  const [repeats, setRepeats] = useState<Reminder[]>([]);
+  const [failed, setFailed] = useState(false);
 
   const reload = useCallback(() => {
     if (!me) return;
     (async () => {
       const [ledgers, reminders, groups] = await Promise.all([listLedger(me.id), listReminders(me.id), listGroups(me.id)]);
       const evs: Ev[] = [];
-      for (const l of ledgers) if (l.end_date) evs.push({ at: l.end_date, label: `${l.name} — ${l.direction === 'lend' ? 'due back' : 'to repay'}`, tone: l.direction === 'lend' ? 'good' : 'bad' });
-      for (const r of reminders) if (r.status === 'active') evs.push({ at: r.next_at, label: r.title, tone: 'warn' });
+      // a settled ledger has nothing left to fall due
+      for (const l of ledgers) if (l.end_date && l.status !== 'completed') evs.push({ dateOnly: true, at: l.end_date, label: `${l.name} — ${l.direction === 'lend' ? 'due back' : 'to repay'}`, tone: l.direction === 'lend' ? 'good' : 'bad' });
+      for (const r of reminders) if (r.status === 'active' && r.freq === 'once') evs.push({ at: r.next_at, label: r.title, tone: 'warn' });
       for (const g of groups) if (g.status === 'active') evs.push({ at: g.start_date + 30 * 86400000, label: `${g.name} — auction`, tone: 'brand' });
       setEvents(evs);
-    })();
+      setRepeats(reminders.filter(r => r.status === 'active' && r.freq !== 'once'));
+      setFailed(false);
+    })().catch(() => setFailed(true));
   }, [me]);
   useFocusEffect(reload);
 
   const byDay = useMemo(() => {
     const map: Record<string, Ev[]> = {};
     for (const e of events) (map[dayKey(e.at)] ??= []).push(e);
+    // A repeating reminder is on every day of the shown month it alerts, from
+    // when it was set up — not only on the first date it was given.
+    const days = new Date(year, monthIdx + 1, 0).getDate();
+    for (const r of repeats) {
+      const a = new Date(r.next_at);
+      for (let d = 1; d <= days; d++) {
+        const at = new Date(year, monthIdx, d, a.getHours(), a.getMinutes()).getTime();
+        if (at >= r.created_at && occursOn(r.freq, r.next_at, at)) (map[dayKey(at)] ??= []).push({ at, label: r.title, tone: 'warn' });
+      }
+    }
     return map;
-  }, [events]);
+  }, [events, repeats, year, monthIdx]);
 
   // build the month grid (Mon-first)
   const cells = useMemo(() => {
@@ -98,14 +115,16 @@ export default function FinanceCalendar() {
         </View>
 
         <Text style={s.section}>{MON[monthIdx]} {selected} · {dayEvents.length} event{dayEvents.length === 1 ? '' : 's'}</Text>
-        {dayEvents.length === 0 ? (
+        {failed ? (
+          <ErrorState title="Could not load your finance dates" sub="They could not be read. Nothing has been lost." onRetry={reload} />
+        ) : dayEvents.length === 0 ? (
           <EmptyState icon="calendar-outline" title="Nothing due" sub="No finance events on this day." />
         ) : dayEvents.map((e, i) => (
           <View key={i} style={s.evRow}>
             <View style={[s.evBar, { backgroundColor: toneColor(e.tone) }]} />
             <View style={{ flex: 1 }}>
               <Text style={s.evLabel}>{e.label}</Text>
-              <Text style={s.evTime}>{fmtDateTime(e.at)}</Text>
+              <Text style={s.evTime}>{e.dateOnly ? fmtDate(e.at) : fmtDateTime(e.at)}</Text>
             </View>
           </View>
         ))}

@@ -7,7 +7,7 @@ import { useAuthHeader } from '../../hooks/useAuthHeader';
 import { HEADER_TOP, SCREEN_BOTTOM } from '../../constants/layout';
 import * as ImagePicker from 'expo-image-picker';
 import { useRouter } from 'expo-router';
-import { useCallback, useEffect, useMemo, useState, type ComponentProps } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { useTheme } from '../../lib/theme';
 import { useVisionComfort } from '../../lib/visionComfort';
 import { type Palette } from '../../constants/theme';
@@ -31,7 +31,8 @@ import { unregisterPushToken } from '../../lib/push';
 import { disconnect as disconnectSocket } from '../../lib/socket';
 import { readCache, writeCache } from '../../lib/localCache';
 import { AppText as Text } from '../../components/ui/Text';
-import { AuroraBackground } from '../../components/ui';
+import { AuroraBackground, KeyboardSafe } from '../../components/ui';
+import { LoadError } from '../../components/ui/LoadError';
 import { initialOf } from '../../lib/format';
 import { currentVersionName } from '../../lib/appVersion';
 import { permissionDenied } from '../../lib/permissionDenied';
@@ -67,6 +68,8 @@ export default function ProfileScreen() {
   const router = useRouter();
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing, not even a cached copy, to show
+  const [retrying, setRetrying] = useState(false);
   const [saving,  setSaving]  = useState(false);
   const [photoBusy, setPhotoBusy] = useState(false);
   const authHeader = useAuthHeader();
@@ -109,42 +112,71 @@ export default function ProfileScreen() {
       // PUT calls below still send and receive JSON — they carry bodies.
       const p = await api<UserProfile>('/user/profile', { proto: profileFromProtobuf });
       setProfile(p);
+      setLoadErr(null);
       setName(p.name ?? '');
       setStatus(p.status ?? '');
       setPhone(p.phone ?? '');
       writeCache('my-profile', p);
     } catch (e: any) {
       // Keep cached data for offline read; only surface if nothing painted.
-      if (!cached) Alert.alert('Profile load failed', e?.message ?? 'Try again');
+      if (!cached) setLoadErr(e ?? true);
     } finally {
       setLoading(false);
+      setRetrying(false);
     }
   }, []);
 
   useEffect(() => { load(); }, [load]);
 
-  const onSave = useCallback(async () => {
-    if (saving) return;
+  // Saves the row that is open, and only that one. True when it can be closed.
+  const savingRef = useRef(false);
+  const onSave = useCallback(async (): Promise<boolean> => {
+    if (savingRef.current || !editing) return false;
+    if (editing === 'phone') {
+      // A number is changed by the SMS check below, which moves the whole
+      // account. It must not be sent from here: the server would file the
+      // account under a number nobody has shown to be theirs.
+      if (!phone.trim()) setPhone(profile?.phone ?? '');
+      return true;
+    }
+    const sent = (editing === 'name' ? name : status).trim();
+    if (editing === 'name' && !sent) { Alert.alert('Name needed', "Your name can't be empty."); return false; }
+    savingRef.current = true;
     setSaving(true);
     try {
-      const updated = await api<UserProfile>('/user/profile', {
-        method: 'PUT',
-        json: {
-          name: name.trim(),
-          status: status.trim(),
-          phone: phone.trim() || undefined,
-        },
-      });
+      const updated = await api<UserProfile>('/user/profile', { method: 'PUT', json: { [editing]: sent } });
+      // Show what the server now has, not what was typed.
       setProfile(updated);
+      setName(updated.name ?? '');
+      setStatus(updated.status ?? '');
+      writeCache('my-profile', updated);
+      if ((updated[editing] ?? '').trim() !== sent) {
+        Alert.alert('Not saved', 'The server kept the previous value, so your profile has not changed. Please try again later.');
+      }
+      return true;
     } catch (e: any) {
+      // The row stays open with what was typed. It used to close, and the
+      // unsaved text read as the profile.
       Alert.alert('Save failed', e?.message ?? 'Try again');
+      return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
-  }, [name, status, phone, saving]);
+  }, [name, status, phone, editing, profile?.phone]);
 
   // Inline per-row save (WhatsApp-style): commit then collapse the editor.
-  const saveField = useCallback(async () => { await onSave(); setEditing(null); }, [onSave]);
+  const saveField = useCallback(async () => { if (await onSave()) setEditing(null); }, [onSave]);
+
+  // Opening a row first puts the other rows back to what is saved. One that was
+  // typed in and then left for another went on showing the unsaved text.
+  const startEdit = useCallback((field: 'name' | 'status' | 'phone') => {
+    if (savingRef.current) return;
+    setName(profile?.name ?? '');
+    setStatus(profile?.status ?? '');
+    if (field !== 'phone') setPhone(profile?.phone ?? '');
+    setEditing(field);
+  }, [profile]);
 
   // ── Profile photo: pick → upload → PUT /user/profile { photoURL } ──
   const onChangePhoto = useCallback(async () => {
@@ -175,6 +207,7 @@ export default function ProfileScreen() {
         json: { photoURL: up.id },
       });
       setProfile(updated);
+      writeCache('my-profile', updated);
     } catch (e: any) {
       Alert.alert('Photo upload failed', e?.message ?? 'Try again');
     } finally {
@@ -191,6 +224,7 @@ export default function ProfileScreen() {
         json: { photoURL: '' },
       });
       setProfile(updated);
+      writeCache('my-profile', updated);
     } catch (e: any) {
       Alert.alert('Could not remove photo', e?.message ?? 'Try again');
     } finally {
@@ -271,13 +305,15 @@ export default function ProfileScreen() {
   const avatarLetter = initialOf(profile?.name, profile?.email);
 
   return (
-    <View style={S.screen}>
+    <KeyboardSafe keyboardOnly style={S.screen}>
       <AuroraBackground variant="profile" />
     {/* NOT TAB_BAR_SPACE any more: this screen hides the floating bar
         (app/(tabs)/_layout.tsx), so reserving room for it left ~80px of dead
         space under Sign out. SCREEN_BOTTOM is the safe-area inset, which is all
         that is actually below the content now. */}
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: SCREEN_BOTTOM + 16 }}>
+    {/* "handled": with the keyboard up, the first tap on a row's tick has to
+        save, not only close the keyboard. */}
+    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: SCREEN_BOTTOM + 16 }} keyboardShouldPersistTaps="handled">
       <View style={S.header}>
         {/* ADDED WITH THE TAB BAR'S REMOVAL (2026-09-23). This screen had no
             way off it except the bar — no header back, no router.back() in the
@@ -300,6 +336,16 @@ export default function ProfileScreen() {
         </TouchableOpacity>
       </View>
 
+      {!profile ? (
+        // Nothing loaded and nothing cached. Empty rows that can be edited would
+        // read as an empty profile.
+        <LoadError
+          error={loadErr}
+          fallback="Couldn't load your profile."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      ) : (<>
       {/* Avatar with camera badge */}
       <View style={S.avatarWrap}>
         <TouchableOpacity onPress={onChangePhoto} activeOpacity={0.85} disabled={photoBusy}>
@@ -355,21 +401,22 @@ export default function ProfileScreen() {
       <View style={S.card}>
         <EditRow
           icon="person-outline" label="Name" value={name} placeholder="Your name"
-          editing={editing === 'name'} onEdit={() => setEditing('name')}
+          editing={editing === 'name'} onEdit={() => startEdit('name')}
           onChangeText={setName} onSave={saveField} saving={saving} maxLength={100}
         />
         <View style={S.rowSep} />
         <EditRow
           icon="information-circle-outline" label="About" value={status} placeholder="Hey, I'm on crazzychat"
-          editing={editing === 'status'} onEdit={() => setEditing('status')}
+          editing={editing === 'status'} onEdit={() => startEdit('status')}
           onChangeText={setStatus} onSave={saveField} saving={saving} maxLength={200} multiline
         />
         <View style={S.rowSep} />
         <EditRow
           icon="call-outline" label="Phone" value={phone} placeholder="Add phone number"
-          editing={editing === 'phone'} onEdit={() => setEditing('phone')}
-          onChangeText={setPhone} onSave={saveField} saving={saving} maxLength={20} keyboardType="phone-pad"
-          verified={verifyStep === 'done' || !!profile?.phone}
+          editing={editing === 'phone'} onEdit={() => startEdit('phone')}
+          // A code was sent to the number that was here: a changed one needs its own.
+          onChangeText={(t) => { setPhone(t); setVerifyStep('idle'); setPhoneCode(''); }} onSave={saveField} saving={saving} maxLength={20} keyboardType="phone-pad"
+          verified={!!profile?.phone && phone.trim() === String(profile.phone).trim()}
         />
       </View>
       <Text style={S.cardHint}>Your phone number is your account — it is how people find you and start a direct chat.</Text>
@@ -424,6 +471,7 @@ export default function ProfileScreen() {
         <InfoRow k="User ID" v={profile?.id ?? '—'} small />
         <InfoRow k="Created" v={profile?.createdAt ? new Date(profile.createdAt).toLocaleString() : '—'} small />
       </View>
+      </>)}
 
       {/* Actions */}
       <TouchableOpacity style={S.actionRow} onPress={() => router.push('/settings' as any)} activeOpacity={0.85}>
@@ -450,7 +498,7 @@ export default function ProfileScreen() {
         </Text>
       </TouchableOpacity>
     </ScrollView>
-    </View>
+    </KeyboardSafe>
   );
 }
 

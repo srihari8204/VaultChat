@@ -2,7 +2,7 @@
 
 import { useAuthHeader } from '../hooks/useAuthHeader';
 import { HEADER_TOP } from '../constants/layout';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   View, FlatList, TouchableOpacity, StyleSheet, ActivityIndicator, Alert,
 } from 'react-native';
@@ -12,11 +12,16 @@ import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import { AppText as Text, Avatar, AuroraBackground } from '../components/ui';
 import {
-  getStatusPrivacy, setStatusPrivacy, listChats, attachmentUrl,
+  setStatusPrivacy, listChats, attachmentUrl,
   type StatusPrivacyMode,
 } from '../lib/chatService';
+import { api } from '../lib/api';
+import { LoadError } from '../components/ui/LoadError';
 
 type Contact = { id: string; name: string; photoURL: string | null };
+// One list per mode. "except" lists people the status is hidden FROM, "only"
+// lists people it is shared WITH — opposite meanings, so they are never shared.
+type Picked = { except: Set<string>; only: Set<string> };
 const MODES: { key: StatusPrivacyMode; label: string; sub: string }[] = [
   { key: 'contacts', label: 'My contacts', sub: 'Everyone you share a chat with' },
   { key: 'except', label: 'My contacts except…', sub: 'Hide your status from some people' },
@@ -29,16 +34,32 @@ export default function StatusPrivacyScreen() {
   const router = useRouter();
 
   const [mode, setMode] = useState<StatusPrivacyMode>('contacts');
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [picked, setPicked] = useState<Picked>({ except: new Set(), only: new Set() });
+  // What the server last accepted — the UI goes back to this when a save fails.
+  const saved = useRef<{ mode: StatusPrivacyMode; picked: Picked }>({ mode, picked });
+  // Saves go out one at a time, in order, and only the newest pending choice is
+  // sent: each request replaces the whole audience on the server, so overlapping
+  // ones could leave an older choice in force.
+  const queue = useRef<Promise<void>>(Promise.resolve());
+  const latest = useRef(0);
   const [contacts, setContacts] = useState<Contact[]>([]);
   const authHeader = useAuthHeader();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
-  useEffect(() => {
-    (async () => {
+  const load = useCallback(async () => {
+      setLoading(true);
       try {
-        const [priv, chats] = await Promise.all([getStatusPrivacy(), listChats()]);
-        setMode(priv.mode); setSelected(new Set(priv.userIds));
+        // Not chatService.getStatusPrivacy(): that one answers "contacts, nobody
+        // picked" when the request fails, and this screen would show it as the
+        // user's real choice.
+        const [priv, chats] = await Promise.all([
+          api<{ mode: StatusPrivacyMode; userIds: string[] }>('/stories/privacy'), listChats(),
+        ]);
+        const loaded: Picked = { except: new Set(), only: new Set() };
+        if (priv.mode !== 'contacts') loaded[priv.mode] = new Set(priv.userIds);
+        setMode(priv.mode); setPicked(loaded);
+        saved.current = { mode: priv.mode, picked: loaded };
         const seen = new Set<string>();
         const c: Contact[] = [];
         for (const ch of chats) {
@@ -48,21 +69,37 @@ export default function StatusPrivacyScreen() {
           }
         }
         setContacts(c);
-      } catch {} finally { setLoading(false); }
-    })();
+        setLoadError(null);
+      // Swallowed, a failed load showed "My contacts" as the current choice
+      // whatever the real one was, and the next tap overwrote it.
+      } catch (e) { setLoadError(e ?? new Error('load failed')); } finally { setLoading(false); }
   }, []);
+  useEffect(() => { load(); }, [load]);
 
-  const save = useCallback(async (m: StatusPrivacyMode, ids: Set<string>) => {
-    try { await setStatusPrivacy(m, m === 'contacts' ? [] : [...ids]); }
-    catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
-  }, []);
+  const commit = (m: StatusPrivacyMode, p: Picked) => {
+    setMode(m); setPicked(p);
+    const id = ++latest.current;
+    queue.current = queue.current.then(async () => {
+      if (id !== latest.current) return;   // a newer choice replaced this one before it was sent
+      try {
+        await setStatusPrivacy(m, m === 'contacts' ? [] : [...p[m]]);
+        saved.current = { mode: m, picked: p };
+      } catch (e: any) {
+        if (id !== latest.current) return; // a newer choice is queued and will be saved next
+        setMode(saved.current.mode); setPicked(saved.current.picked);
+        Alert.alert('Could not save', e?.message ?? 'Try again');
+      }
+    });
+  };
 
-  const pickMode = (m: StatusPrivacyMode) => { setMode(m); save(m, selected); };
-  const toggle = (id: string) => setSelected(prev => {
-    const n = new Set(prev); n.has(id) ? n.delete(id) : n.add(id);
-    save(mode, n);
-    return n;
-  });
+  const pickMode = (m: StatusPrivacyMode) => { if (m !== mode) commit(m, picked); };
+  const toggle = (id: string) => {
+    if (mode === 'contacts') return;
+    const n = new Set(picked[mode]);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    commit(mode, { ...picked, [mode]: n });
+  };
+  const selected = mode === 'contacts' ? null : picked[mode];
 
   return (
     <View style={S.screen}>
@@ -75,6 +112,8 @@ export default function StatusPrivacyScreen() {
 
       {loading ? (
         <View style={S.center}><ActivityIndicator color={colors.primary} size="large" /></View>
+      ) : loadError != null ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn’t load your status privacy." onRetry={load} />
       ) : (
         <FlatList
           data={mode === 'contacts' ? [] : contacts}
@@ -97,15 +136,20 @@ export default function StatusPrivacyScreen() {
                   </View>
                 </TouchableOpacity>
               ))}
-              {mode !== 'contacts' && (
+              {selected && (
                 <Text style={S.sectionLabel}>
                   {mode === 'except' ? 'EXCLUDED' : 'SHARED WITH'} · {selected.size}
+                </Text>
+              )}
+              {mode === 'only' && selected?.size === 0 && (
+                <Text style={[S.modeSub, { marginHorizontal: 16, marginBottom: 6 }]}>
+                  Nobody can see your status until you choose people below.
                 </Text>
               )}
             </View>
           }
           renderItem={({ item }) => {
-            const on = selected.has(item.id);
+            const on = !!selected?.has(item.id);
             return (
               <TouchableOpacity
                 style={S.contactRow}

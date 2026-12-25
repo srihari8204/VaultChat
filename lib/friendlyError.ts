@@ -146,7 +146,7 @@ export function messageForStatus(status: number): string | null {
   if (status === 410) return "That isn't available any more.";
   if (status === 413) return 'That is too large to send.';
   if (status === 429) return 'Too many attempts. Please wait a moment and try again.';
-  if (status >= 500) return 'VaultChat is having trouble right now. Please try again shortly.';
+  if (status >= 500) return 'crazzychat is having trouble right now. Please try again shortly.';
   return null;
 }
 

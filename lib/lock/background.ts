@@ -29,7 +29,13 @@ export const LOCK_BG_TASK = 'vc-location-lock-bg';
 // otherwise every fix would be double-counted. A headless launch gets a fresh
 // context where this stays false.
 let fgHandling = false;
-export function setForegroundHandling(v: boolean): void { fgHandling = v; }
+let fgSilence: (() => Promise<void>) | null = null;
+/** `silence` stops the in-app alarm; needed for a "Stop alarm" tapped on the
+ *  notification while the app is alive but not on screen. */
+export function setForegroundHandling(v: boolean, silence?: () => Promise<void>): void {
+  fgHandling = v;
+  fgSilence = v ? silence ?? null : null;
+}
 
 TaskManager.defineTask(LOCK_BG_TASK, async ({ data, error }: any) => {
   if (error || fgHandling) return;
@@ -132,6 +138,10 @@ export async function stopLockBackground(): Promise<void> {
  * stop, and drop the loud notification. The lock itself stays armed.
  */
 export async function silenceAlarmFromNotification(): Promise<void> {
+  // The app is alive in the background: ITS siren is the one sounding, and it
+  // holds the live lock. Writing storage alone left the siren looping, and the
+  // next position fix wrote the alarm back over it.
+  if (fgHandling && fgSilence) { await fgSilence(); await cancelLockAlarm(); return; }
   const a = await readActiveLock();
   if (a) {
     if (a.alarmStartedAt) {

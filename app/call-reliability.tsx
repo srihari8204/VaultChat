@@ -5,8 +5,9 @@
 
 import { HEADER_TOP } from '../constants/layout';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { View, Text, ScrollView, TouchableOpacity, StyleSheet, Platform, Switch } from 'react-native';
+import { View, Text, ScrollView, TouchableOpacity, StyleSheet, Platform, Switch, AppState } from 'react-native';
 import { useRouter, Stack, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
@@ -23,6 +24,7 @@ export default function CallReliabilityScreen() {
   const { colors } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [oem, setOem] = useState<OemStep | null>(null);
   const [battOk, setBattOk] = useState(false);
   const [autoOk, setAutoOk] = useState(false);
@@ -45,6 +47,25 @@ export default function CallReliabilityScreen() {
   useEffect(refreshFsi, []);
   useFocusEffect(useCallback(() => { refreshFsi(); }, []));
 
+  // Step 1 is ticked from what Android reports. The system dialog returns
+  // nothing, so pressing "Allow" used to tick it even after a refusal — and
+  // calls then went on not ringing on a phone this screen called "set".
+  // Re-read on every return to the foreground: the answer is given in a system
+  // dialog, which does not refocus this screen.
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    // Not lib/batteryOptimization's isIgnoringBatteryOptimizations(): that one
+    // answers "yes" when it does not know, which here would tick the step.
+    const read = () => {
+      import('expo-battery')
+        .then(async b => setBattOk(!(await b.isBatteryOptimizationEnabledAsync())))
+        .catch(() => { /* unknown: the step stays unticked */ });
+    };
+    read();
+    const sub = AppState.addEventListener('change', st => { if (st === 'active') read(); });
+    return () => sub.remove();
+  }, []);
+
   return (
     <View style={S.screen}>
       <AuroraBackground />
@@ -54,7 +75,7 @@ export default function CallReliabilityScreen() {
         <Text style={S.title}>Call reliability</Text>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: insets.bottom + 40 }}>
         <Text style={S.intro}>
           To make sure calls ring even when crazzychat is closed, allow it to run in the background. This is required on most
           Android phones.
@@ -86,8 +107,8 @@ export default function CallReliabilityScreen() {
             <Text style={S.cardTitle}>1. Ignore battery optimization</Text>
           </View>
           <Text style={S.cardBody}>Lets crazzychat receive a call while the app is closed or the screen is off.</Text>
-          <TouchableOpacity style={S.btn} onPress={async () => { await requestIgnoreBatteryOptimizations(); setBattOk(true); }}>
-            <Text style={S.btnTxt}>Allow</Text>
+          <TouchableOpacity style={[S.btn, battOk && { opacity: 0.5 }]} disabled={battOk} onPress={() => { void requestIgnoreBatteryOptimizations(); }}>
+            <Text style={S.btnTxt}>{battOk ? 'Allowed' : 'Allow'}</Text>
           </TouchableOpacity>
         </View>
 

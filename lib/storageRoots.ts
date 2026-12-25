@@ -108,9 +108,14 @@ export function toPath(uri: string): string {
  * Every root holding USER CONTENT that a logout, account switch or panic wipe
  * must clear. Deliberately excludes the cache dir, which the GC owns and which
  * holds nothing that isn't re-derivable.
+ *
+ * NOTES_ROOT is not here either: a sign-out keeps the notes for their owner, and
+ * clearing it left them without their photos and files, which exist nowhere
+ * else. An account switch, a deletion and a security wipe do erase it, with the
+ * notes themselves: eraseDeviceOnlyData() in lib/accountData.ts.
  */
 export function userContentRoots(): string[] {
-  return [MEDIA_ROOT, BACKUP_ROOT, ATTACHMENT_ROOT, NOTES_ROOT, VAULTBEAM_ROOT];
+  return [MEDIA_ROOT, BACKUP_ROOT, ATTACHMENT_ROOT, VAULTBEAM_ROOT];
 }
 
 /** Just the media roots — the target of "Delete all media from this device". */

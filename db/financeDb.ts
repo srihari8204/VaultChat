@@ -28,7 +28,28 @@ export async function financeDb(): Promise<SQLite.SQLiteDatabase> {
     _db = d;
     return d;
   })();
+  // A failed open must not be remembered, or every later call (and every "Try
+  // again") would get the same rejection until the app restarts.
+  _ready.catch(() => { _ready = null; });
   return _ready;
+}
+
+let _tx: Promise<unknown> = Promise.resolve();
+
+/**
+ * Run writes that belong together as one transaction: either all of them are
+ * saved or none is. One at a time, because SQLite refuses a transaction inside
+ * another on the same connection — so never call it from inside `fn`.
+ */
+export function financeTx<T>(fn: (d: SQLite.SQLiteDatabase) => Promise<T>): Promise<T> {
+  const run = _tx.then(async () => {
+    const d = await financeDb();
+    let out!: T;
+    await d.withTransactionAsync(async () => { out = await fn(d); });
+    return out;
+  });
+  _tx = run.catch(() => {});
+  return run;
 }
 
 /** RFC4122-ish v4 id (Math.random is fine — ids are local-only). */

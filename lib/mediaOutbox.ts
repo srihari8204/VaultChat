@@ -18,13 +18,11 @@ import * as FileSystem from 'expo-file-system/legacy';
 import { UPLOAD_PROGRESS } from '../constants/flags';
 import { sendMediaMessage, type MediaType, type UploadPhase } from './sendMedia';
 import { type Message } from './chatService';
-import { queueList, queueReplace, queueMigrate } from './localDb';
+import { queueDelete, queueGet, queueList, queuePut, queueMigrate } from './localDb';
 import { warnOnce, redactIds } from './diagLog';
 
 const LEGACY_KEY = 'vc_media_outbox_v1';   // pre-SQLite AsyncStorage array
-// Whole-queue reads: the cap must stay far above any real backlog, because
-// save() replaces the queue with exactly what load() returned.
-const READ_CAP   = 10_000;
+const READ_CAP   = 10_000;                  // far above any real backlog
 const OUTBOX_DIR = (FileSystem as any).documentDirectory + 'outbox/';
 const BACKOFF_MS = [1_000, 3_000, 8_000, 20_000, 45_000, 60_000];
 const PERIODIC_MS = 30_000;
@@ -95,14 +93,30 @@ export function on<K extends keyof Events>(e: K, fn: (d: Events[K]) => void): ()
 // ── storage ──
 // SQLite-backed (localDb `queues`), sealed at rest with the cache DEK — the
 // caption and filename of an unsent photo no longer wait in the clear.
+//
+// ONE ROW PER WRITE, never the whole queue. Every write used to read the queue,
+// change its copy and replace all of it, so two that overlapped undid each
+// other: a photo picked while another was finishing its upload was overwritten
+// by the older copy and never sent, or a cancelled one came back and was. And a
+// read that failed (or skipped rows it could not unseal yet) counted as "empty",
+// so the next write deleted everything that was waiting.
 async function load(): Promise<MediaOutboxItem[]> {
   try { return await queueList<MediaOutboxItem>('media', READ_CAP); } catch { return []; }
 }
-/** Returns false when the queue did NOT reach SQLite. Only enqueueMedia acts on
- *  that (see below); flush/retry/cancel are rewriting rows that are already on
- *  disk, so a failed write loses nothing they cannot redo next pass. */
-async function save(q: MediaOutboxItem[]): Promise<boolean> {
-  try { await queueReplace('media', q.map(m => ({ id: m.tempId, item: m, createdAt: m.createdAt, tag: m.chatId }))); return true; } catch { return false; }
+const find = (tempId: string): Promise<MediaOutboxItem | null> =>
+  queueGet<MediaOutboxItem>('media', tempId).catch(() => null);
+/** Returns false when the row did NOT reach SQLite. Only enqueueMedia acts on
+ *  that (see below); flush/retry are rewriting a row that is already on disk, so
+ *  a failed write loses nothing they cannot redo next pass. */
+async function save(m: MediaOutboxItem): Promise<boolean> {
+  try { await queuePut('media', m.tempId, m, m.createdAt, m.chatId); return true; } catch { return false; }
+}
+
+/** Delete OUR copy of a file. When the copy could not be made, srcPath is the
+ *  user's own file, and "sent" or "cancelled" must never delete that. */
+async function dropCopy(path: string): Promise<void> {
+  if (!path.startsWith(OUTBOX_DIR)) return;
+  await FileSystem.deleteAsync(path, { idempotent: true }).catch(() => {});
 }
 
 const inFlight = new Set<string>();
@@ -148,7 +162,7 @@ async function ensureDir(): Promise<void> { try { await FileSystem.makeDirectory
  * A PENDING BUBBLE FOR A ROW THAT DOES NOT EXIST IS A LOST MEDIA SEND.
  *
  * Exactly the messageQueue.enqueue() bug, in the media path: save() swallowed
- * its write error, so a failed queueReplace (disk full, cache DEK not loaded
+ * its write error, so a failed write (disk full, cache DEK not loaded
  * yet, a locked database) returned normally, chat.tsx painted a pending bubble,
  * and flush() then read a queue the row was never in. Nothing sends and no
  * 'failed' event can ever fire — emit('failed') only reaches items that ARE in
@@ -177,10 +191,9 @@ export async function enqueueMedia(
     filename: file.filename, mime: file.mime, caption: opts.caption, viewOnce: opts.viewOnce,
     metaExtra: opts.metaExtra, attempts: 0, createdAt: Date.now(), lastError: null, state: 'pending',
   };
-  const q = await load(); q.push(item);
-  if (!(await save(q))) {
+  if (!(await save(item))) {
     // Don't leave the durable copy behind for a send that never existed.
-    if (usable === srcPath) await FileSystem.deleteAsync(srcPath, { idempotent: true }).catch(() => {});
+    await dropCopy(usable);
     throw new Error('Could not save this media — try again.');
   }
   flush().catch(() => {});
@@ -195,19 +208,17 @@ export async function pendingForChat(chatId: string): Promise<MediaOutboxItem[]>
 /** User cancel: abort any in-flight upload (frees R2), delete the copy, drop it. */
 export async function cancelMedia(tempId: string): Promise<void> {
   aborters.get(tempId)?.abort();
-  const q = await load();
-  const item = q.find(m => m.tempId === tempId);
-  if (item) await FileSystem.deleteAsync(item.srcPath, { idempotent: true }).catch(() => {});
-  await save(q.filter(m => m.tempId !== tempId));
+  const item = await find(tempId);
+  await queueDelete('media', tempId).catch(() => {});
+  if (item) await dropCopy(item.srcPath);
 }
 
 /** Force a retry of a failed item. */
 export async function retryMedia(tempId: string): Promise<void> {
-  const q = await load();
-  const m = q.find(x => x.tempId === tempId);
+  const m = await find(tempId);
   if (!m) return;
   m.attempts = 0; m.lastError = null; m.state = 'pending';
-  await save(q);
+  await save(m);
   flush().catch(() => {});
 }
 
@@ -230,21 +241,21 @@ export async function flush(): Promise<void> {
     // the retry-forever build carry such items (found on the Honor at
     // attempts=15), so this doubles as their migration.
     const stale = q.filter((m) => m.state !== 'failed' && m.attempts >= MAX_TRANSIENT_ATTEMPTS);
-    if (stale.length) {
-      const cur = await load();
-      for (const s of stale) {
-        const it = cur.find((m) => m.tempId === s.tempId);
-        if (it) { it.state = 'failed'; it.lastError = it.lastError ?? 'too many attempts'; }
-      }
-      await save(cur);
-      for (const s of stale) {
-        emit('failed', { tempId: s.tempId, chatId: s.chatId, error: s.lastError ?? 'too many attempts' });
-      }
+    for (const s of stale) {
+      const it = await find(s.tempId);
+      if (!it) continue;                       // cancelled meanwhile
+      it.state = 'failed'; it.lastError = it.lastError ?? 'too many attempts';
+      await save(it);
+      emit('failed', { tempId: s.tempId, chatId: s.chatId, error: it.lastError });
     }
     const retired = new Set(stale.map((m) => m.tempId));
 
-    for (const item of q) {
-      if (inFlight.has(item.tempId) || item.state === 'failed' || retired.has(item.tempId)) continue;
+    for (const queued of q) {
+      if (inFlight.has(queued.tempId) || queued.state === 'failed' || retired.has(queued.tempId)) continue;
+      // `q` was read before the uploads ahead of this one, which can take
+      // minutes. Send what the queue says NOW: the user may have cancelled it.
+      const item = await find(queued.tempId);
+      if (!item || item.state === 'failed') continue;
       inFlight.add(item.tempId);
       const ac = new AbortController();
       aborters.set(item.tempId, ac);
@@ -279,9 +290,9 @@ export async function flush(): Promise<void> {
             },
           },
         );
-        // Success → drop it + delete the durable copy.
-        await FileSystem.deleteAsync(item.srcPath, { idempotent: true }).catch(() => {});
-        await save((await load()).filter(m => m.tempId !== item.tempId));
+        // Success → drop it, THEN delete the durable copy: a row whose copy is
+        // gone cannot be sent again, one that is sent again is deduped.
+        try { await queueDelete('media', item.tempId); await dropCopy(item.srcPath); } catch {}
         emit('sent', { tempId: item.tempId, chatId: item.chatId, real });
       } catch (err: any) {
         if (ac.signal.aborted) { /* cancelMedia already removed it */ }
@@ -297,8 +308,8 @@ export async function flush(): Promise<void> {
             `[mediaOutbox] send failed permanently (status ${err?.status ?? 'none'}): `
               + redactIds(String(err?.message ?? 'unknown')),
           );
-          const cur = await load(); const it = cur.find(m => m.tempId === item.tempId);
-          if (it) { it.state = 'failed'; it.lastError = err?.message ?? 'failed'; await save(cur); }
+          const it = await find(item.tempId);
+          if (it && !ac.signal.aborted) { it.state = 'failed'; it.lastError = err?.message ?? 'failed'; await save(it); }
           emit('failed', { tempId: item.tempId, chatId: item.chatId, error: err?.message ?? 'failed' });
         } else {
           // Transient (offline / 5xx) → clock and retry — but NOT forever.
@@ -316,15 +327,21 @@ export async function flush(): Promise<void> {
             `[mediaOutbox] send attempt failed (transient, status ${err?.status ?? 'none'}): `
               + redactIds(String(err?.message ?? 'unknown')),
           );
-          const cur = await load(); const it = cur.find(m => m.tempId === item.tempId);
-          if (it) {
-            it.attempts++; it.lastError = err?.message ?? null;
+          const it = await find(item.tempId);
+          if (it && !ac.signal.aborted) {
+            it.lastError = err?.message ?? null;
+            // No connection is not a failed attempt. Counted, eight of them used
+            // up the ceiling after about four minutes in airplane mode, and the
+            // photo was "failed" instead of leaving on reconnect — the one thing
+            // this outbox is for. The reconnect listener sends it.
+            if (online) it.attempts++;
             if (it.attempts >= MAX_TRANSIENT_ATTEMPTS) {
               it.state = 'failed';
-              await save(cur);
+              await save(it);
               emit('failed', { tempId: item.tempId, chatId: item.chatId, error: it.lastError ?? 'failed' });
             } else {
-              await save(cur); anyRetry = true;
+              await save(it);
+              if (online) anyRetry = true;
             }
           }
         }
@@ -341,7 +358,7 @@ export async function flush(): Promise<void> {
       const delay = BACKOFF_MS[Math.min(worst - 1, BACKOFF_MS.length - 1)];
       if (scheduled) clearTimeout(scheduled);
       scheduled = setTimeout(() => { scheduled = null; flush(); }, delay);
-    } else if ((await load()).some(m => m.state !== 'failed' && !inFlight.has(m.tempId))) {
+    } else if (online && (await load()).some(m => m.state !== 'failed' && !inFlight.has(m.tempId))) {
       // Items enqueued WHILE we were uploading aren't in this pass's snapshot —
       // drain them promptly instead of waiting for the periodic flush.
       if (!scheduled) scheduled = setTimeout(() => { scheduled = null; flush(); }, 300);

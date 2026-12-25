@@ -3,7 +3,7 @@
 // Uses expo-location for real GPS, sends via Firestore chat message
 
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState , useMemo} from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   View, Text, StyleSheet, TouchableOpacity, Alert, Platform, ActivityIndicator, ScrollView,
 } from 'react-native';
@@ -12,6 +12,8 @@ import { useTheme } from '../lib/theme';
 import { Stack, useRouter, useLocalSearchParams } from 'expo-router';
 import * as Location from 'expo-location';
 import { sendMessage } from '../lib/chatService';
+import { getPosition, STALE_AFTER_MS } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
 import { AuroraBackground } from '../components/ui';
 import LocationMap from '../components/LocationMap';
 import { permissionDenied } from '../lib/permissionDenied';
@@ -39,7 +41,7 @@ export default function CurrentLocationScreen() {
 
   const [location, setLocation] = useState<Location.LocationObject | null>(null);
   const [loading, setLoading] = useState(false);
-  const [, setShared] = useState(false);
+  const sharing = useRef(false);
   const [address, setAddress] = useState('');
   // So the map can say WHY it is blank. Only the call that asked knows the
   // difference between "refused" and "not asked yet".
@@ -57,7 +59,14 @@ export default function CurrentLocationScreen() {
       }
       setDenied(false);
 
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      // Bounded, and never an old position: this screen says "current".
+      const fix = await getPosition({ accuracy: Location.Accuracy.High, maxAgeMs: STALE_AFTER_MS });
+      if (!fix) {
+        Alert.alert("Couldn't get your location", 'Check that GPS is enabled, then try again.');
+        setLoading(false);
+        return;
+      }
+      const loc = fix.location;
       setLocation(loc);
 
       // Reverse geocode for address
@@ -73,7 +82,7 @@ export default function CurrentLocationScreen() {
         setAddress(`${loc.coords.latitude.toFixed(6)}, ${loc.coords.longitude.toFixed(6)}`);
       }
     } catch (e: any) {
-      Alert.alert('Error', e.message ?? 'Failed to get location');
+      Alert.alert('Error', friendlyError(e, 'Failed to get location'));
     }
     setLoading(false);
   };
@@ -83,6 +92,8 @@ export default function CurrentLocationScreen() {
       Alert.alert('Error', 'No location or chat to share to');
       return;
     }
+    if (sharing.current) return;     // a second tap sent a second pin
+    sharing.current = true;
 
     try {
       // Send as a location-type chat message. Coordinates ride in the CONTENT
@@ -95,13 +106,12 @@ export default function CurrentLocationScreen() {
         live: false,
       }), 'location');
 
-      setShared(true);
       Alert.alert('Shared!', 'Your current location has been sent', [
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
-      Alert.alert('Error', e.message ?? 'Failed to share location');
-    }
+      Alert.alert('Error', friendlyError(e, 'Failed to share location'));
+    } finally { sharing.current = false; }
   };
 
   return (

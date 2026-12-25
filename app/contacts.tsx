@@ -40,6 +40,7 @@ import {
 } from '../lib/chatService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
 import { initialOf } from '../lib/format';
+import { LoadError } from '../components/ui/LoadError';
 
 interface PhoneEntry {
   hash:        string;
@@ -75,7 +76,9 @@ export default function ContactsScreen() {
   const [matched,    setMatched]      = useState<MatchedRow[]>([]);
   const [invite,     setInvite]       = useState<InviteRow[]>([]);
   const [error,      setError]        = useState<string | null>(null);
+  const [loadError,  setLoadError]    = useState<unknown>(null);
   const [openingId,  setOpeningId]    = useState<string | null>(null);
+  const [mustUseSettings, setMustUseSettings] = useState(false);   // the OS will not show the prompt again
   // Hashing is one async digest PER PHONE NUMBER, so a 1000-contact book is
   // minutes of work behind a spinner that never moves. Count it out loud.
   const [progress,   setProgress]     = useState<{ done: number; total: number } | null>(null);
@@ -84,10 +87,12 @@ export default function ContactsScreen() {
   const scan = useCallback(async () => {
     setScanning(true);
     setError(null);
+    setLoadError(null);
     try {
       const { status, canAskAgain } = await Contacts.requestPermissionsAsync();
       if (status !== 'granted') {
         setPermission('denied');
+        setMustUseSettings(!canAskAgain);
         if (!canAskAgain) {
           setError('Permission was denied. Enable Contacts access in system settings to find friends.');
         }
@@ -131,16 +136,13 @@ export default function ContactsScreen() {
       }
       const hashes = Array.from(hashToEntry.keys());
 
-      // Server match in chunks of 1000 to stay well under the 5000 cap
+      // Server match in chunks of 1000 to stay well under the 5000 cap.
+      // A failed chunk fails the scan: skipping it used to list everyone in it
+      // under "Invite" as if the server had said they weren't here.
       const results: MatchedContact[] = [];
       for (let i = 0; i < hashes.length; i += 1000) {
         const chunk = hashes.slice(i, i + 1000);
-        try {
-          const partial = await matchContacts(chunk);
-          results.push(...partial);
-        } catch (err: any) {
-          console.warn('[contacts] match chunk failed:', err?.message);
-        }
+        results.push(...await matchContacts(chunk));
       }
 
       const matchedHashSet = new Set(results.map(r => r.phoneHash));
@@ -167,8 +169,8 @@ export default function ContactsScreen() {
 
       setMatched(matchedRows);
       setInvite(inviteRows);
-    } catch (e: any) {
-      setError(e?.message ?? 'Contact scan failed');
+    } catch (e) {
+      setLoadError(e);   // rows from an earlier scan stay on screen
     } finally {
       setScanning(false);
       setProgress(null);
@@ -178,6 +180,7 @@ export default function ContactsScreen() {
   useEffect(() => { scan(); }, [scan]);
 
   const openChat = useCallback(async (m: MatchedRow) => {
+    if (openingId != null) return;   // one chat at a time
     setOpeningId(m.id);
     try {
       const res = await createDirectChat({ userId: m.id });
@@ -187,15 +190,18 @@ export default function ContactsScreen() {
     } finally {
       setOpeningId(null);
     }
-  }, [router]);
+  }, [router, openingId]);
 
   const sendInvite = useCallback(async (row: InviteRow) => {
     const message = `Hey, I'm on crazzychat — encrypted messaging without the noise. Try it: ${INVITE_URL}`;
     try {
       const smsBody = encodeURIComponent(message);
+      // Address-book numbers carry spaces, dashes and brackets, which are not
+      // valid in an sms: link.
+      const to = row.rawPhone.replace(/[^\d+]/g, '');
       const smsUrl  = Platform.OS === 'ios'
-        ? `sms:${row.rawPhone}&body=${smsBody}`
-        : `sms:${row.rawPhone}?body=${smsBody}`;
+        ? `sms:${to}&body=${smsBody}`
+        : `sms:${to}?body=${smsBody}`;
       const can = await Linking.canOpenURL(smsUrl);
       if (can) {
         await Linking.openURL(smsUrl);
@@ -284,8 +290,9 @@ export default function ContactsScreen() {
           <Text style={S.icon}>📇</Text>
           <Text style={S.heading}>Contacts permission needed</Text>
           <Text style={S.sub}>{error ?? 'Allow crazzychat to read your contacts so you can find friends who are on the app.'}</Text>
-          <TouchableOpacity style={S.ctaBtn} onPress={scan} activeOpacity={0.85}>
-            <Text style={S.ctaTxt}>Try again</Text>
+          {/* Asking again does nothing once the OS has stopped prompting. */}
+          <TouchableOpacity style={S.ctaBtn} onPress={mustUseSettings ? () => { Linking.openSettings().catch(() => {}); } : scan} activeOpacity={0.85}>
+            <Text style={S.ctaTxt}>{mustUseSettings ? 'Open Settings' : 'Try again'}</Text>
           </TouchableOpacity>
         </View>
       )}
@@ -294,6 +301,11 @@ export default function ContactsScreen() {
         <View style={S.errorBar}>
           <Text style={S.errorTxt}>{error}</Text>
         </View>
+      )}
+
+      {loadError != null && (flat.length === 0
+        ? <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't check which of your contacts are on crazzychat." onRetry={scan} retrying={scanning} />
+        : <LoadError compact error={loadError} fallback="Couldn't refresh your contacts." onRetry={scan} retrying={scanning} />
       )}
 
       {flat.length > 0 && (

@@ -8,10 +8,26 @@ import * as Sharing from 'expo-sharing';
 import * as FileSystem from 'expo-file-system/legacy';
 import { formatINR } from './interest';
 
+// An export is the whole book in readable form, and it used to stay in the app's
+// cache for good. It cannot go the moment the share sheet closes: on Android the
+// app that was picked may still be reading it. So each export removes the ones
+// before it.
+const EXPORT_DIR = `${FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? ''}finance-export/`;
+async function freshExportDir(): Promise<string> {
+  await FileSystem.deleteAsync(EXPORT_DIR, { idempotent: true }).catch(() => {});
+  await FileSystem.makeDirectoryAsync(EXPORT_DIR, { intermediates: true });
+  return EXPORT_DIR;
+}
+
 // ── PDF ─────────────────────────────────────────────────────────────
 /** Render an HTML string to a PDF and open the share sheet. Returns the file uri. */
-export async function sharePdf(html: string, _name = 'vault-finance'): Promise<string | null> {
-  const { uri } = await Print.printToFileAsync({ html });
+export async function sharePdf(html: string, name = 'vault-finance'): Promise<string | null> {
+  const printed = (await Print.printToFileAsync({ html })).uri;
+  let uri = printed;
+  try {
+    uri = `${await freshExportDir()}${name.replace(/[\\/:*?"<>|#%\s]+/g, '-')}.pdf`;
+    await FileSystem.moveAsync({ from: printed, to: uri });
+  } catch { uri = printed; }
   if (await Sharing.isAvailableAsync()) {
     await Sharing.shareAsync(uri, { mimeType: 'application/pdf', dialogTitle: 'Share PDF' });
   }
@@ -49,21 +65,55 @@ export function htmlTable(headers: string[], rows: (string | number)[][]): strin
 }
 
 // ── Spreadsheet (Excel / CSV) ───────────────────────────────────────
+// A spreadsheet runs a cell that starts with one of these as a formula, so a
+// contact named `=HYPERLINK(...)` would execute in the file the user shares. It
+// also turns the text +919848022338 into the number 9.19848E+11. A leading
+// apostrophe keeps it text; parseCsv takes it off again.
+const FORMULA_START = /^'*[=+\-@\t\r]/;
+
 /** Escape a value for CSV (quote if it contains a comma/quote/newline). */
 function csvCell(v: string | number): string {
-  const s = String(v ?? '');
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  let s = String(v ?? '');
+  if (typeof v === 'string' && FORMULA_START.test(s)) s = `'${s}`;
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
 export function toCsv(headers: string[], rows: (string | number)[][]): string {
   return [headers.map(csvCell).join(','), ...rows.map(r => r.map(csvCell).join(','))].join('\n');
 }
 
+/** Read CSV text into rows of cells: the inverse of toCsv. A quoted cell may hold
+ *  commas, doubled quotes and line breaks — a multi-line note must not be cut
+ *  into two rows. */
+export function parseCsv(text: string): string[][] {
+  const rows: string[][] = []; let row: string[] = []; let cur = ''; let q = false;
+  const cell = () => { row.push(/^'+[=+\-@\t\r]/.test(cur) ? cur.slice(1) : cur); cur = ''; };
+  const src = text.replace(/^\uFEFF/, '');
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (q) { if (ch === '"' && src[i + 1] === '"') { cur += '"'; i++; } else if (ch === '"') q = false; else cur += ch; }
+    else if (ch === '"' && cur === '') q = true;   // a quote inside plain text is just text
+    else if (ch === ',') cell();
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && src[i + 1] === '\n') i++;
+      cell(); rows.push(row); row = [];
+    } else cur += ch;
+  }
+  // Everything after a quote that never closes is one long cell: rows would vanish.
+  if (q) throw new Error('This file is damaged or incomplete: a quoted cell never ends.');
+  if (cur.length > 0 || row.length > 0) { cell(); rows.push(row); }
+  return rows.filter(r => r.some(c => c.trim().length > 0));
+}
+
+// Characters XML cannot carry at all, even escaped: one of them in a name or a
+// note and Excel refuses to open the whole file.
+const XML_INVALID = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g;
+
 /** SpreadsheetML 2003 (.xls) — opens natively in Excel & Google Sheets, no lib. */
 export function toExcelXml(sheetName: string, headers: string[], rows: (string | number)[][]): string {
   const cell = (v: string | number) => {
     const num = typeof v === 'number' && Number.isFinite(v);
-    return `<Cell><Data ss:Type="${num ? 'Number' : 'String'}">${escapeHtml(String(v))}</Data></Cell>`;
+    return `<Cell><Data ss:Type="${num ? 'Number' : 'String'}">${escapeHtml(String(v).replace(XML_INVALID, ''))}</Data></Cell>`;
   };
   const row = (cells: (string | number)[]) => `<Row>${cells.map(cell).join('')}</Row>`;
   return `<?xml version="1.0"?>
@@ -76,8 +126,7 @@ ${rows.map(row).join('\n')}
 
 /** Write a text file to cache and open the share sheet. */
 export async function shareTextFile(filename: string, content: string, mime: string): Promise<string | null> {
-  const dir = FileSystem.cacheDirectory ?? FileSystem.documentDirectory ?? '';
-  const uri = `${dir}${filename}`;
+  const uri = `${await freshExportDir()}${filename}`;
   await FileSystem.writeAsStringAsync(uri, content, { encoding: FileSystem.EncodingType.UTF8 });
   if (await Sharing.isAvailableAsync()) {
     await Sharing.shareAsync(uri, { mimeType: mime, dialogTitle: `Share ${filename}` });
@@ -86,7 +135,9 @@ export async function shareTextFile(filename: string, content: string, mime: str
 }
 
 export function exportCsv(name: string, headers: string[], rows: (string | number)[][]) {
-  return shareTextFile(`${name}.csv`, toCsv(headers, rows), 'text/csv');
+  // The byte-order mark is what makes Excel read the file as UTF-8. Without it
+  // Telugu names and ₹ come out as garbage.
+  return shareTextFile(`${name}.csv`, '\uFEFF' + toCsv(headers, rows), 'text/csv');
 }
 export function exportExcel(name: string, headers: string[], rows: (string | number)[][]) {
   return shareTextFile(`${name}.xls`, toExcelXml(name, headers, rows), 'application/vnd.ms-excel');

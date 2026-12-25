@@ -33,6 +33,10 @@ export default function VoiceSpeedPlayer() {
   const [position, setPosition] = useState(0);
   const [duration, setDuration] = useState(parseInt(durParam || '0') || 0);
   const soundRef = useRef<Audio.Sound | null>(null);
+  const [failed, setFailed] = useState(false);
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+  const endedRef = useRef(false);
   const progressAnim = useRef(new Animated.Value(0)).current;
 
   // Waveform bars (simulated)
@@ -49,44 +53,68 @@ export default function VoiceSpeedPlayer() {
         progressAnim.setValue(pct);
       }
       if (status.didJustFinish) {
+        endedRef.current = true;
         setIsPlaying(false);
         setPosition(0);
         progressAnim.setValue(0);
       }
     };
+    // Loaded once per message. It used to be loaded again on every speed change
+    // (speed was a dependency), which stopped playback and threw the position
+    // away; the speed chips set the rate on the loaded sound instead.
+    let cancel = false;
+    let mine: Audio.Sound | null = null;
     const loadAudio = async () => {
+      if (!uri) { setFailed(true); return; }
       try {
         const { sound, status } = await Audio.Sound.createAsync(
           { uri: uri as string },
-          { shouldPlay: false, rate: speed, shouldCorrectPitch: true },
+          { shouldPlay: false, rate: speedRef.current, shouldCorrectPitch: true },
           onPlaybackUpdateInEffect
         );
+        // Left the screen while it was loading: never handed to the cleanup below.
+        if (cancel) { sound.unloadAsync().catch(() => {}); return; }
+        mine = sound;
+        setFailed(false);
         soundRef.current = sound;
         if (status.isLoaded && status.durationMillis) {
           setDuration(Math.floor(status.durationMillis / 1000));
         }
-      } catch {}
+      } catch { if (!cancel) setFailed(true); }
     };
     loadAudio();
-    return () => { soundRef.current?.unloadAsync(); };
-  }, [uri, speed, progressAnim]);
+    return () => {
+      cancel = true;
+      mine?.unloadAsync().catch(() => {});
+      if (soundRef.current === mine) soundRef.current = null;
+    };
+  }, [uri, progressAnim]);
 
   const togglePlay = async () => {
     if (!soundRef.current) return;
-    if (isPlaying) {
-      await soundRef.current.pauseAsync();
-    } else {
-      await soundRef.current.playAsync();
-    }
+    try {
+      if (isPlaying) {
+        await soundRef.current.pauseAsync();
+      } else if (endedRef.current) {
+        // Finished: the position stays at the end, where Play does nothing.
+        endedRef.current = false;
+        await soundRef.current.replayAsync();
+      } else {
+        await soundRef.current.playAsync();
+      }
+    } catch { /* the sound was unloaded under us */ }
   };
 
   const skip = async (secs: number) => {
     if (!soundRef.current) return;
-    const status = await soundRef.current.getStatusAsync();
-    if (status.isLoaded) {
-      const newPos = Math.max(0, Math.min((status.positionMillis || 0) + secs * 1000, status.durationMillis || 0));
-      await soundRef.current.setPositionAsync(newPos);
-    }
+    try {
+      const status = await soundRef.current.getStatusAsync();
+      if (status.isLoaded) {
+        const newPos = Math.max(0, Math.min((status.positionMillis || 0) + secs * 1000, status.durationMillis || 0));
+        endedRef.current = false;
+        await soundRef.current.setPositionAsync(newPos);
+      }
+    } catch { /* the sound was unloaded under us */ }
   };
 
   const fmt = (s: number) => `${Math.floor(s / 60)}:${(s % 60).toString().padStart(2, '0')}`;
@@ -107,6 +135,9 @@ export default function VoiceSpeedPlayer() {
         <View style={st.card}>
           {/* Sender */}
           <Text style={st.sender}>{senderName || 'Voice Message'}</Text>
+          {/* A message that would not load left working-looking controls that
+              did nothing. */}
+          {failed && <Text style={st.failed}>This voice message couldn&apos;t be loaded.</Text>}
 
           {/* Waveform */}
           <View style={st.waveform}>
@@ -117,7 +148,7 @@ export default function VoiceSpeedPlayer() {
                   key={i}
                   style={[st.bar, {
                     height: h * 60,
-                    backgroundColor: i <= activeIdx ? '#4A9FFF' : 'rgba(255,255,255,0.15)',
+                    backgroundColor: i <= activeIdx ? '#4A9FFF' : colors.glassStroke,
                   }]}
                 />
               );
@@ -158,9 +189,9 @@ export default function VoiceSpeedPlayer() {
               <TouchableOpacity
                 key={s}
                 style={[st.speedChip, speed === s && st.speedChipActive]}
-                onPress={async () => {
+                onPress={() => {
                   setSpeed(s);
-                  if (soundRef.current) await soundRef.current.setRateAsync(s, true);
+                  soundRef.current?.setRateAsync(s, true).catch(() => {});
                 }}
               >
                 <Text style={[st.speedTxt, speed === s && st.speedTxtActive]}>{s}x</Text>
@@ -185,12 +216,13 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   screen: { flexGrow: 1, backgroundColor: 'transparent', justifyContent: 'center', padding: 20 },
   card: { backgroundColor: c.glass, borderRadius: 24, padding: 24, borderWidth: 1, borderColor: c.glassStroke },
   sender: { color: c.text, fontSize: 18, fontWeight: '800', textAlign: 'center', marginBottom: 20 },
+  failed: { color: c.danger, fontSize: 13, textAlign: 'center', marginTop: -10, marginBottom: 16 },
   waveform: {
     // layout-exempt: draws fixed-width bars, no text — height is the drawing.
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', height: 60, gap: 2, marginBottom: 16,
   },
   bar: { width: 4, borderRadius: 2 },
-  progressBg: { height: 4, backgroundColor: 'rgba(255,255,255,0.1)', borderRadius: 2, overflow: 'hidden', marginBottom: 8 },
+  progressBg: { height: 4, backgroundColor: c.glassStroke, borderRadius: 2, overflow: 'hidden', marginBottom: 8 },
   progressFill: { height: 4, backgroundColor: '#4A9FFF', borderRadius: 2 },
   timeRow: { flexDirection: 'row', justifyContent: 'space-between', marginBottom: 20 },
   time: { color: c.textDim, fontSize: 12, fontFamily: 'monospace' },

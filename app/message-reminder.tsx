@@ -4,7 +4,9 @@
 //   With ?chatId + ?messageId + ?preview   → composer: pick a time, save.
 //   Without params                         → list: pending reminders + cancel.
 //
-// Storage: AsyncStorage list of { id, chatId, messageId, preview, when }.
+// Storage: AsyncStorage list of { id, chatId, messageId, when } — ids only.
+// The message text is never stored here (AsyncStorage is not encrypted) nor put
+// in the notification; the list reads it from the local message store.
 // Schedule: expo-notifications scheduleNotificationAsync with
 //   data: { chatId, messageId } so the existing root tap handler routes
 //   back into the chat when the user taps the notification.
@@ -14,12 +16,15 @@ import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import * as Notifications from 'expo-notifications';
-import { useCallback, useEffect, useState , useMemo} from 'react';
+import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import { ActivityIndicator, Alert, FlatList, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { AuroraBackground } from '../components/ui';
 import { permissionDenied } from '../lib/permissionDenied';
+import { looksEncrypted } from '../lib/chatService';
+import { getCachedChat, getCachedMessagesByIds } from '../lib/localDb';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 
 const STORAGE_KEY = 'vc_message_reminders_v1';
 
@@ -27,7 +32,6 @@ interface ReminderRow {
   id:        string;     // expo-notifications identifier
   chatId:    string;
   messageId: string;
-  preview:   string;
   when:      string;     // ISO timestamp
   createdAt: string;
 }
@@ -58,11 +62,20 @@ async function loadReminders(): Promise<ReminderRow[]> {
   try {
     const raw = await AsyncStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
-    const list = JSON.parse(raw) as ReminderRow[];
+    const stored = JSON.parse(raw);
+    if (!Array.isArray(stored)) return [];
     // Drop any rows whose scheduled time has already passed (the notification
     // either fired or was cancelled; we don't need to keep them around).
     const now = Date.now();
-    return list.filter(r => new Date(r.when).getTime() > now - 60_000);
+    const list: ReminderRow[] = stored
+      .filter((r: any) => r && r.id && new Date(r.when).getTime() > now - 60_000)
+      .map((r: any) => ({ id: r.id, chatId: r.chatId, messageId: r.messageId, when: r.when, createdAt: r.createdAt }));
+    // Rows used to carry the decrypted message text, and passed ones were never
+    // removed from storage. Rewrite it without either.
+    if (list.length !== stored.length || stored.some((r: any) => r && 'preview' in r)) {
+      await saveReminders(list).catch(() => {});
+    }
+    return list;
   } catch { return []; }
 }
 
@@ -97,29 +110,34 @@ function Composer({
   const S = useS();
   const { colors } = useTheme();
   const [busy, setBusy] = useState(false);
+  const inFlight = useRef(false);   // a second tap during the permission prompt must not set two reminders
 
   const schedule = useCallback(async (mins: number) => {
-    if (busy) return;
+    if (inFlight.current) return;
     const when = whenFor(mins);
     if (when.getTime() <= Date.now()) {
       Alert.alert('Pick a future time', 'That preset has already passed today.');
       return;
     }
-    const perm = await Notifications.getPermissionsAsync();
-    if (!perm.granted) {
-      const req = await Notifications.requestPermissionsAsync();
-      if (!req.granted) {
-        permissionDenied('Permission needed', 'Allow notifications so we can remind you on time.', req.canAskAgain);
-        return;
-      }
-    }
-
+    inFlight.current = true;
     setBusy(true);
+    let id: string | null = null;
     try {
-      const id = await Notifications.scheduleNotificationAsync({
+      const perm = await Notifications.getPermissionsAsync();
+      if (!perm.granted) {
+        const req = await Notifications.requestPermissionsAsync();
+        if (!req.granted) {
+          permissionDenied('Permission needed', 'Allow notifications so we can remind you on time.', req.canAskAgain);
+          return;
+        }
+      }
+
+      id = await Notifications.scheduleNotificationAsync({
         content: {
           title: '🔖 Message reminder',
-          body:  preview ? `"${preview.slice(0, 140)}"` : 'You wanted a reminder about this message.',
+          // Generic on purpose: a notification is readable on the lock screen,
+          // so the decrypted message text stays inside the app (Reminders list).
+          body:  'You wanted a reminder about a message.',
           // Root layout's attachTapHandler reads data.chatId and routes
           // to /chat?id=<chatId> when the user taps the notification.
           data:  { chatId, messageId },
@@ -129,7 +147,7 @@ function Composer({
 
       const list = await loadReminders();
       list.push({
-        id, chatId, messageId, preview, when: when.toISOString(),
+        id, chatId, messageId, when: when.toISOString(),
         createdAt: new Date().toISOString(),
       });
       await saveReminders(list);
@@ -138,11 +156,14 @@ function Composer({
         { text: 'OK', onPress: () => router.back() },
       ]);
     } catch (e: any) {
+      // Scheduled but not recorded: it could never be cancelled from the list.
+      if (id) Notifications.cancelScheduledNotificationAsync(id).catch(() => {});
       Alert.alert('Could not schedule', e?.message ?? 'Try again');
     } finally {
+      inFlight.current = false;
       setBusy(false);
     }
-  }, [busy, chatId, messageId, preview, router]);
+  }, [chatId, messageId, router]);
 
   return (
     <View style={S.screen}>
@@ -188,11 +209,45 @@ function Composer({
 
         <Text style={S.note}>
           Reminders are device-only — they fire as a local notification at the
-          chosen time and tap-open the chat. See all pending at <Text style={{ color: colors.primary }}>/message-reminder</Text>.
+          chosen time and tap-open the chat. The
+          notification does not show the message. See all pending in <Text style={{ color: colors.primary }}>Settings → Message reminders</Text>.
         </Text>
       </ScrollView>
     </View>
   );
+}
+
+const TYPE_LABEL: Record<string, string> = {
+  image: 'Photo', video: 'Video', audio: 'Voice message', file: 'File', vaultbeam: 'File',
+  location: 'Location', poll: 'Poll', sticker: 'Sticker',
+};
+
+// What a reminder is about, read from this device's message store when the row
+// is shown. A locked or hidden chat's message stays hidden until that chat is
+// unlocked.
+function ReminderPreview({ chatId, messageId, style }: { chatId: string; messageId: string; style: any }) {
+  const [text, setText] = useState('…');
+  useEffect(() => {
+    let cancel = false;
+    (async () => {
+      let out = 'Message';
+      try {
+        // No cached row: the chat may be hidden (those used to be dropped from the
+        // local list), so it counts as locked.
+        if (await chatNeedsUnlock(chatId) || !(await getCachedChat(chatId))) out = 'Message in a locked chat';
+        else {
+          const [m] = await getCachedMessagesByIds(chatId, [Number(messageId)]);
+          const gone = !m || !!m.deletedAt || (!!m.expiresAt && Date.parse(m.expiresAt) <= Date.now());
+          if (gone) out = 'Message no longer on this device';
+          else if (m.type !== 'text' || m.meta?.viewOnce) out = TYPE_LABEL[m.type] || 'Message';
+          else if (m.content && !looksEncrypted(m.content)) out = m.content.slice(0, 200);
+        }
+      } catch { /* keep the neutral label */ }
+      if (!cancel) setText(out);
+    })();
+    return () => { cancel = true; };
+  }, [chatId, messageId]);
+  return <Text style={style} numberOfLines={2}>{text}</Text>;
 }
 
 function RemindersList({ router }: { router: any }) {
@@ -211,9 +266,9 @@ function RemindersList({ router }: { router: any }) {
   }, [load]);
 
   const cancel = useCallback((r: ReminderRow) => {
-    Alert.alert('Cancel reminder?', r.preview || 'You won\'t be notified at the chosen time.', [
+    Alert.alert('Cancel reminder?', `You won't be notified ${new Date(r.when).toLocaleString()}.`, [
       { text: 'Keep', style: 'cancel' },
-      { text: 'Cancel', style: 'destructive', onPress: async () => {
+      { text: 'Cancel reminder', style: 'destructive', onPress: async () => {
           // DELETE THE ROW ONLY IF THE OS ACTUALLY CANCELLED.
           //
           // This used to swallow the cancel failure and drop the row anyway.
@@ -252,7 +307,7 @@ function RemindersList({ router }: { router: any }) {
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No reminders set</Text>
           <Text style={S.emptySub}>
-            Long-press any message in a chat → ⏰ Remind me about this — pick a time.
+            Long-press any message in a chat and choose Remind, then pick a time.
           </Text>
         </View>
       ) : (
@@ -267,9 +322,7 @@ function RemindersList({ router }: { router: any }) {
                 <Text style={S.rowWhen} numberOfLines={1}>
                   Fires {new Date(r.when).toLocaleString()}
                 </Text>
-                <Text style={S.rowPreview} numberOfLines={2}>
-                  {r.preview || '(no preview)'}
-                </Text>
+                <ReminderPreview chatId={r.chatId} messageId={r.messageId} style={S.rowPreview} />
                 <Text style={S.rowSub}>Tap to cancel</Text>
               </View>
             </TouchableOpacity>

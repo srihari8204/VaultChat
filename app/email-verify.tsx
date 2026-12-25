@@ -87,7 +87,9 @@ export default function EmailVerify() {
     setBusy(true); setErr(null);
     try {
       const ticket = await verifyPhoneOtp(phone, value);
-      onboarding.set({ phoneTicket: ticket });
+      // Fresh proof, fresh account step: an id and ticket left from an earlier
+      // try may belong to another number, or have run out.
+      onboarding.set({ phoneTicket: ticket, userId: null, setupTicket: null });
       router.replace('/onboard-profile' as any);
     } catch (e: any) {
       setCode('');

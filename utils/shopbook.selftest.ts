@@ -11,7 +11,7 @@ import {
   normalizeOrderStatus, canCustomerCancel, canOwnerCancel, REJECT_REASONS,
   formatMoney, shopOpenState, cartTotal, isNum, isBlankOrNum, isBlankOrNonNegative, num,
   canCustomerCollect, notCollectedGate, NOT_COLLECTED_AFTER_HOURS,
-  isStalePrice, PRICE_STALE_DAYS, dateLocale, orderStamp,
+  isStalePrice, PRICE_STALE_DAYS, dateLocale, orderStamp, couponLabel, starText, parseBulkProducts,
   type OrderStatus, type TimelineEvent,
 } from './shopbook';
 // financeFormat is where the comma rule came from. Assert the two screens
@@ -97,6 +97,23 @@ check('all statuses have labels', ALL.every((st) => !!orderStatusLabel(st)), tru
 check('default symbol', formatMoney(1250), '₹1,250');
 check('country symbol', formatMoney(12.5, '$'), '$12.5');
 check('rounding to 2dp', formatMoney(10.005, '£'), '£10.01');
+check('lakh grouping for rupees only',
+  [formatMoney(1234567), formatMoney(1234567, '$')], ['₹12,34,567', '$1,234,567']);
+check('the minus goes before the symbol', formatMoney(-5), '-₹5');
+check('a coupon speaks the shop\'s currency',
+  couponLabel({ kind: 'flat', value: 5, minOrder: 50 }, '$'), '$5 off over $50');
+check('stars stay between 0 and 5', [starText(7), starText(-1), starText(NaN)], ['★★★★★', '☆☆☆☆☆', '☆☆☆☆☆']);
+
+// ── pasted price list ─────────────────────────────────────────────
+const bulk = (line: string) => parseBulkProducts(line).map((p) => [p.name, p.brand, p.unit, p.price].join('|'))[0];
+check('name and price', bulk('Aashirvaad Atta 5kg 285'), 'Aashirvaad Atta 5kg|||285');
+check('rupee sign, no space', bulk('Eggs₹20'), 'Eggs|||20');
+check('thousands comma in the price', bulk('Pressure Cooker 5L ₹1,450'), 'Pressure Cooker 5L|||1450');
+check('thousands comma, no sign', bulk('Mixer 12,500'), 'Mixer|||12500');
+check('four fields', bulk('Aashirvaad Atta, Aashirvaad, 5kg, 285'), 'Aashirvaad Atta|Aashirvaad|5kg|285');
+check('four fields, grouped price', bulk('TV, Sony, 32inch, 12,500'), 'TV|Sony|32inch|12500');
+check('two fields', bulk('Tata Salt, 20'), 'Tata Salt|||20');
+check('no price', bulk('Fresh coriander'), 'Fresh coriander|||0');
 
 // ── holiday / vacation shop statuses close the shop ───────────────
 const base = { openTime: '09:00', closeTime: '21:00' };

@@ -239,6 +239,9 @@ export async function ensureDirectChat(chatId: string): Promise<boolean> {
   return (await resolvePeerId(chatId)) != null;
 }
 
+// The three refusals below say "try again": the outbox does that by itself (it
+// matches their wording, see messageQueue.isKeysError), but a GIF, poll or forward
+// is sent directly and never retried — "It will retry" there was a lost message.
 export async function encryptForChat(chatId: string, plaintext: string): Promise<string> {
   if (!E2EE_ENABLED) return plaintext;
   // Group chats (W5): encrypt with the sender-key group session when enabled.
@@ -261,17 +264,21 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
       // pairwise session carrying the SKDM mid-rekey), so this must stay ON THE
       // CLOCK rather than turn red — the wording below is what messageQueue's
       // isKeysError matches to tag the row WAITING_KEYS and retry forever.
-      if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the group's encryption keys aren't available yet. It will retry.");
+      if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the group's encryption keys aren't available yet. Please try again in a moment.");
       return plaintext;
     }
   }
   // Resolve the peer robustly (retries getChat + listChats to beat the
   // cold-start / fresh-chat race that made media/GIF sends fail).
   const peerId = await resolvePeerId(chatId);
+  // The lookup above is what learns that a chat is a group when nothing has been
+  // listed yet (opened from a notification). Without this the first GIF, poll or
+  // forward into it was refused as "recipient not resolved".
+  if (!peerId && _chatPeer.get(chatId)?.type === 'group') return encryptForChat(chatId, plaintext);
   if (!peerId) {
     // Still can't resolve → can't encrypt. STRICT: refuse to leak plaintext.
     console.warn('[e2ee] PEER-NOT-RESOLVED chat=', chatId, 'entry=', JSON.stringify(_chatPeer.get(chatId)));
-    if (E2EE_STRICT) throw new Error('Encryption not ready — recipient not resolved yet. Retrying…');
+    if (E2EE_STRICT) throw new Error('Encryption not ready — recipient not resolved yet. Please try again in a moment.');
     return plaintext;
   }
   try {
@@ -302,7 +309,7 @@ export async function encryptForChat(chatId: string, plaintext: string): Promise
     // STRICT: never silently send plaintext. Throwing surfaces a failed/retry
     // bubble; the retry re-fetches the peer's key bundle and almost always
     // succeeds. (Legacy graceful mode falls back to plaintext.)
-    if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the recipient's encryption keys aren't available yet. It will retry.");
+    if (E2EE_STRICT) throw new Error("Couldn't encrypt this message — the recipient's encryption keys aren't available yet. Please try again in a moment.");
     return plaintext;
   }
 }
@@ -381,6 +388,12 @@ export async function decryptFromChat(
         String(ciphertext).slice(0, 12), 'chat:', chatId, 'sender:', senderId);
     }
     return ciphertext; // pre-E2EE plaintext history
+  }
+  // Our own ciphertext can never be opened here: a ratchet only decrypts what the
+  // OTHER side sent. Trying anyway marked the message undecryptable for good and
+  // counted against the healthy session with that peer.
+  if (senderId && senderId === await myUserId()) {
+    return (messageId ? await readOwnPlaintext(chatId, messageId) : null) ?? '🔒 unable to decrypt';
   }
   const peerId = directPeerOf(chatId) ?? senderId;     // peer = the other party
   try {
@@ -1234,7 +1247,9 @@ export async function listChats(opts: { includeHidden?: boolean } = {}): Promise
   // what it has painted from the cache.
   const rows = await api<ChatSummary[]>(`/chats${qs}`, { proto: decodeChatList });
   for (const r of rows) rememberChatPeer(r);
-  publishChatDirectory(rows);
+  // Not for the Hidden Chats list: the directory is REPLACED each time, so it lost
+  // every other chat's name and put the hidden ones into notification titles.
+  if (!opts.includeHidden) publishChatDirectory(rows);
   // Correct the server's denormalized unread_count against what THIS device has
   // already read (2026-09-18). The whole reason it lives here and not in the
   // Chats screen: every list surface — app/(tabs)/chats.tsx, app/search.tsx,
@@ -1338,9 +1353,13 @@ export interface SOSHistoryItem {
   createdAt:        string;
 }
 export async function sendSOS(
-  latitude: number | null, longitude: number | null, test: boolean, contactIds?: string[],
-): Promise<{ contactsNotified: number; id: number; createdAt: string }> {
-  return api('/user/sos', { method: 'POST', json: { latitude, longitude, test, contactIds } });
+  latitude: number | null, longitude: number | null, test: boolean, contactIds?: string[], locationAgeMs = 0,
+  // contactsNotified: people a push was accepted for; contactsTotal: people it was meant for.
+): Promise<{ contactsNotified: number; contactsTotal?: number; id: number; createdAt: string }> {
+  return api('/user/sos', {
+    method: 'POST',
+    json: { latitude, longitude, test, contactIds, locationAgeSec: latitude == null ? undefined : Math.round(locationAgeMs / 1000) },
+  });
 }
 export async function listSOSHistory(): Promise<SOSHistoryItem[]> {
   return api<SOSHistoryItem[]>('/user/sos');
@@ -1813,10 +1832,6 @@ export async function postTextStory(text: string, bgColor: string): Promise<any>
 }
 
 export type StatusPrivacyMode = 'contacts' | 'except' | 'only';
-export async function getStatusPrivacy(): Promise<{ mode: StatusPrivacyMode; userIds: string[] }> {
-  try { return await api<{ mode: StatusPrivacyMode; userIds: string[] }>('/stories/privacy'); }
-  catch { return { mode: 'contacts', userIds: [] }; }
-}
 export async function setStatusPrivacy(mode: StatusPrivacyMode, userIds: string[]): Promise<void> {
   await api('/stories/privacy', { method: 'PUT', json: { mode, userIds } });
 }
@@ -2600,6 +2615,9 @@ export async function setHidden(chatId: string, hidden: boolean): Promise<void> 
     method: 'PATCH',
     json: { hidden },
   });
+  // The on-device copy too: the list refresh cannot tell it, so the chat came
+  // back at the next cold start and opened offline without its PIN.
+  try { await require('./localDb').setCachedChatHidden(chatId, hidden); } catch {}
 }
 
 // Per-chat notification sound — value is the Android channelId the client
@@ -2668,7 +2686,8 @@ export interface CommunityGroup { id: string; name: string; photoURL: string | n
 export interface CommunityDetail { id: string; name: string; description: string | null; photoURL: string | null; isOwner: boolean; groups: CommunityGroup[]; }
 
 export async function listCommunities(): Promise<Community[]> {
-  try { const r = await api<{ communities: Community[] }>('/communities'); return r.communities || []; } catch { return []; }
+  // Throws on failure: [] read as "you have no communities" and was cached as that.
+  return (await api<{ communities: Community[] }>('/communities')).communities || [];
 }
 export async function createCommunity(name: string, description?: string): Promise<{ id: string; announcementChatId: string }> {
   return api('/communities', { method: 'POST', json: { name, description } });
@@ -2727,9 +2746,15 @@ export async function forwardMessage(
   source: { id: number; chatId: string; senderId: string; type: Message['type']; content: string | null; meta?: any },
   targetChatId: string,
 ): Promise<Message> {
+  // Never decrypted here: all we hold is the envelope, and forwarding that would
+  // deliver unreadable text under the user's name.
+  if (looksEncrypted(source.content)) throw new Error("This message couldn't be decrypted on this device, so it can't be forwarded.");
+  // A file path on THIS phone (and the revoke flag) mean nothing on another one:
+  // the recipient's bubble tried to draw our path and showed no picture.
+  const { localUri: _path, revoked: _gone, ...meta } = (source.meta ?? {}) as any;
   return sendMessage(targetChatId, source.content ?? '', source.type, {
     meta: {
-      ...(source.meta ?? {}),
+      ...meta,
       forwardedFrom: { messageId: source.id, chatId: source.chatId, senderId: source.senderId },
       // AUDIT F10. How many hops this has made. Read from the SOURCE message's
       // meta, so a chain keeps counting instead of resetting to 1 at every

@@ -6,8 +6,8 @@
 
 import { HEADER_TOP } from '../constants/layout';
 import { brandAlpha, type Palette } from '../constants/theme';
-import React, { useState, useEffect, useCallback , useMemo} from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, TextInput, Modal, Share, ActivityIndicator } from 'react-native';
+import React, { useState, useEffect, useCallback , useMemo, useRef} from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, FlatList, Alert, TextInput, Modal, Share, ActivityIndicator, BackHandler } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
@@ -19,6 +19,7 @@ import {
 } from '../lib/chatService';
 import { AuroraBackground } from '../components/ui';
 import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { LoadError } from '../components/ui/LoadError';
 
 const CACHE_KEY = 'broadcasts';
 
@@ -33,6 +34,8 @@ export default function BroadcastScreen() {
   const router = useRouter();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   const [showCreate, setShowCreate] = useState(false);
   const [showJoin, setShowJoin] = useState(false);
   const [name, setName] = useState('');
@@ -42,17 +45,22 @@ export default function BroadcastScreen() {
 
   const [selected, setSelected] = useState<Channel | null>(null);
   const [posts, setPosts] = useState<ChannelPost[]>([]);
+  const [postsLoading, setPostsLoading] = useState(false);
+  const [postsError, setPostsError] = useState<unknown>(null);
   const [postText, setPostText] = useState('');
   const [posting, setPosting] = useState(false);
+  const inFlight = useRef(false);   // a double tap must not create a channel or broadcast a post twice
+  const openId = useRef<string | null>(null);   // the channel on screen: a slower one's posts are dropped
 
-  const load = useCallback(async (hasCache: boolean) => {
+  const load = useCallback(async () => {
     try {
       const list = await listChannels();
       setChannels(list);
+      setLoadError(null);
       writeCache(CACHE_KEY, list);
     }
-    // Keep cached channels if we have them; only alert on a cold load.
-    catch (e: any) { if (!hasCache) Alert.alert('Error', e?.message ?? 'Failed to load channels'); }
+    // Keep whatever is on screen (cached channels); the error is shown above it.
+    catch (e) { setLoadError(e); }
     finally { setLoading(false); }
   }, []);
 
@@ -60,9 +68,23 @@ export default function BroadcastScreen() {
     (async () => {
       const cached = await readCache<Channel[]>(CACHE_KEY);
       if (cached) { setChannels(cached); setLoading(false); }
-      await load(!!cached);
+      await load();
     })();
   }, [load]);
+
+  const retry = async () => { setRetrying(true); await load(); setRetrying(false); };
+
+  const closeChannel = useCallback(() => {
+    openId.current = null;
+    setSelected(null); setPosts([]); setPostsError(null);
+  }, []);
+
+  // Android Back returns from a channel to the list instead of leaving the screen.
+  useEffect(() => {
+    if (!selected) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { closeChannel(); return true; });
+    return () => sub.remove();
+  }, [selected, closeChannel]);
 
   // Realtime: while viewing a channel, join its room and prepend live posts.
   useEffect(() => {
@@ -86,7 +108,8 @@ export default function BroadcastScreen() {
   }, [selected?.id]);
 
   const create = async () => {
-    if (!name.trim()) return;
+    if (!name.trim() || inFlight.current) return;
+    inFlight.current = true;
     setBusy(true);
     try {
       const ch = await createChannel(name.trim(), desc.trim());
@@ -94,7 +117,7 @@ export default function BroadcastScreen() {
       setChannels(prev => [ch, ...prev]);
       Alert.alert('Channel created', `Invite code: ${ch.inviteCode}\nShare it to let people subscribe.`);
     } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not create channel'); }
-    finally { setBusy(false); }
+    finally { inFlight.current = false; setBusy(false); }
   };
 
   const join = async () => {
@@ -110,35 +133,52 @@ export default function BroadcastScreen() {
     finally { setBusy(false); }
   };
 
-  const openChannel = async (ch: Channel) => {
+  const loadPosts = async (ch: Channel) => {
+    setPostsLoading(true);
+    try {
+      const list = await listChannelPosts(ch.id, { limit: 50 });
+      if (openId.current !== ch.id) return;
+      setPosts(list);
+      setPostsError(null);
+    }
+    catch (e) { if (openId.current === ch.id) setPostsError(e); }
+    finally { if (openId.current === ch.id) setPostsLoading(false); }
+  };
+
+  const openChannel = (ch: Channel) => {
+    openId.current = ch.id;
     setSelected(ch);
     setPosts([]);
-    try { setPosts(await listChannelPosts(ch.id, { limit: 50 })); }
-    catch (e: any) { Alert.alert('Error', e?.message ?? 'Failed to load posts'); }
+    setPostsError(null);
+    loadPosts(ch);
   };
 
   const sendPost = async () => {
-    if (!postText.trim() || !selected) return;
+    if (!postText.trim() || !selected || inFlight.current) return;
+    inFlight.current = true;
     setPosting(true);
     try {
       const post = await postToChannel(selected.id, postText.trim());
-      setPosts(prev => [post, ...prev]);
+      // The live event for this post may already have added it.
+      setPosts(prev => prev.some(x => x.id === post.id) ? prev : [post, ...prev]);
       setPostText('');
     } catch (e: any) { Alert.alert('Error', e?.message ?? 'Could not post'); }
-    finally { setPosting(false); }
+    finally { inFlight.current = false; setPosting(false); }
   };
 
+  // The code is what joins a channel. (There was a vaultchat.app/channel/… link
+  // here as well, which nothing opens.)
   const shareInvite = (ch: Channel) =>
-    Share.share({ message: `Join my crazzychat channel "${ch.name}"!\nCode: ${ch.inviteCode}\nhttps://vaultchat.app/channel/${ch.inviteCode}` });
+    Share.share({ message: `Join my crazzychat channel "${ch.name}"!\nOpen Broadcast Channels → Join Channel and enter this code: ${ch.inviteCode}` });
 
   // ── Channel detail view ──
   if (selected) {
     return (
-      <View style={s.container}>
+      <KeyboardSafe style={s.container}>
       <AuroraBackground />
         <Stack.Screen options={{ headerShown: false }} />
         <View style={s.header}>
-          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back" onPress={() => { setSelected(null); setPosts([]); }} style={s.backBtn} hitSlop={10}>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back" onPress={closeChannel} style={s.backBtn} hitSlop={10}>
             <Ionicons name="arrow-back" size={24} color={colors.text} />
           </TouchableOpacity>
           <Text style={s.title} numberOfLines={1}>{selected.name}</Text>
@@ -154,6 +194,13 @@ export default function BroadcastScreen() {
           {!!selected.description && <Text style={s.channelDesc}>{selected.description}</Text>}
         </View>
 
+        {posts.length === 0 && (postsLoading || postsError != null) ? (
+          <View style={{ flex: 1, justifyContent: 'center' }}>
+            {postsError != null
+              ? <LoadError error={postsError} fallback="Couldn't load this channel's posts." onRetry={() => loadPosts(selected)} retrying={postsLoading} />
+              : <ActivityIndicator color={colors.primary} />}
+          </View>
+        ) : (
         <FlatList
           data={posts}
           inverted
@@ -168,6 +215,7 @@ export default function BroadcastScreen() {
           ListEmptyComponent={<View style={s.emptyBox}><Text style={s.emptyTxt}>No posts yet</Text></View>}
           contentContainerStyle={{ padding: 12 }}
         />
+        )}
 
         {selected.isAdmin ? (
           <View style={s.postBar}>
@@ -186,7 +234,7 @@ export default function BroadcastScreen() {
         ) : (
           <View style={s.readOnly}><Text style={s.readOnlyTxt}>Only the admin can post in this channel</Text></View>
         )}
-      </View>
+      </KeyboardSafe>
     );
   }
 
@@ -214,8 +262,14 @@ export default function BroadcastScreen() {
         </TouchableOpacity>
       </View>
 
+      {loadError != null && channels.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your channels." onRetry={retry} retrying={retrying} />
+      )}
+
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
+      ) : loadError != null && channels.length === 0 ? (
+        <LoadError error={loadError} fallback="Couldn't load your channels." onRetry={retry} retrying={retrying} />
       ) : (
         <FlatList
           data={channels}

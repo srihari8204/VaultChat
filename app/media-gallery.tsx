@@ -17,12 +17,17 @@ import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
-import { getMessages, getChat, decryptFromChat, attachmentUrl, type Message } from '../lib/chatService';
-import { getDecryptedAttachmentUri, parseMediaContent } from '../lib/mediaAttachments';
+import { getMessages, getChat, decryptFromChat, looksEncrypted, attachmentUrl, type Message } from '../lib/chatService';
+import { parseMediaContent } from '../lib/mediaAttachments';
 import { resolveAttachmentFile, viewerRouteFor } from '../lib/docOpen';
-import { MediaKeyMissingError } from '../lib/mediaStore';
+import { getMedia, MediaKeyMissingError } from '../lib/mediaStore';
+import { getCachedMessages } from '../lib/localDb';
+import { thumbDataUri } from '../lib/thumbnails';
+import { friendlyError } from '../lib/friendlyError';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
+import { LoadError } from '../components/ui/LoadError';
 import { getCurrentUserAsync } from './(constants)/authService';
-import { readCache, writeCache } from '../lib/localCache';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { unionWithLocalHistory } from '../lib/messageHistory';
 import { AuroraBackground } from '../components/ui';
 
@@ -44,15 +49,47 @@ function bucket(msgs: Message[]) {
   const photos: Message[] = [], videos: Message[] = [], files: Message[] = [], links: LinkItem[] = [];
   for (const m of msgs) {
     if (m.deletedAt) continue;
+    // View-once media belongs to the chat bubble's protected viewer alone:
+    // listed here it could be opened again and again, and merely drawing its
+    // tile downloaded it, which spent the recipient's one view.
+    if (m.meta?.viewOnce) continue;
+    if (m.expiresAt && Date.parse(m.expiresAt) <= Date.now()) continue;   // disappearing message, time is up
     if (m.type === 'image' && m.meta?.attachmentId) photos.push(m);
     else if (m.type === 'video' && m.meta?.attachmentId) videos.push(m);
     else if (m.type === 'file' && m.meta?.attachmentId) files.push(m);
-    else if (m.type === 'text' && m.content) {
+    else if (m.type === 'text' && m.content && !looksEncrypted(m.content)) {
       const found = m.content.match(/https?:\/\/[^\s]+/gi);
-      if (found) for (const u of found) links.push({ id: m.id, url: u, createdAt: m.createdAt });
+      if (found) for (const raw of found) {
+        const url = raw.replace(/[.,!?;:)\]'"]+$/, '');   // sentence punctuation is not part of the link
+        links.push({ id: m.id, url, createdAt: m.createdAt });
+      }
     }
   }
   return { photos, videos, files, links };
+}
+
+/**
+ * Server history merged with this device's own, with the READABLE copy winning.
+ *
+ * unionWithLocalHistory prefers the server's row, and for an encrypted chat
+ * that row is ciphertext plus the routing half of meta: no link to find in the
+ * text, no filename, no thumbnail. So Links stayed empty and every file was
+ * called "File" until the server reclaimed the body. The text and the private
+ * half of meta are taken from the row this device has already decrypted, unless
+ * the message has been edited since.
+ */
+async function readableHistory(cid: string, server: Message[]): Promise<Message[]> {
+  const [merged, local] = await Promise.all([
+    unionWithLocalHistory(cid, server, 1000),
+    getCachedMessages(cid, 1000).catch(() => [] as Message[]),
+  ]);
+  const mineById = new Map(local.map(m => [m.id, m]));
+  return merged.map(m => {
+    const mine = mineById.get(m.id);
+    if (!mine || mine === m || m.deletedAt || looksEncrypted(mine.content)) return m;
+    if ((m.editedAt ?? null) !== (mine.editedAt ?? null)) return m;
+    return { ...m, content: mine.content ?? m.content, meta: { ...(mine.meta ?? {}), ...(m.meta ?? {}) } };
+  });
 }
 
 /**
@@ -104,14 +141,6 @@ const dayKey = (iso: string) => {
 };
 interface LinkItem { id: number; url: string; createdAt: string }
 
-// Per-chat media buckets persisted so the gallery opens instantly on re-entry.
-interface GalleryCache {
-  photos: Message[];
-  videos: Message[];
-  files: Message[];
-  links: LinkItem[];
-}
-
 function useS() {
   // Reactive size. The module-level Dimensions.get above is captured ONCE at
   // import and never updates, so it froze the layout at the size the app
@@ -148,23 +177,36 @@ export default function MediaGalleryScreen() {
   const [files, setFiles] = useState<Message[]>([]);
   const [links, setLinks] = useState<LinkItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);   // the history could not be fetched
+  const [retrying, setRetrying] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
   const [viewer, setViewer] = useState<Message | null>(null); // message being viewed full-screen
   const [groupBy, setGroupBy] = useState<GroupBy>('none');
   const [names, setNames] = useState<Record<string, string>>({});
 
   useEffect(() => {
     let active = true;
-    // Cache key includes the chat id so different chats' galleries don't collide.
-    const cacheKey = 'media-gallery:' + cid;
     let painted = false;
+    const show = (msgs: Message[]) => {
+      const { photos: ph, videos: vd, files: fl, links: lk } = bucket(msgs);
+      setPhotos(ph); setVideos(vd); setFiles(fl); setLinks(lk);
+    };
     (async () => {
-      // Local-first: paint the cached buckets instantly so the gallery opens
+      // Local-first: paint what this device already holds so the gallery opens
       // without a spinner; individual thumbnails still decrypt on demand.
+      //
+      // Read from the message store, which is encrypted at rest. The buckets
+      // used to be copied into AsyncStorage, which is not: links and the media
+      // keys inside decrypted message bodies sat there in the clear. Whatever an
+      // earlier version left, for any chat, is removed.
       if (cid) {
-        const cached = await readCache<GalleryCache>(cacheKey);
-        if (active && cached) {
-          setPhotos(cached.photos); setVideos(cached.videos);
-          setFiles(cached.files); setLinks(cached.links);
+        AsyncStorage.getAllKeys()
+          .then(keys => AsyncStorage.multiRemove(keys.filter(k => k.startsWith('vc_cache_media-gallery:'))))
+          .catch(() => {});
+        const local = await readableHistory(cid, []).catch(() => [] as Message[]);
+        if (!active) return;
+        if (local.length) {
+          show(local);
           setLoading(false);
           painted = true;
         }
@@ -205,19 +247,22 @@ export default function MediaGalleryScreen() {
         // the network result as the answer therefore ERASED a good gallery the
         // moment the retention window passed: the chat still showed the media,
         // the gallery went empty, and the cache was overwritten with nothing.
-        const merged = await unionWithLocalHistory(cid, all, 1000);
-
-        const { photos: ph, videos: vd, files: fl, links: lk } = bucket(merged);
-        setPhotos(ph); setVideos(vd); setFiles(fl); setLinks(lk);
-        writeCache<GalleryCache>(cacheKey, { photos: ph, videos: vd, files: fl, links: lk });
-      } catch {
-        // Keep painted cache on error; only "empty" when there was nothing cached.
+        const merged = await readableHistory(cid, all);
+        if (!active) return;
+        show(merged);
+        setLoadError(null);
+      } catch (e) {
+        // What was painted from this device stays; the render says the list may
+        // be out of date, or that it could not be loaded at all.
+        if (active) setLoadError(e ?? new Error('load failed'));
       } finally {
-        if (active && !painted) setLoading(false);
+        if (active) { if (!painted) setLoading(false); setRetrying(false); }
       }
     })();
     return () => { active = false; };
-  }, [cid]);
+  }, [cid, reloadKey]);
+
+  const retry = useCallback(() => { setRetrying(true); setReloadKey(k => k + 1); }, []);
 
   useEffect(() => {
     getCurrentUserAsync()
@@ -227,9 +272,44 @@ export default function MediaGalleryScreen() {
 
   const fmtDate = useCallback((iso: string) => { try { return new Date(iso).toLocaleDateString(); } catch { return ''; } }, []);
 
+  // Encrypted attachments keep their per-file key inside the message body, so
+  // the body has to be read before the store can find it.
+  const stashKey = useCallback(async (m: Message) => {
+    const plain = await decryptFromChat(cid, m.senderId, m.content, m.id);
+    await parseMediaContent(String(m.meta?.attachmentId), plain);
+  }, [cid]);
+
+  // Videos play in the app's media viewer, which resolves the saved copy or
+  // downloads it once. The photo viewer below can only draw images, so a video
+  // opened in it was a blank page.
+  const openVideo = useCallback(async (m: Message) => {
+    const aid = m.meta?.attachmentId;
+    if (!aid || openingRef.current) return;
+    openingRef.current = String(aid);
+    try {
+      if (m.meta?.encrypted) await stashKey(m).catch(() => {});   // no key: the viewer says so
+      router.push({
+        pathname: '/media-viewer',
+        params: {
+          attachmentId: String(aid), msgType: 'video',
+          filename: String(m.meta?.filename || ''), mime: String(m.meta?.mime || ''),
+          isMine: !!meId && String(m.senderId) === meId ? '1' : '',
+          encrypted: m.meta?.encrypted ? '1' : '',
+        },
+      } as any);
+    } finally {
+      // Held briefly so a double tap can't stack two viewers.
+      setTimeout(() => { openingRef.current = null; }, 700);
+    }
+  }, [meId, router, stashKey]);
+
   // Resolve a renderable source for a media message: for encrypted attachments,
   // decrypt the content to recover the per-file key, then return a decrypted
   // local file:// URI; for plaintext, return the auth-gated /uploads URL.
+  //
+  // Through getMedia with `encrypted`, so a photo whose key this device does not
+  // hold stays a placeholder. Resolved without that flag, the raw ciphertext was
+  // downloaded and kept as the photo, and stayed broken even once the key came.
   const resolveSrc = useCallback(async (
     m: Message,
   ): Promise<{ uri: string; headers?: Record<string, string> } | null> => {
@@ -237,14 +317,17 @@ export default function MediaGalleryScreen() {
     if (!aid) return null;
     if (m.meta?.encrypted) {
       try {
-        const plain = await decryptFromChat(cid, m.senderId, m.content, m.id);
-        await parseMediaContent(aid, plain);
-        return await getDecryptedAttachmentUri(aid);
+        await stashKey(m);
+        return {
+          uri: await getMedia(String(aid), {
+            kind: 'image', isMine: !!meId && String(m.senderId) === meId,
+            mime: m.meta?.mime ?? undefined, filename: m.meta?.filename, encrypted: true,
+          }),
+        };
       } catch { return null; }
     }
     return { uri: attachmentUrl(aid), headers: authHeader ? { Authorization: authHeader } : undefined };
-  }, [cid, authHeader]);
-
+  }, [stashKey, authHeader, meId]);
 
   const openFile = useCallback(async (m: Message) => {
     // This used to be Linking.openURL(r.uri), and it could not work either way
@@ -263,13 +346,7 @@ export default function MediaGalleryScreen() {
     openingRef.current = String(aid);
     const filename = m.meta?.fileName || m.meta?.name || m.meta?.filename || 'File';
     try {
-      // Encrypted attachments keep their per-file key inside the message body,
-      // so the body has to be decrypted before the store can find it. Same two
-      // calls resolveSrc makes, and the reason they cannot be skipped here.
-      if (m.meta?.encrypted) {
-        const plain = await decryptFromChat(cid, m.senderId, m.content, m.id);
-        await parseMediaContent(String(aid), plain);
-      }
+      if (m.meta?.encrypted) await stashKey(m);
       const uri = await resolveAttachmentFile({
         attachmentId: String(aid),
         filename,
@@ -300,12 +377,12 @@ export default function MediaGalleryScreen() {
         'Can’t open file',
         e instanceof MediaKeyMissingError
           ? 'This file is end-to-end encrypted and this device no longer holds its key.'
-          : e?.message ?? 'Try again',
+          : friendlyError(e, 'Couldn’t open this file. Please try again.'),
       );
     } finally {
       openingRef.current = null;
     }
-  }, [cid, meId, router]);
+  }, [meId, router, stashKey]);
 
   const renderPhoto = ({ item }: { item: Message }) => (
     <TouchableOpacity style={[s.tile, { width: tileSize, height: tileSize }]} onPress={() => setViewer(item)} activeOpacity={0.8}>
@@ -314,8 +391,13 @@ export default function MediaGalleryScreen() {
   );
 
   const renderVideo = ({ item }: { item: Message }) => (
-    <TouchableOpacity style={[s.tile, { width: tileSize, height: tileSize }]} onPress={() => setViewer(item)} activeOpacity={0.8} accessibilityLabel="Open video">
-      <MediaThumb m={item} style={s.tileImg} resolveSrc={resolveSrc} placeholder={colors.surfaceSolid} />
+    <TouchableOpacity style={[s.tile, { width: tileSize, height: tileSize }]} onPress={() => openVideo(item)} activeOpacity={0.8} accessibilityLabel="Open video">
+      {/* The preview frame that travelled with the message. An <Image> can't
+          decode the video itself, so resolving it here only downloaded every
+          video in full to draw nothing. */}
+      {typeof item.meta?.thumb === 'string' && (
+        <Image source={{ uri: thumbDataUri(item.meta.thumb) }} style={s.tileImg} contentFit="cover" recyclingKey={String(item.id)} />
+      )}
       <View style={s.playBadge}><Ionicons name="play" size={16} color="#fff" /></View>
     </TouchableOpacity>
   );
@@ -369,6 +451,12 @@ export default function MediaGalleryScreen() {
     { id: 'links', label: 'Links', count: links.length },
   ];
 
+  const shownCount = tab === 'photos' ? photos.length : tab === 'videos' ? videos.length : tab === 'files' ? files.length : links.length;
+
+  // Locked and hidden chats are unlocked on the chat screen, not here.
+  const accessBlocked = useChatAccessGuard(cid);
+  if (accessBlocked) return <View style={{ flex: 1, backgroundColor: colors.bg }} />;
+
   return (
     <View style={s.container}>
       <AuroraBackground />
@@ -402,8 +490,15 @@ export default function MediaGalleryScreen() {
         </View>
       )}
 
+      {!loading && loadError != null && shownCount > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn’t refresh. Showing what is saved on this device." onRetry={retry} retrying={retrying} />
+      )}
+
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 40 }} />
+      ) : loadError != null && shownCount === 0 ? (
+        // A failed load is not "No photos shared yet".
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn’t load this chat’s media." onRetry={retry} retrying={retrying} />
       ) : (tab === 'photos' || tab === 'videos') && groupBy !== 'none' ? (
         <SectionList
           sections={sections}

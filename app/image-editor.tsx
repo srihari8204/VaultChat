@@ -6,21 +6,22 @@ import { AuroraBackground } from '../components/ui';
 
 import { BRAND_ACCENT, type Palette } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState, useRef , useMemo} from 'react';
+import React, { useState, useRef, useMemo, useEffect } from 'react';
 import {
   View, TouchableOpacity, StyleSheet, Image, ScrollView,
-  PanResponder, TextInput, Alert, ActivityIndicator,
+  PanResponder, TextInput, Alert, ActivityIndicator, BackHandler,
   Platform, useWindowDimensions } from 'react-native';
 import { useTheme } from '../lib/theme';
 import { useRouter, useLocalSearchParams, Stack } from 'expo-router';
 import * as ImageManipulator from 'expo-image-manipulator';
 import ViewShot from 'react-native-view-shot';
-
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { returnParams } from '../lib/camera/cameraMode';
 
 const DRAW_COLORS = ['#FFFFFF', '#FF3C3C', '#4A9FFF', BRAND_ACCENT, '#FBBF24'];
 const FILTER_LIST = ['Original', 'B&W', 'Warm', 'Cool', 'Vivid'];
+// No "Free": there is no drag-to-crop here, and Apply refused it anyway.
 const CROP_RATIOS = [
-  { label: 'Free', value: null },
   { label: '1:1', value: 1 },
   { label: '4:3', value: 4 / 3 },
   { label: '16:9', value: 16 / 9 },
@@ -32,15 +33,32 @@ type TextOverlay = { id: string; text: string; x: number; y: number; color: stri
 type ToolMode = 'none' | 'crop' | 'rotate' | 'draw' | 'text' | 'filter' | 'adjust';
 
 function useS() {
-  // Reactive size. The module-level Dimensions.get above is captured ONCE at
-  // import and never updates, so it froze the layout at the size the app
-  // launched with. Shadowing it here makes every use in this component follow
-  // rotation; StyleSheet.create keeps the initial value, which is fine for
-  // static rules.
-  const {width: SW, height: SH} = useWindowDimensions();
-
   const { colors } = useTheme();
-  return useMemo(() => makeStyles(colors, SW, SH), [colors, SW, SH]);
+  return useMemo(() => makeStyles(colors), [colors]);
+}
+
+// A text overlay that can be dragged. Its own component so the PanResponder is
+// created once: made afresh on every render, and adding the gesture's running
+// total to the position on every move, the text shot off the canvas.
+function DraggableText({ t, onMove }: { t: TextOverlay; onMove: (id: string, x: number, y: number) => void }) {
+  const live = useRef({ t, onMove });
+  live.current = { t, onMove };
+  const start = useRef({ x: 0, y: 0 });
+  const pan = useRef(
+    PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: () => { start.current = { x: live.current.t.x, y: live.current.t.y }; },
+      onPanResponderMove: (_, g) => live.current.onMove(live.current.t.id, start.current.x + g.dx, start.current.y + g.dy),
+    })
+  ).current;
+  return (
+    <View style={{ position: 'absolute', left: t.x, top: t.y }} {...pan.panHandlers}>
+      <Text style={{ color: t.color, fontSize: t.fontSize, fontWeight: '700', textShadowColor: '#000', textShadowRadius: 3 }}>
+        {t.text}
+      </Text>
+    </View>
+  );
 }
 
 export default function ImageEditorScreen() {
@@ -61,6 +79,17 @@ export default function ImageEditorScreen() {
 
   // Tool mode
   const [activeMode, setActiveMode] = useState<ToolMode>('none');
+
+  // The picture's own size, so the canvas can match its shape. A fixed-shape
+  // canvas letterboxed the photo, and the bars (tinted by any filter) were
+  // captured into the image that got sent.
+  const [imgSize, setImgSize] = useState<{ w: number; h: number } | null>(null);
+  const canvasSize = useMemo(() => {
+    const maxH = SH * 0.55;
+    if (!imgSize) return { width: SW, height: maxH };
+    const k = Math.min(SW / imgSize.w, maxH / imgSize.h);
+    return { width: Math.max(1, Math.round(imgSize.w * k)), height: Math.max(1, Math.round(imgSize.h * k)) };
+  }, [imgSize, SW, SH]);
 
   // Crop
   const [cropRatio, setCropRatio] = useState<number | null>(null);
@@ -85,13 +114,17 @@ export default function ImageEditorScreen() {
   const [contrast, setContrast] = useState(0);
 
   // ── Drawing PanResponder ──
+  // Created once, so it reads the pen through a ref: read from state, every
+  // stroke stayed white at size 3 whatever the colour and size pickers showed.
+  const penRef = useRef({ color: drawColor, width: brushSize });
+  penRef.current = { color: drawColor, width: brushSize };
   const drawPan = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderGrant: (e) => {
         const { locationX, locationY } = e.nativeEvent;
-        setCurrentLine({ points: [{ x: locationX, y: locationY }], color: drawColor, width: brushSize });
+        setCurrentLine({ points: [{ x: locationX, y: locationY }], ...penRef.current });
       },
       onPanResponderMove: (e) => {
         const { locationX, locationY } = e.nativeEvent;
@@ -106,12 +139,29 @@ export default function ImageEditorScreen() {
     })
   ).current;
 
+  // Lines, text, the filter tint and the brightness/contrast washes exist only
+  // in the view, not in the image file.
+  const hasOverlays = lines.length > 0 || textOverlays.length > 0 || activeFilter !== 'Original' || brightness !== 0 || contrast !== 0;
+  const dirty = hasOverlays || imageUri !== (uri || '');
+
+  // Rotate and crop work on the image file, so the overlays are first flattened
+  // into it — otherwise a drawing stayed where it was on screen while the
+  // picture turned or shrank underneath it.
+  const flatten = async (): Promise<string> => {
+    if (!hasOverlays || !viewShotRef.current) return imageUri;
+    const shot: string = await viewShotRef.current.capture();
+    setImageUri(shot);
+    setLines([]); setTextOverlays([]); setActiveFilter('Original'); setBrightness(0); setContrast(0);
+    return shot;
+  };
+
   // ── Rotate ──
   const handleRotate = async () => {
+    if (processing) return;
     setProcessing(true);
     try {
       const result = await ImageManipulator.manipulateAsync(
-        imageUri,
+        await flatten(),
         [{ rotate: 90 }],
         { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG }
       );
@@ -129,13 +179,15 @@ export default function ImageEditorScreen() {
       Alert.alert('Select Ratio', 'Choose a crop ratio first');
       return;
     }
+    if (processing) return;
     setProcessing(true);
     try {
-      // Get image dimensions
-      const imgSize = await new Promise<{ width: number; height: number }>((res) => {
-        Image.getSize(imageUri, (w, h) => res({ width: w, height: h }), () => res({ width: SW, height: SW }));
+      const src = await flatten();
+      // Get image dimensions. A failure is reported; it used to crop as if the
+      // picture were a screen-width square.
+      const { width: iw, height: ih } = await new Promise<{ width: number; height: number }>((res, rej) => {
+        Image.getSize(src, (w, h) => res({ width: w, height: h }), rej);
       });
-      const { width: iw, height: ih } = imgSize;
       let cropW = iw, cropH = ih;
       if (cropRatio >= 1) {
         cropH = Math.min(ih, iw / cropRatio);
@@ -147,7 +199,7 @@ export default function ImageEditorScreen() {
       const originX = Math.max(0, (iw - cropW) / 2);
       const originY = Math.max(0, (ih - cropH) / 2);
       const result = await ImageManipulator.manipulateAsync(
-        imageUri,
+        src,
         [{ crop: { originX, originY, width: cropW, height: cropH } }],
         { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG }
       );
@@ -180,8 +232,10 @@ export default function ImageEditorScreen() {
   const addTextOverlay = () => {
     if (!editingText.trim()) return;
     const id = Date.now().toString();
+    // Placed near the middle of the canvas, whatever its shape (a fixed screen
+    // position fell outside a wide picture's canvas).
     setTextOverlays(prev => [...prev, {
-      id, text: editingText.trim(), x: SW / 2 - 50, y: SH / 3,
+      id, text: editingText.trim(), x: Math.max(0, canvasSize.width / 2 - 50), y: Math.max(0, canvasSize.height / 2 - textFontSize / 2),
       color: textColor, fontSize: textFontSize,
     }]);
     setEditingText('');
@@ -193,60 +247,60 @@ export default function ImageEditorScreen() {
   };
 
   // ── Text drag handler ──
-  const createTextPanResponder = (id: string) =>
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderMove: (_, g) => {
-        setTextOverlays(prev => prev.map(t =>
-          t.id === id ? { ...t, x: t.x + g.dx, y: t.y + g.dy } : t
-        ));
-      },
-    });
+  const moveText = (id: string, x: number, y: number) => {
+    setTextOverlays(prev => prev.map(t => (t.id === id ? { ...t, x, y } : t)));
+  };
 
   // ── Done — capture final image ──
+  const doneRef = useRef(false);
   const handleDone = async () => {
+    if (doneRef.current || processing) return;   // a second tap sent it twice
+    doneRef.current = true;
     setProcessing(true);
     try {
-      let finalUri = imageUri;
+      // With nothing layered over it, the file goes out as it is (the original,
+      // or the full-resolution rotate/crop result). Otherwise the overlays have
+      // to be captured from the view, at screen resolution. Brightness and
+      // contrast were missing from this test, so the preview showed them and the
+      // image that was sent did not.
+      const finalUri = hasOverlays && viewShotRef.current ? await viewShotRef.current.capture() : imageUri;
 
-      // If there are overlays (draw/text/filter), capture via ViewShot
-      if (lines.length > 0 || textOverlays.length > 0 || activeFilter !== 'Original') {
-        if (viewShotRef.current) {
-          finalUri = await viewShotRef.current.capture();
-        }
-      }
-
-      // Apply brightness/contrast via manipulator
-      if (brightness !== 0 || contrast !== 0) {
-        // Approximate brightness via lightness adjustment
-        const result = await ImageManipulator.manipulateAsync(
-          finalUri,
-          [{ resize: { width: SW * 2 } }],
-          { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG }
-        );
-        finalUri = result.uri;
-      }
+      // Opened without a chat to send to: just leave.
+      if (!chatId) { if (router.canGoBack()) router.back(); else router.replace('/(tabs)/chats' as any); return; }
 
       // Hand the edited image back to the chat via the shared capturedUri
       // contract so it's actually sent (a prior router.back()+setParams lost it).
-      router.replace({
+      // dismissTo pops back to the chat that opened the editor and gives it these
+      // params, like the camera; router.replace put a second copy of the chat on
+      // top of that one, so Back led to a duplicate.
+      router.dismissTo({
         pathname: (returnTo || '/chat') as any,
-        params: { chatId, capturedUri: finalUri, capturedType: 'image' },
+        params: returnParams({ chatId }, { uri: finalUri, type: 'image' }),
       });
     } catch {
+      doneRef.current = false;
+      setProcessing(false);
       Alert.alert('Error', 'Failed to save edited image');
     }
-    setProcessing(false);
   };
 
   // ── Cancel ──
   const handleCancel = () => {
+    const leave = () => { if (router.canGoBack()) router.back(); else router.replace('/(tabs)/chats' as any); };
+    if (!dirty) { leave(); return; }
     Alert.alert('Discard Changes?', 'All edits will be lost.', [
-      { text: 'Keep Editing' },
-      { text: 'Discard', style: 'destructive', onPress: () => router.back() },
+      { text: 'Keep Editing', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: leave },
     ]);
   };
+  // The hardware Back button asks the same question instead of silently dropping
+  // the edits.
+  const cancelRef = useRef(handleCancel);
+  cancelRef.current = handleCancel;
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { cancelRef.current(); return true; });
+    return () => sub.remove();
+  }, []);
 
   // ── Undo last draw line ──
   const undoLastLine = () => {
@@ -295,7 +349,8 @@ export default function ImageEditorScreen() {
   ];
 
   return (
-    <View style={styles.container}>
+    // The text box sits at the very bottom, where the keyboard covered it.
+    <KeyboardSafe style={styles.container}>
       <Stack.Screen options={{ headerShown: false }} />
       <AuroraBackground />
 
@@ -305,15 +360,25 @@ export default function ImageEditorScreen() {
           <Text style={styles.topBtnText}>Cancel</Text>
         </TouchableOpacity>
         <Text style={styles.topTitle}>Edit Image</Text>
-        <TouchableOpacity onPress={handleDone} style={[styles.topBtn, styles.doneBtn]}>
+        <TouchableOpacity onPress={handleDone} disabled={processing} style={[styles.topBtn, styles.doneBtn]}>
           {processing ? <ActivityIndicator size="small" color="#FFF" /> : <Text style={styles.doneBtnText}>Done</Text>}
         </TouchableOpacity>
       </View>
 
       {/* Image canvas */}
       <View style={styles.canvasWrapper}>
-        <ViewShot ref={viewShotRef} style={styles.canvas} options={{ format: 'jpg', quality: 0.9 }}>
-          <Image source={{ uri: imageUri }} style={styles.image} resizeMode="contain" />
+        {/* Only what is inside this ViewShot is captured: the photo and what was
+            put on it. Every control lives outside it. */}
+        <ViewShot ref={viewShotRef} style={[styles.canvas, canvasSize]} options={{ format: 'jpg', quality: 0.9 }}>
+          <Image
+            source={{ uri: imageUri }}
+            style={styles.image}
+            resizeMode="contain"
+            onLoad={(e) => {
+              const src = e.nativeEvent?.source;
+              if (src?.width > 0 && src?.height > 0) setImgSize({ w: src.width, h: src.height });
+            }}
+          />
 
           {/* Filter overlay */}
           {activeFilter !== 'Original' && <View style={[StyleSheet.absoluteFill, getFilterOverlay()]} pointerEvents="none" />}
@@ -325,10 +390,11 @@ export default function ImageEditorScreen() {
             }]} pointerEvents="none" />
           )}
 
-          {/* Contrast overlay */}
-          {contrast > 0 && (
+          {/* Contrast overlay — a mid-grey wash flattens it for the negative steps,
+              which used to change nothing on screen or in the result */}
+          {contrast !== 0 && (
             <View style={[StyleSheet.absoluteFill, {
-              backgroundColor: `rgba(0,0,0,${contrast / 400})`,
+              backgroundColor: contrast > 0 ? `rgba(0,0,0,${contrast / 400})` : `rgba(128,128,128,${Math.abs(contrast) / 200})`,
               opacity: 0.5,
             }]} pointerEvents="none" />
           )}
@@ -338,17 +404,7 @@ export default function ImageEditorScreen() {
           {currentLine && renderDrawLines([currentLine])}
 
           {/* Text overlays */}
-          {textOverlays.map(t => (
-            <View
-              key={t.id}
-              style={{ position: 'absolute', left: t.x, top: t.y }}
-              {...createTextPanResponder(t.id).panHandlers}
-            >
-              <Text style={{ color: t.color, fontSize: t.fontSize, fontWeight: '700', textShadowColor: '#000', textShadowRadius: 3 }}>
-                {t.text}
-              </Text>
-            </View>
-          ))}
+          {textOverlays.map(t => <DraggableText key={t.id} t={t} onMove={moveText} />)}
 
           {/* Drawing touch area */}
           {activeMode === 'draw' && (
@@ -533,14 +589,11 @@ export default function ImageEditorScreen() {
           <Text style={styles.processingText}>Processing...</Text>
         </View>
       )}
-    </View>
+    </KeyboardSafe>
   );
 }
 
-// Width/height are threaded in from useWindowDimensions() rather than read
-// from a module-level Dimensions.get(): orientation is 'default', so a frozen
-// value survived rotation, folds and split-screen resizes.
-const makeStyles = (c: Palette, SW: number, SH: number) => StyleSheet.create({
+const makeStyles = (c: Palette) => StyleSheet.create({
   container: { flex: 1, backgroundColor: c.bg },
   topBar: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingTop: Platform.OS === 'ios' ? 56 : 40, paddingHorizontal: 16, paddingBottom: 12, backgroundColor: c.surfaceSolid },
   topBtn: { minHeight: 44, justifyContent: 'center', paddingVertical: 6, paddingHorizontal: 14 },
@@ -548,8 +601,11 @@ const makeStyles = (c: Palette, SW: number, SH: number) => StyleSheet.create({
   topTitle: { color: c.text, fontSize: 17, fontWeight: '700' },
   doneBtn: { backgroundColor: c.accent, borderRadius: 8 },
   doneBtnText: { color: '#FFF', fontSize: 16, fontWeight: '700' },
-  canvasWrapper: { flex: 1, justifyContent: 'center', alignItems: 'center' },
-  canvas: { width: SW, height: SH * 0.55, justifyContent: 'center', alignItems: 'center', overflow: 'hidden' },
+  // overflow hidden: with the keyboard up this area is shorter than the canvas.
+  canvasWrapper: { flex: 1, justifyContent: 'center', alignItems: 'center', overflow: 'hidden' },
+  // Black behind the photo, so a transparent PNG flattens to JPEG predictably.
+  // Its size is canvasSize, the picture's own shape.
+  canvas: { justifyContent: 'center', alignItems: 'center', overflow: 'hidden', backgroundColor: '#000' },
   image: { width: '100%', height: '100%' },
   toolbar: { backgroundColor: c.card, borderTopWidth: 1, borderTopColor: 'rgba(74,159,255,0.1)', paddingVertical: 10 },
   toolRow: { flexDirection: 'row', paddingHorizontal: 12, gap: 6 },

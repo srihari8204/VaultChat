@@ -18,7 +18,9 @@ export function normalizeOrderStatus(s: string): OrderStatus {
 // remains for call sites that predate the tax engine.
 export function formatMoney(n: number, symbol = '₹'): string {
   const v = Math.round((Number(n) || 0) * 100) / 100;
-  return symbol + v.toLocaleString('en-IN', { maximumFractionDigits: 2 });
+  // Lakh grouping (1,00,000) is right for rupees only.
+  const digits = Math.abs(v).toLocaleString(symbol === '₹' ? 'en-IN' : 'en-US', { maximumFractionDigits: 2 });
+  return (v < 0 ? '-' : '') + symbol + digits;
 }
 
 /**
@@ -345,15 +347,16 @@ export function couponDiscount(subtotal: number, coupon?: CouponLike | null): nu
   return Math.round(Math.min(d, subtotal) * 100) / 100;
 }
 
-export function couponLabel(c: CouponLike & { code?: string }): string {
-  const off = c.kind === 'percent' ? `${c.value}% off` : `${formatINR(c.value)} off`;
-  const min = c.minOrder > 0 ? ` over ${formatINR(c.minOrder)}` : '';
+// `symbol` is the currency of the shop that issued the coupon.
+export function couponLabel(c: CouponLike & { code?: string }, symbol = '₹'): string {
+  const off = c.kind === 'percent' ? `${c.value}% off` : `${formatMoney(c.value, symbol)} off`;
+  const min = c.minOrder > 0 ? ` over ${formatMoney(c.minOrder, symbol)}` : '';
   return `${off}${min}`;
 }
 
 // ★★★★☆ for a 0–5 rating.
 export function starText(rating: number): string {
-  const full = Math.round(rating);
+  const full = Math.max(0, Math.min(5, Math.round(Number(rating) || 0)));
   return '★★★★★'.slice(0, full) + '☆☆☆☆☆'.slice(0, 5 - full);
 }
 
@@ -370,14 +373,29 @@ export interface ParsedProduct { name: string; brand: string; unit: string; pric
 //   "Aashirvaad Atta 5kg 285"                (name … trailing price)
 //   "Aashirvaad Atta, Aashirvaad, 5kg, 285"  (name, brand, unit, price — commas)
 //   "Tata Salt, 20"                          (name, price)
+//   "Pressure Cooker 5L ₹1,450"              (a price with its own commas)
+const GROUPED = '\\d{1,3}(?:,\\d{2,3})*,\\d{3}(?:\\.\\d+)?';
+const CURRENCY = '(?:₹|rs\\.?|inr|[$€£¥])?\\s*';
+const TRAILING_PRICE = new RegExp(`^(.*?)(?:\\s+|\\s*(?=[₹$€£¥]))${CURRENCY}(${GROUPED}|\\d+(?:\\.\\d+)?)(?:\\s*/-)?$`, 'i');
+const LAST_FIELD_GROUPED = new RegExp(`^(.*?),\\s+${CURRENCY}(${GROUPED})(?:\\s*/-)?$`, 'i');
+
 export function parseBulkProducts(text: string): ParsedProduct[] {
   const out: ParsedProduct[] = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
     if (!line) continue;
     let name = '', brand = '', unit = '', price = 0;
-    if (line.includes(',')) {
-      const p = line.split(',').map((x) => x.trim());
+    // A comma inside the trailing price ("1,450") separates thousands, not
+    // fields: splitting on it saved "Pressure Cooker 5L ₹1" at ₹450.
+    const m = TRAILING_PRICE.exec(line);
+    if (m && !m[1].includes(',')) {
+      name = m[1].trim(); price = num(m[2]);
+    } else if (line.includes(',')) {
+      let p = line.split(',').map((x) => x.trim());
+      // Only when every other comma is followed by a space; "Eggs,Farm,12,500"
+      // cannot be told apart from unit 12, price 500, and stays as fields.
+      const g = LAST_FIELD_GROUPED.exec(line);
+      if (g && !/,\S/.test(g[1])) p = [...g[1].split(',').map((x) => x.trim()), g[2].replace(/,/g, '')];
       name = p[0] ?? '';
       const last = Number((p[p.length - 1] ?? '').replace(/[₹,\s]/g, ''));
       if (p.length >= 2 && Number.isFinite(last)) {
@@ -389,9 +407,7 @@ export function parseBulkProducts(text: string): ParsedProduct[] {
         unit = p[2] ?? '';
       }
     } else {
-      const m = line.match(/^(.*?)[\s₹]+(\d+(?:\.\d+)?)\s*$/);
-      if (m) { name = m[1].trim(); price = Number(m[2]); }
-      else { name = line; }
+      name = line;
     }
     if (name) out.push({ name, brand, unit, price: Number.isFinite(price) ? price : 0 });
   }

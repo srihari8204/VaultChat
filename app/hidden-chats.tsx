@@ -27,6 +27,10 @@ import {
 } from '../lib/chatService';
 import { AuroraBackground } from '../components/ui';
 import { initialOf } from '../lib/format';
+import { getLock } from '../lib/chatLock';
+import { grantChatAccess } from '../lib/sessionLock';
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { LoadError } from '../components/ui/LoadError';
 
 const MAX_ATTEMPTS = 5;
 
@@ -99,7 +103,7 @@ function PinGate({
   }, [busy, pin, attempts, onPass, router]);
 
   return (
-    <View style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
+    <KeyboardSafe style={[S.screen, S.center, { paddingHorizontal: 32 }]}>
       <AuroraBackground />
       <Text style={S.gateIcon}>🔒</Text>
       <Text style={S.gateTitle}>Enter your PIN</Text>
@@ -135,7 +139,7 @@ function PinGate({
           {busy ? <ActivityIndicator color="#fff" /> : <Text style={S.gateUnlockTxt}>Unlock</Text>}
         </TouchableOpacity>
       </View>
-    </View>
+    </KeyboardSafe>
   );
 }
 
@@ -146,15 +150,15 @@ function HiddenList({ router }: { router: any }) {
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const authHeader = useAuthHeader();
-  const [error,      setError]      = useState<string | null>(null);
+  const [loadError,  setLoadError]  = useState<unknown>(null);
 
   const load = useCallback(async () => {
     try {
       const list = await listChats({ includeHidden: true });
       setRows(list);
-      setError(null);
-    } catch (e: any) {
-      setError(e?.message ?? 'Failed to load');
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e);   // rows from an earlier load stay on screen
     }
   }, []);
 
@@ -168,7 +172,12 @@ function HiddenList({ router }: { router: any }) {
     setRefreshing(false);
   }, [load]);
 
-  const onOpen = useCallback((id: string) => {
+  const onOpen = useCallback(async (id: string) => {
+    // The PIN was entered on this screen, so the chat must not ask for it again.
+    // A chat that ALSO has its own lock still has to pass that one: the chat
+    // screen grants the access then.
+    const ownLock = await getLock(id).catch(() => true);
+    if (!ownLock) grantChatAccess(id);
     router.push({ pathname: '/chat', params: { id } } as any);
   }, [router]);
 
@@ -204,9 +213,13 @@ function HiddenList({ router }: { router: any }) {
         <Text style={S.title}>Hidden chats</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {loadError != null && rows.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh your hidden chats." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && loadError != null ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your hidden chats." onRetry={onRefresh} retrying={refreshing} />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>Nothing hidden</Text>
           <Text style={S.emptySub}>

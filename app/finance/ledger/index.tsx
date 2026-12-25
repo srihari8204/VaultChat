@@ -3,7 +3,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
-import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Animated } from 'react-native';
+import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Animated, AppState, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -12,7 +12,9 @@ import { FinHeader, Segment, Pill, EmptyState, LoadingState, ErrorState } from '
 import { useLoadStatus } from '../../../components/finance/useLoad';
 import { useMe } from '../../../components/finance/useMe';
 import { formatINR, PERIOD_LABEL } from '../../../utils/financeFormat';
-import { listLedger, deleteLedger, restoreLedger, type LedgerEntry } from '../../../db/ledger';
+import { listLedger, deleteLedger, type LedgerEntry } from '../../../db/ledger';
+import { ledgerStatus } from '../../../components/finance/calc';
+import { dropRemindersOf } from '../../../components/finance/notify';
 
 type Filter = 'all' | 'lend' | 'borrow';
 
@@ -30,15 +32,43 @@ export default function LedgerList() {
   const [rows, setRows] = useState<LedgerEntry[]>([]);
   const [pendingDelete, setPendingDelete] = useState<LedgerEntry | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pending = useRef<LedgerEntry | null>(null);   // same entry as pendingDelete, readable from timers
   const snack = useRef(new Animated.Value(0)).current;
 
   const { status, begin, done, fail } = useLoadStatus();
   const reload = useCallback(() => {
     if (!me) return;
     begin();
-    listLedger(me.id).then(r => { setRows(r); done(); }).catch(fail);
+    // a ledger waiting out its undo window is still in the database — keep it hidden
+    listLedger(me.id).then(r => { setRows(r.filter(x => x.id !== pending.current?.id)); done(); }).catch(fail);
   }, [me, begin, done, fail]);
-  useFocusEffect(reload);
+
+  // The row stays in the database until its undo window ends; this ends it.
+  const commitPending = useCallback(() => {
+    if (timer.current) { clearTimeout(timer.current); timer.current = null; }
+    const e = pending.current;
+    if (!e) return;
+    pending.current = null;
+    setPendingDelete(null);
+    deleteLedger(e.id).then(() => dropRemindersOf('ledger', e.id).catch(() => {})).catch(() => {
+      reload();
+      Alert.alert('Could not delete', `${e.name} is still in your Ledger Book. Please try again.`);
+    });
+  }, [reload]);
+
+  // FLUSH ON THE WAY OUT. A pending delete is a decision the user already made;
+  // leaving is not an undo. Leaving means forward as well as back, and the app
+  // going to the background: the ledger is hidden here but still in the
+  // database, so every other screen would go on showing it, and a timer that
+  // never fires (the app is closed) would bring it back here.
+  useFocusEffect(useCallback(() => {
+    reload();
+    return commitPending;
+  }, [reload, commitPending]));
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (st) => { if (st === 'background') commitPending(); });
+    return () => sub.remove();
+  }, [commitPending]);
 
   const shown = useMemo(
     () => (filter === 'all' ? rows : rows.filter(r => r.direction === filter)),
@@ -46,42 +76,25 @@ export default function LedgerList() {
   );
 
   const askDelete = (e: LedgerEntry) => {
+    // COMMIT THE PREVIOUS ONE FIRST (2026-09-17). Only ONE delete can be
+    // undoable at a time, so the earlier one is committed, not dropped: just
+    // clearing its timer silently brought it back on the next reload.
+    commitPending();
     // optimistic remove + start the 30s undo window
     setRows(prev => prev.filter(r => r.id !== e.id));
-    // COMMIT THE PREVIOUS ONE FIRST (2026-09-17). This used to be a bare
-    // clearTimeout, which cancelled the pending finalizeDelete WITHOUT running
-    // it — so deleting two entries inside 30s removed both from the list but
-    // only ever deleted the second. The first silently came back on the next
-    // reload, after the user had been told it was gone. Only ONE delete can be
-    // undoable at a time, so the earlier one is committed, not dropped.
-    if (timer.current) { clearTimeout(timer.current); if (pendingDelete) finalizeDelete(pendingDelete.id); }
+    pending.current = e;
     setPendingDelete(e);
+    snack.setValue(0);
     Animated.timing(snack, { toValue: 1, duration: 180, useNativeDriver: true }).start();
-    timer.current = setTimeout(() => finalizeDelete(e.id), 30000);
-  };
-
-  // FLUSH ON THE WAY OUT. The 30s timer dies with the screen, so leaving inside
-  // the window abandoned a delete the snackbar had already reported as done —
-  // the row reappeared on the next visit. A pending delete is a decision the
-  // user already made; unmounting is not an undo.
-  const pendingRef = useRef<LedgerEntry | null>(null);
-  pendingRef.current = pendingDelete;
-  useEffect(() => () => {
-    if (timer.current) clearTimeout(timer.current);
-    const p = pendingRef.current;
-    if (p) deleteLedger(p.id).catch(() => {});
-  }, []);
-  const finalizeDelete = (id: string) => {
-    deleteLedger(id).catch(() => {});
-    setPendingDelete(null);
-    Animated.timing(snack, { toValue: 0, duration: 180, useNativeDriver: true }).start();
+    timer.current = setTimeout(commitPending, 30000);
   };
   const undo = () => {
-    if (!pendingDelete) return;
+    if (!pending.current) return;
     if (timer.current) clearTimeout(timer.current);
-    restoreLedger(pendingDelete).finally(reload);
+    timer.current = null;
+    pending.current = null;
     setPendingDelete(null);
-    Animated.timing(snack, { toValue: 0, duration: 180, useNativeDriver: true }).start();
+    reload();   // nothing was deleted yet: the row only has to be shown again
   };
 
   return (
@@ -107,7 +120,7 @@ export default function LedgerList() {
         ) : shown.length === 0 ? (
           <EmptyState icon="book-outline" title="No ledgers yet" sub="Add your first lend or borrow entry to start tracking." />
         ) : shown.map(e => {
-          const sc = STATUS_COLORS[e.status];
+          const sc = STATUS_COLORS[ledgerStatus(e)];
           const lent = e.direction === 'lend';
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}
@@ -139,7 +152,7 @@ export default function LedgerList() {
             </TouchableOpacity>
           );
         })}
-        {shown.length > 0 && <Text style={s.hint}>Long-press a ledger to delete (30-second undo)</Text>}
+        {shown.length > 0 && <Text style={s.hint}>Long-press a ledger to delete (30-second undo on this screen)</Text>}
         <View style={{ height: 90 }} />
       </ScrollView>
 

@@ -382,6 +382,16 @@ export type RefreshOutcome = 'ok' | 'terminal' | 'transient';
 /** Refresh is not allowed to hang forever — see F09. */
 const REFRESH_TIMEOUT_MS = 15_000;
 
+/**
+ * The last 'terminal' was not a revocation: nobody ended the session, its token
+ * was already used up (the answer to an earlier refresh never arrived, and the
+ * server had rotated by then) or had passed its 30 days. The user must sign in
+ * again, but erasing the phone is the answer to a REVOKED session. Here it
+ * destroyed the message history, notes attachments and local backups of someone
+ * who only went through a tunnel, or came back from a long holiday.
+ */
+let endedUnrevoked = false;
+
 let refreshInFlight: Promise<RefreshOutcome> | null = null;
 function tryRefresh(): Promise<RefreshOutcome> {
   if (!refreshInFlight) {
@@ -405,9 +415,10 @@ async function doRefresh(): Promise<RefreshOutcome> {
   // and report the failure as retryable instead.
   if (!refresh) {
     if (await sealedSessionLocked()) {
-      try { router.replace('/app-lock' as any); } catch {}
+      try { require('./sessionLock').holdAt('/app-lock'); router.replace('/app-lock' as any); } catch {}
       return 'transient';
     }
+    endedUnrevoked = true;
     return 'terminal';
   }
 
@@ -424,6 +435,15 @@ async function doRefresh(): Promise<RefreshOutcome> {
       signal: ctl.signal,
     });
     if (revision !== tokenRevision) return 'transient';
+    if (!res.ok) {
+      // Only OUR server can end a session, and it always says { error: "…" }. A
+      // hotel Wi-Fi login page, a proxy or a firewall also answers 401 and 403,
+      // and each of those used to erase the account from the phone.
+      const refusal: any = await res.json().catch(() => null);
+      if (revision !== tokenRevision) return 'transient';
+      if (typeof refusal?.error !== 'string') return 'transient';
+      endedUnrevoked = refusal.reason === 'rotated' || refusal.reason === 'expired';
+    }
     // 401/403 is the server telling us this token is dead. A 5xx is the server
     // having a bad time and says nothing about the token; 429 likewise.
     if (res.status === 401 || res.status === 403) return 'terminal';
@@ -489,6 +509,7 @@ async function endSessionAndBounce(expectedUserId?: string): Promise<void> {
     // takes. purgeAccountData() starts with the same two calls.
     //
     try {
+      require('./sessionLock').holdAt('/onboard');   // signed out: no screen of the app opens from here on
       // expo-router's imperative router is safe outside React components.
       //
       // resetTo, not replace: replace() swaps only the TOP history entry, so a
@@ -499,6 +520,18 @@ async function endSessionAndBounce(expectedUserId?: string): Promise<void> {
       resetTo('/onboard');
     } catch (err) {
       console.warn('[api] could not redirect after session end:', (err as any)?.message);
+    }
+    // Not a revocation (see endedUnrevoked): end the session, keep the data for
+    // the same user signing back in. Whose it is gets recorded first, so a
+    // different account is asked before it is erased (lib/accountData.ts).
+    if (endedUnrevoked) {
+      endedUnrevoked = false;
+      const user = tokenSubject(await getAccessToken().catch(() => null));
+      await require('./accountData').adoptCurrentOwner(user).catch(() => {});
+      await clearTokens().catch(() => {});
+      await setCachedUser(null).catch(() => {});
+      try { require('./socket').disconnect(); } catch {}
+      return;
     }
     // REDIRECT FIRST, PURGE AFTER — AND DO NOT AWAIT IT HERE. 2026-09-17.
     //
@@ -519,8 +552,9 @@ async function endSessionAndBounce(expectedUserId?: string): Promise<void> {
     // Dynamic require: authService imports this module at the top, so a static
     // import would close a cycle.
     try {
-      void require('../app/(constants)/authService').purgeAccountData()
+      const purge = require('../app/(constants)/authService').purgeAccountData()
         .catch(async () => { await clearTokens().catch(() => {}); await setCachedUser(null).catch(() => {}); });
+      require('./accountData').signInAfter(purge);
     } catch { await clearTokens().catch(() => {}); await setCachedUser(null).catch(() => {}); }
   })();
   try { await sessionEndingPromise; } finally {

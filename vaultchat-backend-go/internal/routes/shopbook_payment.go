@@ -302,6 +302,21 @@ func sbSetCreditLimit(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, http.StatusBadRequest, "creditLimit must be ≥ 0")
 		return
 	}
+	// Same rule as the ledger. The row written here is what sbRecordPayment
+	// accepts as proof of a relationship, so without this any user id could be
+	// turned into "a customer" and then have money posted against it.
+	var related bool
+	if err := db.Pool.QueryRow(ctx, `
+		SELECT EXISTS(SELECT 1 FROM shopbook_order  WHERE shop_id=$1 AND customer_user_id=$2)
+		    OR EXISTS(SELECT 1 FROM shopbook_ledger WHERE shop_id=$1 AND customer_user_id=$2)`,
+		shopID, custID).Scan(&related); err != nil {
+		httpx.Err(w, http.StatusInternalServerError, "db error")
+		return
+	}
+	if !related {
+		httpx.Err(w, http.StatusForbidden, "That customer has no account with your shop yet")
+		return
+	}
 	tag, err := db.Pool.Exec(ctx, `
 		INSERT INTO shopbook_customer (shop_id, customer_user_id, credit_limit, note)
 		VALUES ($1,$2,`+sbAmt("$3")+`,$4)

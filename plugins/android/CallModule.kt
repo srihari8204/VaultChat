@@ -2,15 +2,19 @@ package com.vaultchat.app.calls
 
 import android.app.NotificationManager
 import android.content.Context
+import android.content.Intent
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import com.facebook.react.bridge.Arguments
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.google.firebase.messaging.FirebaseMessaging
+import java.lang.ref.WeakReference
 
 /**
  * JS bridge for the call subsystem.
@@ -23,12 +27,65 @@ import com.google.firebase.messaging.FirebaseMessaging
  *   setApiContext(baseUrl, accessToken)                         — lets the native
  *       FCM service fetch the caller DP for the ring notification.
  *   dismissIncoming()                                           — cancel the ring.
+ *   quietIncoming()                                             — the in-app ring
+ *       screen is up: silence the notification, but the call is still undecided.
  *   consumeDeclinedCall()                                       — read a decline
  *       made from the notification while the app was killed.
+ *   consumePendingCallLog()                                     — rings that ended
+ *       without the app (missed / declined), for the in-app call log.
+ *   setOverLockScreen(active)                                   — a call screen is
+ *       (not) in front; see there.
+ *   forgetAccount()                                             — sign-out.
  */
 class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     override fun getName() = "VaultCalls"
+
+    companion object {
+        @Volatile private var live = WeakReference<CallModule>(null)
+        @Volatile private var callScreenUp = false
+
+        private val main = Handler(Looper.getMainLooper())
+        private val ringOver = Runnable { ringOverLockScreen(false) }
+
+        /** The ring notification appeared (or went away) while the app is in memory. */
+        fun ringOverLockScreen(ringing: Boolean) {
+            main.removeCallbacks(ringOver)
+            // A ring that simply times out (35 s) tells no one.
+            if (ringing) main.postDelayed(ringOver, 40_000L)
+            try { live.get()?.applyOverLockScreen(ringing || callScreenUp) } catch (_: Throwable) {}
+        }
+    }
+
+    init { live = WeakReference(this) }
+
+    /**
+     * Only a CALL may be seen over the phone's lock screen.
+     *
+     * The manifest gives MainActivity showWhenLocked, so a call can be answered
+     * without the phone's PIN — but this app is one activity, so the attribute
+     * covered every screen: lock the phone on an open chat, press the power
+     * button, and the chat was there to read and write in, with no PIN asked.
+     * JS turns it off whenever no call screen is in front, and the messaging
+     * service turns it back on for the next ring. The manifest attribute stays:
+     * it is what covers a launch from a killed app.
+     */
+    @ReactMethod
+    fun setOverLockScreen(active: Boolean) {
+        callScreenUp = active
+        applyOverLockScreen(active)
+    }
+
+    private fun applyOverLockScreen(active: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O_MR1) return
+        val act: android.app.Activity = getCurrentActivity() ?: return
+        act.runOnUiThread {
+            try {
+                act.setShowWhenLocked(active)
+                act.setTurnScreenOn(active)
+            } catch (_: Throwable) {}
+        }
+    }
 
     // ── Device-default ringtone for the in-app incoming-call screen ──
     private var ringtone: Ringtone? = null
@@ -70,8 +127,20 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
             .cancel(VaultCallMessagingService.INCOMING_NOTIF_ID)
         // Mark the ring as handled so a later call_cancelled doesn't post a
         // "missed call" for a call we actually answered.
-        reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
-            .edit().remove("ring_callId").apply()
+        VaultCallMessagingService.forgetRing(
+            reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE))
+    }
+
+    /**
+     * The in-app ring screen has taken over the ringing. The notification goes,
+     * or both would ring at once — but who is calling is kept, so a call that
+     * then ends unanswered while the app is behind something else still becomes
+     * a "Missed call".
+     */
+    @ReactMethod
+    fun quietIncoming() {
+        (reactApplicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
+            .cancel(VaultCallMessagingService.INCOMING_NOTIF_ID)
     }
 
     @ReactMethod
@@ -95,12 +164,50 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
             .apply()
     }
 
+    /** "callId|callerId|epochMs" of a decline the caller has not been told about, once. */
     @ReactMethod
     fun consumeDeclinedCall(promise: Promise) {
         val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
         val id = prefs.getString("declined_call", null)
         if (id != null) prefs.edit().remove("declined_call").apply()
         promise.resolve(id)
+    }
+
+    /**
+     * Rings that ended while JS was not running (see
+     * VaultCallMessagingService.appendPendingLog), as a JSON array string, or
+     * null. Read once: JS moves them into the in-app call log.
+     */
+    @ReactMethod
+    fun consumePendingCallLog(promise: Promise) {
+        val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
+        // A ring nobody cancelled (a group's never is, and a 1:1 cancel push can
+        // be lost) ends when its notification times out, which tells no one.
+        val rangAt = prefs.getLong("ring_at", 0L)
+        if (rangAt > 0L && System.currentTimeMillis() - rangAt > 60_000L) {
+            VaultCallMessagingService.appendPendingLog(reactApplicationContext, "missed", rangAt)
+            VaultCallMessagingService.forgetRing(prefs)
+        }
+        val json = prefs.getString(VaultCallMessagingService.KEY_PENDING_LOG, null)
+        if (json != null) prefs.edit().remove(VaultCallMessagingService.KEY_PENDING_LOG).apply()
+        promise.resolve(json)
+    }
+
+    /**
+     * Sign-out: drop everything kept here for the account that is leaving — chat
+     * names, the access token, the last caller, unread counts, calls not yet
+     * handed to JS. The next account on this phone must not inherit them.
+     */
+    @ReactMethod
+    fun forgetAccount() {
+        try {
+            val prefs = reactApplicationContext.getSharedPreferences(VaultCallMessagingService.PREFS, Context.MODE_PRIVATE)
+            val editor = prefs.edit()
+            for (key in prefs.all.keys) {
+                if (key != VaultCallMessagingService.KEY_FCM && key != "api_base") editor.remove(key)
+            }
+            editor.apply()
+        } catch (_: Throwable) {}
     }
 
     /**
@@ -114,6 +221,13 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
         val intent = getCurrentActivity()?.intent
         val action = intent?.getStringExtra("vc_action")
         if (intent == null || action == null) {
+            promise.resolve(null)
+            return
+        }
+        // Reopened from the recents list after the process was killed: Android
+        // hands the activity the last intent it was given, extras included, so a
+        // call that rang hours ago opened the ringing screen again.
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
             promise.resolve(null)
             return
         }
@@ -139,6 +253,25 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
             promise.resolve(map)
             return
         }
+        // Missed-call notification: the call log.
+        if (action == "open_calls") {
+            val map = Arguments.createMap()
+            map.putString("action", action)
+            intent.removeExtra("vc_action")
+            promise.resolve(map)
+            return
+        }
+        // A push that came through Expo (Shop Book, channel, vehicle, alert):
+        // its own data decides where the tap goes (lib/push.ts routePushTap).
+        if (action == "open_push") {
+            val map = Arguments.createMap()
+            map.putString("action", action)
+            map.putString("pushData", intent.getStringExtra("vc_push_data"))
+            intent.removeExtra("vc_action")
+            intent.removeExtra("vc_push_data")
+            promise.resolve(map)
+            return
+        }
         val callId = intent.getStringExtra("callId")
         if (callId == null) {
             promise.resolve(null)
@@ -150,6 +283,7 @@ class CallModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaMo
         map.putString("callerId", intent.getStringExtra("callerId"))
         map.putString("callerName", intent.getStringExtra("callerName"))
         map.putBoolean("isVideo", intent.getBooleanExtra("isVideo", false))
+        map.putBoolean("isGroup", intent.getBooleanExtra("isGroup", false))
         // Consume so it fires only once.
         intent.removeExtra("vc_action")
         intent.removeExtra("callId")

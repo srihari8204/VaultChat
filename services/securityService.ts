@@ -148,7 +148,10 @@ const EMULATOR_WAIVED = new Set<string>([
 async function checkNativeShield(): Promise<ThreatDetail[] | null> {
   const { hasNativeShield, collectNativeSignals } = await import('./security/deviceSecurity/nativeSecurity');
   if (!hasNativeShield()) return null;
-  const { signals } = await collectNativeSignals(Platform.OS as 'android' | 'ios');
+  const { signals, evaluatedTypes } = await collectNativeSignals(Platform.OS as 'android' | 'ios');
+  // Nothing evaluated = the scan failed. That is not "no threats": the caller
+  // falls back to the DeviceInfo checks.
+  if (!evaluatedTypes.length) return null;
   const waive = await isEmulatorTestRig();
   return signals
     .filter(s => !(waive && EMULATOR_WAIVED.has(s.type)))
@@ -246,11 +249,15 @@ async function checkEmulator(): Promise<ThreatDetail[]> {
  * The real purge already existed for sign-out; a compromised device wants
  * exactly the same thing, so it calls it instead of keeping a second list that
  * can rot the same way.
+ *
+ * Plus what a sign-out keeps for its owner — the notes key and the Vault PIN —
+ * which survived until 2026-12-25 although /blocked says they are gone.
  */
 export async function wipeAllKeys(): Promise<void> {
   // Dynamic require: authService pulls in Google Sign-In and lib/api, and this
   // module is imported on the launch path (app/_layout runSecurityCheck).
   try { await require('../app/(constants)/authService').purgeAccountData(); } catch {}
+  try { await require('../lib/accountData').eraseDeviceOnlyData(); } catch {}
 }
 
 // ─────────────────────────────────────────────────────────────

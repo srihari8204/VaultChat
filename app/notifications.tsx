@@ -1,15 +1,18 @@
-import { HEADER_TOP } from '../constants/layout';
+import { HEADER_TOP, SCREEN_BOTTOM } from '../constants/layout';
 import { Ionicons } from '@expo/vector-icons';
 import { LinearGradient } from 'expo-linear-gradient';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useEffect, useRef, useState, useCallback , useMemo, type ComponentProps } from 'react';
-import { Alert, Animated, Easing, ActivityIndicator, ScrollView, StyleSheet, Switch, TouchableOpacity, View } from 'react-native';
+import { Alert, Animated, Easing, ActivityIndicator, Linking, ScrollView, StyleSheet, Switch, TouchableOpacity, View } from 'react-native';
 import { brandAlpha, type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { AppText as Text, AuroraBackground } from '../components/ui';
 import { readCache, writeCache } from '../lib/localCache';
 import * as Location from 'expo-location';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { LoadError } from '../components/ui/LoadError';
+import { friendlyError } from '../lib/friendlyError';
+import { sosPosition, sosLocationLine } from '../lib/currentPosition';
 import {
   sendSOS, listSOSHistory, listTrustedContacts, getSettings, updateSettings,
   type SOSHistoryItem, type TrustedContact, type UserSettings,
@@ -29,12 +32,15 @@ const NAV: { id: string; icon: IoniconName; label: string; route: string }[] = [
   { id: 'alerts', icon: 'notifications-outline', label: 'Alerts', route: '/notifications' },
 ];
 
+// Only settings the server applies: profilePhotoVisible is stored, but nothing
+// reads it when a photo is served, so it is not offered as a switch.
 const SETTING_DEFS: { key: keyof UserSettings; title: string; desc: string; icon: IoniconName }[] = [
   { key:'discoverable',        title:'Discoverable',  desc:'Let others find you by phone or handle', icon:'search-outline' },
   { key:'lastSeenVisible',     title:'Last Seen',     desc:'Show your last-seen time to contacts',   icon:'eye-outline' },
   { key:'readReceipts',        title:'Read Receipts', desc:'Send read receipts in your chats',       icon:'checkmark-done-outline' },
-  { key:'profilePhotoVisible', title:'Profile Photo', desc:'Show your profile photo to others',      icon:'person-circle-outline' },
 ];
+
+type AlertsCache = { sos?: SOSHistoryItem[]; contacts?: TrustedContact[]; settings?: UserSettings | null };
 
 function fmtTime(iso: string): string {
   const d = Date.now() - new Date(iso).getTime();
@@ -51,11 +57,18 @@ function NotificationsContent() {
   const { colors } = useTheme();
   const router=useRouter();
   const [activeTab,setActiveTab]=useState<'alerts'|'settings'|'panic'>('alerts');
-  const [navTab,setNavTab]=useState('alerts');
+  const navTab='alerts';   // this screen is the Alerts tab of the bar below
   const [sos,setSos]=useState<SOSHistoryItem[]>([]);
   const [contacts,setContacts]=useState<TrustedContact[]>([]);
   const [settings,setSettings]=useState<UserSettings|null>(null);
   const [loading,setLoading]=useState(true);
+  // What could not be loaded and is not covered by a saved copy either.
+  const [loadErr,setLoadErr]=useState<{ sos?: unknown; contacts?: unknown; settings?: unknown }>({});
+  // True once the server itself has answered the contacts request. Only then
+  // does an empty list really mean "no trusted contacts".
+  const [contactsConfirmed,setContactsConfirmed]=useState(false);
+  const sendingRef=useRef(false);
+  const alive=useRef(true);
   const [panicArmed,setPanicArmed]=useState(false);
   const [panicCountdown,setPanicCountdown]=useState(0);
   const [sending,setSending]=useState(false);
@@ -80,36 +93,48 @@ function NotificationsContent() {
     return () => { cancel = true; };
   }, []);
 
+  const load = useCallback(async () => {
+    // Local-first: paint last-known SOS history / contacts / privacy settings, then refresh.
+    const cached = await readCache<AlertsCache>('alerts');
+    if (alive.current && cached) {
+      setSos(cached.sos ?? []); setContacts(cached.contacts ?? []); setSettings(cached.settings ?? null);
+      setLoading(false);
+    }
+    try {
+      const err: { sos?: unknown; contacts?: unknown; settings?: unknown } = {};
+      const [h, c, s] = await Promise.all([
+        listSOSHistory().catch((e) => { err.sos = e ?? true; return null; }),
+        listTrustedContacts().catch((e) => { err.contacts = e ?? true; return null; }),
+        getSettings().catch((e) => { err.settings = e ?? true; return null; }),
+      ]);
+      if (!alive.current) return;
+      // Fall back to cached values for any piece that failed, so a partial
+      // network failure never blanks a section we already showed.
+      const sosV = h ?? cached?.sos ?? [];
+      const contactsV = c ?? cached?.contacts ?? [];
+      const settingsV = s ?? cached?.settings ?? null;
+      setSos(sosV); setContacts(contactsV); setSettings(settingsV);
+      if (c) setContactsConfirmed(true);
+      // An empty list after a failure must never read as "none".
+      setLoadErr({
+        sos: h || sosV.length ? undefined : err.sos,
+        contacts: c || contactsV.length ? undefined : err.contacts,
+        settings: settingsV ? undefined : err.settings,
+      });
+      // Save only what the server returned, now or earlier.
+      writeCache<AlertsCache>('alerts', { sos: h ?? cached?.sos, contacts: c ?? cached?.contacts, settings: s ?? cached?.settings });
+    } finally { if (alive.current) setLoading(false); }
+  }, []);
+
+  // On open and on return: contacts are added on another screen.
+  useFocusEffect(useCallback(() => { load(); }, [load]));
+
   useEffect(()=>{
-    let cancel = false;
-    type AlertsCache = { sos: SOSHistoryItem[]; contacts: TrustedContact[]; settings: UserSettings | null };
-    (async () => {
-      // Local-first: paint last-known SOS history / contacts / privacy settings, then refresh.
-      const cached = await readCache<AlertsCache>('alerts');
-      if (!cancel && cached) {
-        setSos(cached.sos); setContacts(cached.contacts); setSettings(cached.settings);
-        setLoading(false);
-      }
-      try {
-        const [h, c, s] = await Promise.all([
-          listSOSHistory().catch(() => null),
-          listTrustedContacts().catch(() => null),
-          getSettings().catch(() => null),
-        ]);
-        if (cancel) return;
-        // Fall back to cached values for any piece that failed, so a partial
-        // network failure never blanks a section we already showed.
-        const sosV = h ?? cached?.sos ?? [];
-        const contactsV = c ?? cached?.contacts ?? [];
-        const settingsV = s ?? cached?.settings ?? null;
-        setSos(sosV); setContacts(contactsV); setSettings(settingsV);
-        writeCache('alerts', { sos: sosV, contacts: contactsV, settings: settingsV });
-      } finally { if (!cancel) setLoading(false); }
-    })();
+    alive.current = true;
     Animated.timing(fadeIn,{toValue:1,duration:500,useNativeDriver:true}).start();
     // CAPTURE THE LOOP SO IT CAN BE STOPPED (2026-09-17). The handle was
-    // discarded, and the cleanup only flipped the unrelated `cancel` flag
-    // belonging to the async loader above. useNativeDriver is false here (it
+    // discarded, and the cleanup only flipped an unrelated flag belonging to
+    // the async loader. useNativeDriver is false here (it
     // animates a colour), so it runs on the JS thread: opening this screen ONCE
     // made every later screen pay a 60fps JS tax for the rest of the process.
     // Invisible while you are on the screen - it only bites after you leave.
@@ -118,54 +143,90 @@ function NotificationsContent() {
       Animated.timing(glowAnim,{toValue:0,duration:1800,easing:Easing.inOut(Easing.ease),useNativeDriver:false}),
     ]));
     glow.start();
-    return () => { cancel = true; glow.stop(); };
+    return () => { alive.current = false; glow.stop(); };
   },[fadeIn, glowAnim]);
 
   const fireSOS = useCallback(async () => {
+    if (sendingRef.current) return;
+    sendingRef.current = true;
     setSending(true);
     try {
-      let lat: number | null = null, lng: number | null = null;
-      try {
-        const { status } = await Location.requestForegroundPermissionsAsync();
-        if (status === 'granted') {
-          const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-          lat = pos.coords.latitude; lng = pos.coords.longitude;
-        }
-      } catch {}
-      const r = await sendSOS(lat, lng, false);
-      Alert.alert('Emergency alert sent', `Notified ${r.contactsNotified} trusted contact${r.contactsNotified === 1 ? '' : 's'}${lat != null ? ' with your location' : ' (location unavailable)'}.`);
+      const pos = await sosPosition();   // never throws, waits a few seconds at most
+      const r = await sendSOS(pos.lat, pos.lng, false, undefined, pos.ageMs);
+      const sentTo = Number(r?.contactsNotified) || 0;
+      const total = Math.max(sentTo, Number(r?.contactsTotal) || 0);
+      if (sentTo > 0) {
+        Alert.alert('Emergency alert sent',
+          (total > sentTo
+            ? `Sent to ${sentTo} of ${total} trusted contacts. The others have no phone that can receive alerts right now.`
+            : `Sent to ${sentTo} trusted contact${sentTo === 1 ? '' : 's'}.`) + `\n\n${sosLocationLine(pos)}`,
+          pos.noPermission ? [{ text: 'Open settings', onPress: () => { Linking.openSettings(); } }, { text: 'OK' }] : undefined);
+      } else {
+        Alert.alert('Nobody was alerted', (total > 0
+          ? 'None of your trusted contacts has a phone that can receive alerts right now.'
+          : 'You have no trusted contacts, so the alert reached no one.')
+          + ' If you are in danger, call your local emergency number.');
+      }
       loadSos();
     } catch (e: any) {
-      Alert.alert('Could not send alert', e?.message ?? 'Please try again.');
+      Alert.alert('Could not send alert',
+        `${friendlyError(e, "The alert couldn't be sent.")}\n\nWe could not confirm that anyone was alerted. If you are in danger, call your local emergency number.`,
+        [{ text: 'Cancel', style: 'cancel' }, { text: 'Try again', onPress: () => { fireRef.current(); } }]);
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   }, [loadSos]);
+  const fireRef = useRef(fireSOS);
+  fireRef.current = fireSOS;
 
+  // Counts 3 · 2 · 1 a full second each, then sends.
   useEffect(()=>{
     if(panicCountdown<=0)return;
-    if(panicCountdown===1){ setPanicCountdown(0); setPanicArmed(false); fireSOS(); return; }
-    const t=setTimeout(()=>setPanicCountdown(c=>c-1),1000);
+    const t=setTimeout(()=>{
+      if(panicCountdown===1){ setPanicCountdown(0); setPanicArmed(false); fireSOS(); }
+      else setPanicCountdown(c=>c-1);
+    },1000);
     return()=>clearTimeout(t);
   },[panicCountdown, fireSOS]);
 
-  const armPanic=()=>{
-    if(sending) return;
-    if(panicArmed){ setPanicArmed(false); setPanicCountdown(0); return; }
-    if(contacts.length === 0){ Alert.alert('No trusted contacts', 'Add at least one trusted contact before using the panic button.'); return; }
+  // An armed countdown must stay in sight. Leaving the PANIC tab or the screen
+  // cancels it — it used to keep running and send from behind another screen.
+  const disarm = useCallback(()=>{ setPanicArmed(false); setPanicCountdown(0); },[]);
+  useEffect(()=>{ if(activeTab!=='panic') disarm(); },[activeTab, disarm]);
+  useFocusEffect(useCallback(()=>()=>{ disarm(); },[disarm]));
+
+  const startPanicCountdown=()=>{
+    // Ask now (not awaited), so the alert itself never waits on a permission dialog.
+    Location.requestForegroundPermissionsAsync().catch(()=>{});
     setPanicArmed(true); setPanicCountdown(3);
     Animated.sequence([Animated.timing(panicAnim,{toValue:0.94,duration:100,useNativeDriver:true}),Animated.timing(panicAnim,{toValue:1,duration:300,useNativeDriver:true})]).start();
+  };
+  const armPanic=()=>{
+    if(sending) return;
+    if(panicArmed){ disarm(); return; }
+    // Refuse only when the server has actually said there are none. A failed (or
+    // still running) request is not "no contacts": the server holds the real list
+    // and alerts it, so an emergency must not be blocked by it.
+    if(contacts.length === 0 && contactsConfirmed){ Alert.alert('No trusted contacts', 'Add at least one trusted contact before using the panic button.'); return; }
+    startPanicCountdown();
   };
 
   const toggleSetting = async (key: keyof UserSettings) => {
     if (!settings) return;
-    const next = { ...settings, [key]: !settings[key] };
-    setSettings(next); // optimistic
-    try { await updateSettings({ [key]: next[key] } as Partial<UserSettings>); }
-    catch { setSettings(settings); Alert.alert('Could not save', 'Setting was not updated.'); }
+    const was = settings[key];
+    setSettings({ ...settings, [key]: !was }); // optimistic
+    try {
+      await updateSettings({ [key]: !was } as Partial<UserSettings>);
+      // The saved copy is painted on the next open: keep it in step.
+      const cached = await readCache<AlertsCache>('alerts');
+      if (cached?.settings) writeCache<AlertsCache>('alerts', { ...cached, settings: { ...cached.settings, [key]: !was } });
+    }
+    // Put back only this switch: another one may have been saved meanwhile.
+    catch { setSettings(cur => (cur ? { ...cur, [key]: was } : cur)); Alert.alert('Could not save', 'Setting was not updated.'); }
   };
 
-  const handleNav=(item:typeof NAV[0])=>{ setNavTab(item.id); if(item.id!=='alerts')router.push(item.route as any); };
+  const handleNav=(item:typeof NAV[0])=>{ if(item.id!=='alerts')router.push(item.route as any); };
   const panicBorderColor=glowAnim.interpolate({inputRange:[0,1],outputRange:['rgba(239,68,68,0.3)','rgba(239,68,68,0.8)']});
 
   return (
@@ -188,11 +249,12 @@ function NotificationsContent() {
           ))}
         </View>
 
-        <ScrollView contentContainerStyle={{paddingHorizontal:18,paddingBottom:110}} showsVerticalScrollIndicator={false}>
+        <ScrollView contentContainerStyle={{paddingHorizontal:18,paddingBottom:110+SCREEN_BOTTOM}} showsVerticalScrollIndicator={false}>
           {loading && <ActivityIndicator color={colors.primary} style={{marginTop:30}}/>}
 
           {!loading && activeTab==='alerts' && (sos.length===0
-            ? <Text style={{color:colors.textFaint,textAlign:'center',marginTop:36,fontSize:13}}>No emergency alerts sent yet.{'\n'}Your SOS history will appear here.</Text>
+            ? loadErr.sos ? <LoadError error={loadErr.sos} fallback="Couldn't load your SOS history." onRetry={load} />
+            : <Text style={{color:colors.textFaint,textAlign:'center',marginTop:36,fontSize:13}}>No emergency alerts sent yet.{'\n'}Your SOS history will appear here.</Text>
             : sos.map((a)=>{
                 const col = a.type==='emergency' ? colors.danger : colors.accent;
                 return (
@@ -208,6 +270,10 @@ function NotificationsContent() {
                   </View>
                 );
               }))}
+
+          {!loading && activeTab==='settings' && !settings && (
+            <LoadError error={loadErr.settings} fallback="Couldn't load your privacy settings." onRetry={load} />
+          )}
 
           {!loading && activeTab==='settings' && settings && (
             <View style={{marginTop:4}}>
@@ -266,7 +332,7 @@ function NotificationsContent() {
             <View style={{gap:16}}>
               <View style={{backgroundColor:'rgba(239,68,68,0.08)',borderRadius:16,padding:16,borderWidth:1,borderColor:'rgba(239,68,68,0.25)'}}>
                 <Text style={{color:colors.danger,fontSize:12,fontWeight:'800',marginBottom:6}}>EMERGENCY PANIC BUTTON</Text>
-                <Text style={{color:colors.textDim,fontSize:12,lineHeight:18}}>Sends an emergency alert with your current location to your trusted contacts.</Text>
+                <Text style={{color:colors.textDim,fontSize:12,lineHeight:18}}>Sends an emergency alert to your trusted contacts, with your location when it can be found within a few seconds.</Text>
               </View>
               <Animated.View style={{borderRadius:22,borderWidth:2,borderColor:panicBorderColor,overflow:'hidden'}}>
                 <TouchableOpacity onPress={armPanic} activeOpacity={0.85} disabled={sending} accessibilityRole="button" accessibilityLabel="Panic alert">
@@ -277,9 +343,15 @@ function NotificationsContent() {
                   </LinearGradient>
                 </TouchableOpacity>
               </Animated.View>
-              <Text style={{color:colors.textFaint,fontSize:9,fontWeight:'800',letterSpacing:2}}>TRUSTED CONTACTS ({contacts.length})</Text>
+              <Text style={{color:colors.textFaint,fontSize:9,fontWeight:'800',letterSpacing:2}}>TRUSTED CONTACTS{contacts.length>0||contactsConfirmed?` (${contacts.length})`:''}</Text>
               {contacts.length===0
-                ? <Text style={{color:colors.textFaint,fontSize:12}}>No trusted contacts yet. Add them from a contact’s profile so they’re alerted in an emergency.</Text>
+                ? loadErr.contacts ? (
+                    <>
+                      <LoadError compact error={loadErr.contacts} fallback="Couldn't load your trusted contacts." onRetry={load} />
+                      <Text style={{color:colors.textFaint,fontSize:12}}>An alert sent now still goes to all of them.</Text>
+                    </>
+                  )
+                : <Text style={{color:colors.textFaint,fontSize:12}}>No trusted contacts yet. Add them on the Trusted Contacts screen so they’re alerted in an emergency.</Text>
                 : contacts.map((c)=>(
                     <View key={c.userId} style={[S.settingRow,{borderColor:'rgba(239,68,68,0.15)'}]}>
                       <Ionicons name="people-circle-outline" size={30} color={colors.danger} />
@@ -330,7 +402,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   alertRow:{backgroundColor:c.glass,borderRadius:16,padding:14,marginBottom:8,borderWidth:1,borderColor:c.glassStroke,borderLeftWidth:3},
   settingRow:{flexDirection:'row',alignItems:'center',backgroundColor:c.glass,borderRadius:16,padding:14,marginBottom:8,borderWidth:1,borderColor:c.glassStroke,gap:12},
   settingIcon:{width:40,height:40,borderRadius:20,backgroundColor:c.glassSoft,justifyContent:'center',alignItems:'center',borderWidth:1,borderColor:c.glassStroke},
-  navBar:{position:'absolute',bottom:18,left:14,right:14,backgroundColor:c.glass,borderRadius:28,borderWidth:1,borderColor:c.glassStroke,paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
+  navBar:{position:'absolute',bottom:18+SCREEN_BOTTOM,left:14,right:14,backgroundColor:c.glass,borderRadius:28,borderWidth:1,borderColor:c.glassStroke,paddingVertical:10,paddingHorizontal:6,flexDirection:'row',justifyContent:'space-around',alignItems:'center'},
   navItem:{alignItems:'center',gap:4,paddingVertical:6,paddingHorizontal:12,borderRadius:20,borderWidth:1,borderColor:'transparent'},
   navItemActive:{backgroundColor:brandAlpha(0.12),borderColor:c.primary},
   navLabel:{fontSize:9,letterSpacing:0.5,fontWeight:'600'},

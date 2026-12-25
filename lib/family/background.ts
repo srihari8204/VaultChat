@@ -345,13 +345,16 @@ export async function startBackgroundPresence(o: StartBackgroundOpts): Promise<b
   return live;
 }
 
-/** Stop background publishing and forget the persisted key + context. */
-export async function stopBackgroundPresence(): Promise<void> {
+/** Stop background publishing and forget the persisted key + context.
+ *  Returns the circles it was publishing to, so the caller can tell them. */
+export async function stopBackgroundPresence(): Promise<string[]> {
+  const circles = (await readCtx())?.circleIds ?? [];
   try { if (await isBackgroundRunning()) await Location.stopLocationUpdatesAsync(BG_TASK); } catch {}
   try { await AsyncStorage.removeItem(K_CTX); } catch {}
   try { await AsyncStorage.removeItem(K_LASTPUB); } catch {}
   lastBgPos = null;   // a fresh start must not inherit the old adaptive gate
   try { await SecureStore.deleteItemAsync(S_KEY); } catch {}
+  return circles;
 }
 
 /** Rotate the persisted session key without restarting the task. */

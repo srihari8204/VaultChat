@@ -312,7 +312,9 @@ console.log('\nEvery app route resolves:');
   };
   const isSrc = (f: string) => /\.tsx?$/.test(f) && !/\.d\.ts$/.test(f);
   const APP = path.join(ROOT, 'app');
-  const appFiles = walk(APP).filter(isSrc);
+  // +native-intent is not a route: expo-router leaves it out of the routes and
+  // calls its redirectSystemPath() for links from outside the app.
+  const appFiles = walk(APP).filter(isSrc).filter((f) => !/^\+native-intent\.tsx?$/.test(path.relative(APP, f)));
 
   check('app/ was found', appFiles.length > 50, `${appFiles.length} files`);
 

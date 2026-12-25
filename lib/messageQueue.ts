@@ -138,7 +138,10 @@ function isAwaitingDelivery(m: QueuedMessage): boolean {
 type QueueEvents = {
   pending: { msg: QueuedMessage };
   sent:    { tempId: string; chatId: string; real: Message | null }; // null = delete (no row)
-  failed:  { tempId: string; chatId: string; error: string };
+  // op/type/targetId let the screen undo what it had already applied: an edit, a
+  // delete-for-everyone or a reaction the server refused has no bubble to redden.
+  failed:  { tempId: string; chatId: string; error: string; op: 'send' | 'edit' | 'delete';
+             type: Message['type']; targetId: number | null };
   retry:   { tempId: string; chatId: string; attempt: number };
 };
 type Listener<T> = (data: T) => void;
@@ -170,6 +173,18 @@ async function put(m: QueuedMessage): Promise<boolean> {
 }
 async function drop(tempId: string): Promise<void> {
   try { await queueDelete('msg', tempId); } catch {}
+}
+
+/** Still in the queue? The user can cancel a message after a flush pass read it,
+ *  or while its POST is in flight. "Could not read" counts as yes. */
+async function stillQueued(tempId: string): Promise<boolean> {
+  try { return !!(await queueGet<QueuedMessage>('msg', tempId)); } catch { return true; }
+}
+
+/** Rows with a bubble of their own, which must outlive a refusal: they hold the
+ *  only copy of what the user wrote. Edits, deletes and reactions do not. */
+function hasBubble(m: QueuedMessage): boolean {
+  return (m.op ?? 'send') === 'send' && m.type !== 'reaction';
 }
 
 function newTempId(): string {
@@ -289,7 +304,9 @@ export async function pendingForChat(chatId: string): Promise<QueuedMessage[]> {
   // already exist as real messages in the timeline. Returning them here too
   // would render a pending bubble beside the real one — every sent message
   // duplicated on screen until the row was reaped.
-  return q.filter(m => (m.op ?? 'send') === 'send' && !isAwaitingDelivery(m))
+  // A reaction an older build kept after the server refused it is not pending.
+  return q.filter(m => (m.op ?? 'send') === 'send' && !isAwaitingDelivery(m)
+                    && (m.state !== 'FAILED' || hasBubble(m)))
           .sort((a, b) => a.createdAt - b.createdAt);
 }
 
@@ -375,7 +392,7 @@ async function reBodyAwaiting(): Promise<void> {
         // rather than dropping it silently.
         await drop(m.tempId);
         emit('failed', {
-          tempId: m.tempId, chatId: m.chatId,
+          tempId: m.tempId, chatId: m.chatId, op: 'send', type: m.type, targetId: null,
           error: 'Not delivered — this message expired before it reached them',
         });
       } else if (status === 404 || status === 403) {
@@ -675,10 +692,15 @@ export async function flush(): Promise<void> {
       // just 400 again on every flush; only retry() puts it back in the running.
       // Counted inert for the same reason accepted rows are: it did not drain,
       // so it must not look like progress to the page-rotation bookkeeping.
-      if (item.state === 'FAILED') { inert++; continue; }
+      if (item.state === 'FAILED') {
+        if (hasBubble(item)) inert++; else await drop(item.tempId);
+        continue;
+      }
       // An older message in this chat has not left yet. Not an error and not an
       // attempt: no attempts++, no 'retry' event, the clock just keeps ticking.
       if (blocked.has(item.chatId)) { remaining.push(item); continue; }
+      // Cancelled since this page was read (sends ahead of it can take a while).
+      if (!(await stillQueued(item.tempId))) continue;
       try {
         const { real, wire, committed } = await postOnce(item);
         const serverId = Number(real?.id ?? 0);
@@ -712,6 +734,9 @@ export async function flush(): Promise<void> {
         }
         emit('sent', { tempId: item.tempId, chatId: item.chatId, real });
       } catch (err: any) {
+        // Cancelled while the POST was in flight, and the POST failed. Writing the
+        // row back below would undo the cancel and send it on the next pass.
+        if (!(await stillQueued(item.tempId))) continue;
         item.lastError = err?.message ?? 'unknown error';
         if (isPermanent(err?.status)) {
           // "Not sent" — the only case WhatsApp turns a message red.
@@ -728,9 +753,14 @@ export async function flush(): Promise<void> {
           // the top of this loop, so it cannot spin), still visible to
           // pendingForChat, and put back in the running by retry(). cancel()
           // remains the way it leaves.
+          //
+          // Only a message with a bubble is kept. A refused edit, delete or
+          // reaction stayed here for good with nothing on screen to retry or
+          // remove it — and a refused reaction was painted again at every open.
           item.state = 'FAILED';
-          await put(item);
-          emit('failed', { tempId: item.tempId, chatId: item.chatId, error: item.lastError });
+          if (hasBubble(item)) await put(item); else await drop(item.tempId);
+          emit('failed', { tempId: item.tempId, chatId: item.chatId, error: item.lastError,
+            op: item.op ?? 'send', type: item.type, targetId: item.targetId ?? null });
           continue;
         }
         // Transient (offline / 5xx / timeout) or WAITING_KEYS → clock stays,

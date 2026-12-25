@@ -13,6 +13,7 @@ import { useSyncExternalStore } from 'react';
 import notifee, { EventType } from '@notifee/react-native';
 import { router } from 'expo-router';
 import { type LatLng } from '../nav/geo';
+import { getPosition } from '../currentPosition';
 import { startNavigation, stopNavigation } from '../nav/navigationService';
 import { getNavSettings } from '../nav/navSettings';
 import { type Costing } from '../nav/routing';
@@ -32,7 +33,7 @@ import {
 } from './lockNotifications';
 import {
   setForegroundHandling, startLockBackground, stopLockBackground,
-  hasBackgroundPermission, requestBackgroundPermission,
+  requestBackgroundPermission,
 } from './background';
 
 // ── the view the screens render ──────────────────────────────────────────────
@@ -40,6 +41,7 @@ import {
 export interface LockView {
   active: boolean;
   center: LatLng | null;
+  pos: LatLng | null;        // last accepted fix: where the phone is
   radius: number;
   armedAt: number;
   state: ZoneState | null;
@@ -59,7 +61,7 @@ export interface LockView {
 }
 
 const IDLE: LockView = {
-  active: false, center: null, radius: 30, armedAt: 0, state: null,
+  active: false, center: null, pos: null, radius: 30, armedAt: 0, state: null,
   distance: 0, accuracy: 0, quality: 'good', speedKmh: 0, battery: null, charging: false,
   alarmPhase: 'idle', heading: 0, killSafe: false, navBack: false,
   lastFixAt: 0, gpsDegraded: false, placeName: null,
@@ -144,9 +146,11 @@ async function startWatcher(profile: 'tight' | 'relaxed'): Promise<void> {
   if (watchProfile === profile && watcher) return;
   try { watcher?.remove(); } catch {}
   watchProfile = profile;
-  watcher = await Location.watchPositionAsync(WATCH_OPTS[profile], (loc) => {
+  const sub = await Location.watchPositionAsync(WATCH_OPTS[profile], (loc) => {
     fixQueue = fixQueue.then(() => onFix(loc)).catch(() => {});
   });
+  if (!active) { sub.remove(); return; }   // unlocked while it was starting
+  watcher = sub;
 }
 
 async function startHeading(): Promise<void> {
@@ -243,6 +247,7 @@ async function onFix(loc: Location.LocationObject): Promise<void> {
   const bat = await readBattery();
 
   setView({
+    pos: active.lastPos,
     state: active.snap.state,
     distance: Math.round(active.snap.distance * 10) / 10,
     accuracy: Math.round(active.snap.accuracy * 10) / 10,
@@ -291,8 +296,13 @@ export async function armLock(center: LatLng, radius: number, opts?: { placeName
   const perm = await Location.requestForegroundPermissionsAsync();
   if (perm.status !== 'granted') return { ok: false, killSafe: false, reason: 'Location permission is required to lock a location.' };
 
-  const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-  const fix = toZoneFix(cur);
+  // Bounded, and recent: a lock armed on an old position could start "outside"
+  // its own zone.
+  const cur = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 15_000, maxAgeMs: 60_000 });
+  if (!cur) {
+    return { ok: false, killSafe: false, reason: "We couldn't get your current position. Check that location is switched on, or move somewhere with a clearer view of the sky, then try again." };
+  }
+  const fix = toZoneFix(cur.location);
   const s = getLockSettings();
   const alerts = { ...s.alerts };
   const placeName = opts?.placeName ?? null;
@@ -307,11 +317,11 @@ export async function armLock(center: LatLng, radius: number, opts?: { placeName
   await saveActiveLock(active);
 
   controller = createAlarmController(realAlarmDrivers(onPhase), alerts);
-  setForegroundHandling(true);
-  const killSafe = await startLockBackground();
+  setForegroundHandling(true, stopLockAlarm);
+  const killSafe = await startLockBackground().catch(() => false);
 
   setView({
-    active: true, center, radius, armedAt: fix.t,
+    active: true, center, pos: fix.pos, radius, armedAt: fix.t,
     state: active.snap.state, distance: Math.round(active.snap.distance * 10) / 10,
     accuracy: Math.round(fix.accuracy * 10) / 10,
     alarmPhase: 'idle', killSafe, navBack: false, placeName,
@@ -319,7 +329,12 @@ export async function armLock(center: LatLng, radius: number, opts?: { placeName
   emitLockEvent('armed', active);
 
   if (!killSafe) await showLockStatus(radius, active.snap.state, active.snap.distance);
-  await startWatcher(profileFor(active));
+  try {
+    await startWatcher(profileFor(active));
+  } catch (e) {
+    await unlockInternal(true);            // nothing would be watching: not a lock
+    throw e;
+  }
   await startHeading();
   return { ok: true, killSafe };
 }
@@ -330,25 +345,28 @@ export async function restoreLock(): Promise<boolean> {
   const a = await readActiveLock();
   if (!a) return false;
   await loadLockSettings();
+  // Two screens can ask at once. A second controller would sound an alarm that
+  // no Stop button reaches.
+  if (active) return true;
 
   active = a;
   controller = createAlarmController(realAlarmDrivers(onPhase), a.alerts);
-  setForegroundHandling(true);
-  const killSafe = await hasBackgroundPermission() ? await startLockBackground() : false;
+  setForegroundHandling(true, stopLockAlarm);
+  const killSafe = await startLockBackground().catch(() => false);
 
   setView({
-    active: true, center: a.center, radius: a.radius, armedAt: a.armedAt,
+    active: true, center: a.center, pos: a.lastPos, radius: a.radius, armedAt: a.armedAt, lastFixAt: a.snap.t,
     state: a.snap.state, distance: Math.round(a.snap.distance * 10) / 10,
     accuracy: Math.round(a.snap.accuracy * 10) / 10,
     alarmPhase: 'idle', killSafe, navBack: false, placeName: a.placeName ?? null,
   });
 
-  // The alarm was live (or due) when the process died → resume it. The
-  // controller re-fires through a synthetic exit with zero grace (the real
-  // grace already elapsed); onPhase dedupes the alarm_start event via
-  // alarmStartedAt.
-  if (a.snap.state === 'outside' && !a.alarmSilenced && a.graceUntil != null && Date.now() >= a.graceUntil) {
-    controller.configure({ ...a.alerts, graceS: 0 });
+  // The alarm was live, due or still in its grace time when the process died →
+  // resume it. The controller re-fires through a synthetic exit with whatever
+  // grace is left (the zone machine will not report the exit again); onPhase
+  // dedupes the alarm_start event via alarmStartedAt.
+  if (a.snap.state === 'outside' && !a.alarmSilenced && a.graceUntil != null) {
+    controller.configure({ ...a.alerts, graceS: Math.max(0, (a.graceUntil - Date.now()) / 1000) });
     controller.onZoneEvent('exit');
     controller.configure(a.alerts);
   }
@@ -362,7 +380,7 @@ export async function restoreLock(): Promise<boolean> {
 export async function enableKillSafe(): Promise<boolean> {
   if (!active) return false;
   if (!await requestBackgroundPermission()) return false;
-  const ok = await startLockBackground();
+  const ok = await startLockBackground().catch(() => false);
   if (ok) { setView({ killSafe: true }); await hideLockStatus(); }
   return ok;
 }
@@ -433,11 +451,16 @@ async function unlockInternal(record: boolean): Promise<void> {
   stopSensors();
   controller?.dispose();
   controller = null;
-  setForegroundHandling(false);
   if (navStartedByLock) { navStartedByLock = false; stopNavigation().catch(() => {}); }
   await stopLockBackground();
   await hideLockStatus();
   await cancelLockAlarm();
+  // Forget the saved lock before anything below can fail: a history write that
+  // did left it saved, and the lock came back the next time the app opened.
+  if (a) await clearActiveLock();
+  setForegroundHandling(false);            // only now: the task must not re-save it
+  view = IDLE;
+  subs.forEach((c) => { try { c(); } catch {} });
   if (a && record) {
     if (a.alarmStartedAt) {
       await bumpAggregates(a.sessionId, { alarmMs: Date.now() - a.alarmStartedAt });
@@ -446,9 +469,6 @@ async function unlockInternal(record: boolean): Promise<void> {
     await endSession(a.sessionId, Date.now());
     emitLockEvent('unlocked', a);
   }
-  if (a) await clearActiveLock();
-  view = IDLE;
-  subs.forEach((c) => { try { c(); } catch {} });
 }
 
 // ── notification taps while the app is alive ────────────────────────────────

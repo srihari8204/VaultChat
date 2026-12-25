@@ -5,6 +5,8 @@ package routes
 
 import (
 	"context"
+	"log"
+
 	"vaultchat/backend-go/internal/db"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -35,7 +37,23 @@ func fcmTokensFor(ctx context.Context, userID string) []string {
 // row would hand every sender a duplicate token and every recipient a duplicate
 // notification. Shared by POST /call/token and POST /games/device-token.
 func registerFcmDevice(ctx context.Context, userID, fcmToken, platform string) error {
-	return registerFcmDeviceWithExec(ctx, db.Pool.Exec, userID, fcmToken, platform)
+	if err := registerFcmDeviceWithExec(ctx, db.Pool.Exec, userID, fcmToken, platform); err != nil {
+		return err
+	}
+	pushTokenMoved(ctx, userID, fcmToken)
+	return nil
+}
+
+// pushTokenMoved forgets a token under every OTHER account. A push token is one
+// app install, so only the account signed in there now may be notified on it.
+// Signing out removes the token, but offline that request never arrives, and the
+// old account's calls and messages kept reaching the phone's next user.
+func pushTokenMoved(ctx context.Context, userID, token string) {
+	if _, err := db.Pool.Exec(ctx,
+		`DELETE FROM devices WHERE user_id <> $1 AND (push_token = $2 OR fcm_token = $2)`,
+		userID, token); err != nil {
+		log.Printf("[devices] forget moved token: %v", err)
+	}
 }
 
 func registerFcmDeviceWithExec(ctx context.Context, exec func(context.Context, string, ...any) (pgconn.CommandTag, error), userID, fcmToken, platform string) error {

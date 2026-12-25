@@ -4,13 +4,14 @@
 // (the "flash" alert channel), live distance outside the radius, Stop Alarm,
 // and one-tap navigate-back. Auto-resolves to a green "safe" state on return.
 
-import React, { useEffect, useRef, useMemo } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Animated } from 'react-native';
+import React, { useEffect, useRef, useMemo, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, Animated, Alert, ActivityIndicator } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { type Costing } from '../lib/nav/routing';
 import { useLockSettings } from '../lib/lock/lockSettings';
 import { fmtDistance } from '../lib/lock/format';
+import { friendlyError } from '../lib/friendlyError';
 import {
   useLockView, stopLockAlarm, navigateBackToLock, restoreLock,
 } from '../lib/lock/lockService';
@@ -27,7 +28,8 @@ export default function LockAlertScreen() {
 
   // A full-screen-intent launch from a killed app lands here before anything
   // else ran — make sure the lock session is restored.
-  useEffect(() => { restoreLock().catch(() => {}); }, []);
+  const [restoring, setRestoring] = useState(true);
+  useEffect(() => { restoreLock().catch(() => {}).finally(() => setRestoring(false)); }, []);
 
   // The flash channel: pulse the background while alarming (if enabled).
   const alarming = lock.alarmPhase === 'alarming' || lock.alarmPhase === 'grace';
@@ -46,9 +48,21 @@ export default function LockAlertScreen() {
   const bg = flash.interpolate({ inputRange: [0, 1], outputRange: ['#7F1D1D', '#DC2626'] });
 
   const navBack = (costing: Costing) => {
-    navigateBackToLock(costing).catch(() => {});
-    router.replace('/navigate');
+    navigateBackToLock(costing).catch((e) => Alert.alert('Could not start navigation', friendlyError(e, "Couldn't plan the way back. Check your connection, then tap Start navigation.")));
+    // The locked point goes along as the destination, so if the route could not
+    // be started the Navigate screen still knows where "back" is.
+    if (lock.center) router.replace({ pathname: '/navigate', params: { lat: String(lock.center.lat), lng: String(lock.center.lng), name: 'Locked location' } });
   };
+
+  // Still reading the saved lock: not the moment to say "You are safe".
+  if (!lock.active && restoring) {
+    return (
+      <View style={st.screen}>
+        <Stack.Screen options={{ headerShown: false }} />
+        <ActivityIndicator size="large" color={c.primary} />
+      </View>
+    );
+  }
 
   // Safe again (or lock gone) → green confirmation instead of red panic.
   if (!lock.active || back) {
@@ -56,9 +70,9 @@ export default function LockAlertScreen() {
       <View style={[st.screen, { backgroundColor: 'rgba(34,197,94,0.18)' }]}>
         <Stack.Screen options={{ headerShown: false }} />
         <Ionicons name="checkmark-circle" size={92} color="#4ADE80" />
-        <Text style={st.bigSafe}>You are safe</Text>
-        <Text style={st.sub}>
-          {lock.active ? 'Back inside the locked area.' : 'No active lock.'}
+        <Text style={st.bigSafe}>{lock.active ? 'You are safe' : 'No active lock'}</Text>
+        <Text style={[st.sub, { color: c.textDim }]}>
+          {lock.active ? 'Inside the locked area.' : 'Nothing is being monitored.'}
         </Text>
         <TouchableOpacity onPress={() => (router.canGoBack() ? router.back() : router.replace('/location-lock'))}
           style={[st.btn, { backgroundColor: '#22C55E', marginTop: 34 }]}>
@@ -84,9 +98,11 @@ export default function LockAlertScreen() {
       </View>
 
       {lock.alarmPhase === 'alarming' ? (
-        <TouchableOpacity onPress={() => stopLockAlarm()} style={[st.btn, { backgroundColor: c.glassSoft }]}>
-          <Ionicons name="volume-mute" size={18} color="#DC2626" />
-          <Text style={[st.btnTxt, { color: '#DC2626' }]}>Stop Alarm</Text>
+        // This screen is red in both themes, so the button takes its own reds
+        // (6.9:1) and not a theme surface: red on see-through glass was unreadable.
+        <TouchableOpacity onPress={() => stopLockAlarm()} style={[st.btn, { backgroundColor: '#FECACA' }]}>
+          <Ionicons name="volume-mute" size={18} color="#7F1D1D" />
+          <Text style={[st.btnTxt, { color: '#7F1D1D' }]}>Stop Alarm</Text>
         </TouchableOpacity>
       ) : (
         <Text style={[st.sub, { marginTop: 8 }]}>Alarm starts in moments — head back now</Text>
@@ -120,7 +136,7 @@ function NavBtn({ icon, label, onPress }: { icon: any; label: string; onPress: (
 const makeSt = (c: Palette) => StyleSheet.create({
   screen: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   big: { color: '#fff', fontSize: 40, fontWeight: '900', letterSpacing: 2, marginTop: 8 },
-  bigSafe: { color: '#fff', fontSize: 30, fontWeight: '900', marginTop: 12 },
+  bigSafe: { color: c.text, fontSize: 30, fontWeight: '900', marginTop: 12 },
   msg: { color: '#FEE2E2', fontSize: 16.5, fontWeight: '600', marginTop: 6, textAlign: 'center' },
   sub: { color: '#FECACA', fontSize: 13.5, marginTop: 8, textAlign: 'center' },
   distBox: { alignItems: 'center', marginTop: 26, marginBottom: 22 },

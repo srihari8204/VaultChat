@@ -78,7 +78,8 @@ import GifPicker from '../components/GifPicker';
 import { LinearGradient } from 'expo-linear-gradient';
 import { getWallpaper, type WallpaperConfig } from './chat-wallpaper';
 import { getBubbleColors } from './chat-themes';
-import { getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
+import { chatPinWaitText, getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
+import { grantChatAccess, hasChatAccess, revokeChatAccess } from '../lib/sessionLock';
 import { permissionDenied } from '../lib/permissionDenied';
 import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, markViewedOnce } from '../lib/viewOnceStore';
 import { preloadRevoked, isRevokedSync, wipeRevokedMedia } from '../lib/protectedMedia';
@@ -132,7 +133,9 @@ import {
   type ReactionSummary,
   groupRefOf,
   normalizeMsgIds,
+  verifyPin as verifyAccountPin,
 } from '../lib/chatService';
+import { friendlyError } from '../lib/friendlyError';
 import { forwardNotice } from '../lib/forwardPolicy';
 import { groupTypeInfo } from '../lib/groups/catalog';
 import { markReadDurable, markDeliveredDurable } from '../lib/receipts';
@@ -142,7 +145,6 @@ import VaultBeamBubble from '../components/VaultBeamBubble';
 import ConnectionBanner from '../components/ConnectionBanner';
 import { startSend as vbStartSend } from '../lib/vaultBeamController';
 import { isNativeStreamAvailable as vbNativeAvailable } from '../lib/vaultBeamStreamNative';
-import { getDecryptedAttachmentUri, getAttachmentLocalUri, parseMediaContent } from '../lib/mediaAttachments';
 import { shouldAutoDownloadNow } from '../lib/mediaPrefs';
 import { ProgressRing } from '../components/ProgressRing';
 import { getMedia, copyToCache } from '../lib/mediaStore';
@@ -211,6 +213,11 @@ const MAX_LOADED = 400;
 // rollback in the queue's 'failed' handler), so the text silently reverted on
 // the next sync with no error shown.
 const EDIT_WINDOW_MS = 15 * 60 * 1000;
+
+/** What a message is called where its own content cannot be shown. */
+const MEDIA_LABEL: Record<string, string> = {
+  image: 'Photo', video: 'Video', audio: 'Voice message', file: 'File', vaultbeam: 'File', location: 'Location',
+};
 
 
 
@@ -382,6 +389,8 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
   // watched it revert on the next sync with no explanation. This is what lets
   // the failure handler put the original text back and say so.
   const editRollbacks = useRef(new Map<string, { id: number; content: string | null; editedAt: string | null }>());
+  /** The message as it was before an optimistic delete-for-everyone, by outbox id. */
+  const deleteRollbacks = useRef(new Map<string, DisplayMessage>());
   const [typingUids, setTypingUids] = useState<Set<string>>(new Set());
   const [recording, setRecording] = useState(false);
   const [recElapsedMs, setRecElapsedMs] = useState(0);
@@ -798,7 +807,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
 
         const pendingBubbles = (pendingQ as any[]).map(q => ({
           id: 0, chatId: q.chatId, senderId: myId ?? '', type: q.type, content: q.plaintext,
-          meta: null, replyToId: q.replyToId, editedAt: null, deletedAt: null,
+          meta: q.meta ?? null, replyToId: q.replyToId, editedAt: null, deletedAt: null,
           createdAt: new Date(q.createdAt).toISOString(), _tempId: q.tempId,
           // A permanently-rejected row is KEPT by the outbox now (it is the only
           // copy of the text), so it must come back RED with tap-to-retry rather
@@ -837,7 +846,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         //    re-caches the detail (see getChat) for the next offline open.
         getChat(chatId)
           .then(c => { if (alive()) { setChat(c); setPinnedId(c.pinnedMessageId ?? null); } })
-          .catch(() => {});
+          .catch(e => { if (alive()) setChatFetch(e?.status === 403 || e?.status === 404 ? 'gone' : 'failed'); });
         try {
           // Already-received messages are NOT re-fetched. The local DB owns
           // them: they were decrypted and cached when they arrived, and new
@@ -940,7 +949,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           // banner already tells the user. A failed background refresh is not an error.
         }
       } catch (e: any) {
-        if (alive()) setError(e?.message ?? 'Failed to load chat');
+        if (alive()) setError(friendlyError(e, 'Failed to load chat'));
       } finally {
         if (alive()) setLoading(false);
       }
@@ -956,6 +965,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       // The edit landed — drop its undo snapshot so the map does not grow for
       // the life of the screen.
       editRollbacks.current.delete(tempId);
+      deleteRollbacks.current.delete(tempId);
       // delete/edit ops apply optimistically by id and carry no pending bubble —
       // a delete resolves with real=null; nothing to swap or cache here.
       if (!real) return;
@@ -976,7 +986,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       });
       cacheMessages(cid, [real]).catch(() => {}); // persist own sent message
     });
-    const offFailed = onQueue('failed', ({ tempId, chatId: cid, error }) => {
+    const offFailed = onQueue('failed', ({ tempId, chatId: cid, error, op, type, targetId }) => {
       if (cid !== chatId) return;
       // An EDIT that the server refused. It has no pending bubble to mark, so
       // without this the rejection vanished: the optimistic text stayed on
@@ -989,6 +999,26 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         Alert.alert('Edit failed', error ?? 'This message can no longer be edited.');
         return;
       }
+      // A DELETE-FOR-EVERYONE the server refused. The bubble already read
+      // "deleted" here while everyone else still had the message, and nothing
+      // ever said so. Put it back and tell the user.
+      if (op === 'delete') {
+        const kept = deleteRollbacks.current.get(tempId);
+        deleteRollbacks.current.delete(tempId);
+        (async () => {
+          // A retry whose first try DID work but whose answer was lost is refused
+          // the same way (404), so look before saying it was not deleted.
+          const page = await getMessages(chatId, { limit: INITIAL_PAGE_SIZE }).catch(() => [] as Message[]);
+          if (page.find(x => Number(x.id) === targetId)?.deletedAt || chatIdRef.current !== cid) return;
+          if (kept) setMessages(prev => prev.map(x => x.id === kept.id ? kept : x));
+          Alert.alert('Not deleted for everyone', 'The server refused to delete this message, so the other people in this chat may still have it.');
+        })();
+        return;
+      }
+      if (op === 'edit') { Alert.alert('Edit failed', error ?? 'This message can no longer be edited.'); return; }
+      // A refused reaction has no bubble to redden: take its row away, or it goes
+      // on showing on the message as if it had been sent.
+      if (type === 'reaction') { setMessages(prev => prev.filter(x => x._tempId !== tempId)); return; }
       setMessages(prev => prev.map(x => x._tempId === tempId
         ? { ...x, _state: 'failed', _error: error } : x));
     });
@@ -1135,7 +1165,12 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
             if (chatIdRef.current === chatId && !atBottomRef.current && fin.senderId !== me) setNewSinceUp(n => n + 1);
           })();
         };
-        const onMemberDelivered = (e: { userId: string; lastDeliveredMessageId: number }) => {
+        // Receipts reach every socket of every member and message ids are global,
+        // so one from another chat with the same person ticked bubbles HERE — and
+        // released the only recovery copies of messages nobody had received.
+        // Older servers send no chatId; those are still taken as before.
+        const onMemberDelivered = (e: { chatId?: string; userId: string; lastDeliveredMessageId: number }) => {
+          if (e?.chatId && e.chatId !== chatId) return;
           const cursor = Number(e?.lastDeliveredMessageId);
           if (!e?.userId || !Number.isSafeInteger(cursor) || cursor <= 0) return;
           setChat(prev => prev ? {
@@ -1152,7 +1187,8 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           // this misses, e.g. delivery that happened while the chat was closed.
           void queueNoteDelivered(chatId, cursor);
         };
-        const onMemberRead = (e: { userId: string; lastReadMessageId: number }) => {
+        const onMemberRead = (e: { chatId?: string; userId: string; lastReadMessageId: number }) => {
+          if (e?.chatId && e.chatId !== chatId) return;
           const cursor = Number(e?.lastReadMessageId);
           if (!e?.userId || !Number.isSafeInteger(cursor) || cursor <= 0) return;
           setChat(prev => prev ? {
@@ -1385,12 +1421,72 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
     // one of those comparisons starts working against a real value.
   }, [chatId, pollIdKey]);
 
+  // ── Is this chat's content really on screen? ──────────────
+  // The per-chat lock's state. Its gate is further down ("Per-chat lock gate");
+  // it is declared here because marking as read must know it.
+  const [lockInfo, setLockInfo] = useState<LockedChat | null>(null);
+  // Three states, not a boolean (2026-09-17). A boolean cannot say "we do not
+  // know yet", and BOTH of its defaults are wrong: `true` painted a locked
+  // chat's messages until getLock answered — and FOREVER if getLock threw,
+  // because the overlay needed both !lockOpen AND lockInfo and a throw set
+  // neither; `false` would flash a padlock over every unlocked chat. 'checking'
+  // shows the bare veil: no messages, no padlock, and nothing opens until the
+  // lock is known.
+  const [lockState, setLockState] = useState<'checking' | 'open' | 'locked'>('checking');
+
+  // HIDDEN CHATS. They open through the PIN-gated Hidden Chats screen, but a
+  // notification, a search hit, a bookmark or a contact opened one directly with
+  // no PIN at all. Reached that way, the same PIN is asked for here. Hidden Chats
+  // has already asked, and says so (grantChatAccess); a chat that also has its
+  // own lock is covered by that lock instead of asking for two secrets.
+  const [hiddenOk, setHiddenOk] = useState(() => hasChatAccess(chatId));
+  const [hiddenPin, setHiddenPin] = useState('');
+  const [hiddenErr, setHiddenErr] = useState<string | null>(null);
+  const [hiddenBusy, setHiddenBusy] = useState(false);
+  // 'gone' = the server answered that we are not in this chat (any more).
+  const [chatFetch, setChatFetch] = useState<'loading' | 'failed' | 'gone'>('loading');
+  useEffect(() => {
+    setHiddenOk(hasChatAccess(chatId)); setHiddenPin(''); setHiddenErr(null); setChatFetch('loading');
+  }, [chatId]);
+  // 'unknown': there are messages to show, but nothing says yet whether this chat
+  // is hidden — no cached row, and the server has not answered or cannot be reached.
+  const hiddenGate: 'pin' | 'unknown' | null =
+    hiddenOk || lockInfo ? null
+      : chat ? (chat.hidden ? 'pin' : null)
+        : messages.length > 0 && chatFetch !== 'gone' ? 'unknown' : null;
+  const readable = lockState === 'open' && !hiddenGate;
+
+  const submitHiddenPin = useCallback(async () => {
+    if (hiddenBusy) return;
+    if (!/^\d{4,8}$/.test(hiddenPin)) { setHiddenErr('PIN must be 4–8 digits'); return; }
+    setHiddenBusy(true); setHiddenErr(null);
+    try {
+      if (await verifyAccountPin(hiddenPin)) { grantChatAccess(chatId); setHiddenOk(true); }
+      else setHiddenErr('Incorrect PIN');
+      setHiddenPin('');
+    } catch (e: any) {
+      setHiddenErr(friendlyError(e, 'Could not check the PIN. Try again.'));
+    } finally { setHiddenBusy(false); }
+  }, [hiddenBusy, hiddenPin, chatId]);
+
+  // Other screens show this chat's content too (media, search, export, info) and
+  // ask lib/useChatAccessGuard first. Say yes while the chat is unlocked — its
+  // own sub-screens included, since this screen stays mounted under them — and
+  // take it back when it locks again or closes.
+  useFocusEffect(useCallback(() => {
+    if (readable) { if (chat) grantChatAccess(chatId); }
+    else if (lockState !== 'checking') revokeChatAccess(chatId);
+  }, [readable, lockState, chatId, chat]));
+  useEffect(() => () => { revokeChatAccess(chatId); }, [chatId]);
+
   // ── Mark-as-read (debounced) ──────────────────────────────
   useEffect(() => {
     // A durable cache write earns ✓✓. Blue ✓✓ must mean the recipient was
     // actually looking at this thread, so never mark read from a backgrounded
     // or covered chat screen.
-    if (!appActive || !cvFocused || !meId || !chatId || messages.length === 0) return;
+    // The same goes for a chat behind its lock or the hidden-chat gate: it was
+    // reported read, with blue ticks for the sender, before anyone could see it.
+    if (!appActive || !cvFocused || !readable || !meId || !chatId || messages.length === 0) return;
     // Newest REAL message, not messages[0]. The list is newest-first, but index 0
     // is an optimistic outbox bubble whenever a send is pending — and those carry
     // `id: 0`. A FAILED upload sits in the outbox indefinitely and is re-prepended
@@ -1441,7 +1537,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         .then(m => m.markSeen(chatId, latestId))
         .catch(() => { if (lastReadSent.current === latestId) lastReadSent.current = 0; });
     };
-  }, [appActive, cvFocused, meId, chatId, messages]);
+  }, [appActive, cvFocused, readable, meId, chatId, messages]);
 
   // ── Unread divider (WhatsApp "N unread messages") ─────────
   // Capture the read boundary ONCE when the chat opens — before mark-as-read
@@ -1518,7 +1614,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
     }
     if (typingIdleTimer.current) clearTimeout(typingIdleTimer.current);
     typingIdleTimer.current = setTimeout(stopTypingIfActive, TYPING_IDLE_MS);
-  }, [chatId, meId, stopTypingIfActive]);
+  }, [chatId, meId, chat?.type, stopTypingIfActive]);
 
   // Insert a picked @mention: replace the trailing "@query" with "@Name ".
   const pickMention = useCallback((mem: ChatMember) => {
@@ -1598,11 +1694,11 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         // The 'sent' / 'failed' queue events update this bubble's state.
       }
     } catch (e: any) {
-      Alert.alert(editingId != null ? 'Edit failed' : 'Send failed', e?.message ?? 'Try again');
+      Alert.alert(editingId != null ? 'Edit failed' : 'Send failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
-  }, [input, sending, chatId, editingId, meId, replyTo, nextInvisibleInk, stopTypingIfActive]);
+  }, [input, sending, chatId, editingId, meId, replyTo, nextInvisibleInk, composerLp, stopTypingIfActive]);
 
   // ── Long-press menu on a message bubble ───────────────────
   const onLongPressMessage = useCallback((msg: DisplayMessage, plain: string) => {
@@ -1661,6 +1757,15 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
   const buildSheetActions = useCallback((msg: DisplayMessage, plain: string): SheetAction[] => {
     const isMine = msg.senderId === meId;
     const isPinned = pinnedId === String(msg.id);
+    // View-once media must not leave its bubble: no second copy, no bookmark.
+    const isViewOnce = !!msg.meta?.viewOnce;
+    const attId = msg.meta?.attachmentId ? String(msg.meta.attachmentId) : '';
+    const mediaGone = !!msg.meta?.revoked || (!!attId && isRevokedSync(attId));
+    // The words this message shows. On media `plain` is the envelope that carries
+    // the file's KEY (and on a location, raw JSON): Copy put that on the clipboard,
+    // Remind into a notification, and Edit into the composer.
+    const isText = ['text', 'poll', 'sticker', 'game_invite'].includes(msg.type);
+    const words = isText && plain !== '🔒 unable to decrypt' && !looksEncrypted(plain) ? plain : '';
     const acts: SheetAction[] = [
       { key: 'reply',   label: 'Reply',   icon: 'arrow-undo', onPress: () => setReplyTo(msg) },
       { key: 'pin',     label: isPinned ? 'Unpin' : 'Pin', icon: 'pin', onPress: async () => {
@@ -1673,21 +1778,25 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           try { await pinMessage(chatId, next); }
           catch (e: any) { setPinnedId(prev); Alert.alert('Could not pin', e?.message ?? 'Try again'); }
         } },
-      { key: 'forward', label: 'Forward', icon: 'arrow-redo', onPress: () => openForward(msg) },
-      { key: 'copy',    label: 'Copy',    icon: 'copy-outline', onPress: () => copyAndAutoClear(plain) },
+    ];
+    if (!isViewOnce && !mediaGone && !looksEncrypted(msg.content)) {
+      acts.push({ key: 'forward', label: 'Forward', icon: 'arrow-redo', onPress: () => openForward(msg) });
+    }
+    if (words) acts.push({ key: 'copy', label: 'Copy', icon: 'copy-outline', onPress: () => copyAndAutoClear(words) });
+    if (!isViewOnce) acts.push(
       { key: 'star',    label: 'Star',    icon: 'star-outline', onPress: async () => {
           // Pass the decrypted body so the bookmark keeps a LOCAL copy. The
           // server reclaims a bookmarked message's ciphertext like any other —
           // exempting it would make bookmarks a permanent server archive — so
           // this snapshot is what keeps the saved message readable afterwards.
-          try { await addBookmark(msg.id, null, plain || null); }
-          catch (e: any) { Alert.alert('Could not save', e?.message ?? 'Try again'); }
+          try { await addBookmark(msg.id, null, words || null); }
+          catch (e: any) { Alert.alert('Could not save', friendlyError(e, 'Try again')); }
         } },
       { key: 'remind',  label: 'Remind',  icon: 'alarm-outline', onPress: () => router.push({
           pathname: '/message-reminder' as any,
-          params: { chatId, messageId: String(msg.id), preview: (plain || msg.type).slice(0, 200) },
+          params: { chatId, messageId: String(msg.id), preview: (words || MEDIA_LABEL[msg.type] || 'Message').slice(0, 200) },
         }) },
-    ];
+    );
     if (isMine && msg.id > 0 && !msg.deletedAt) {
       acts.push({ key: 'info', label: 'Info', icon: 'information-circle-outline', onPress: () => setInfoMsg(msg) });
     }
@@ -1700,7 +1809,9 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
     //                 message with whatever was typed
     //   EDIT_WINDOW   the PATCH's WHERE clause rejects anything older, and a
     //                 rejected edit used to revert silently
-    const editable = isMine && !msg.deletedAt && msg.id > 0 && !!plain &&
+    //   text only     a photo's content is its key envelope: editing it replaced
+    //                 the key with a sentence and the photo was gone for everyone
+    const editable = isMine && msg.type === 'text' && !msg.deletedAt && msg.id > 0 && !!words && !!plain &&
       Date.now() - new Date(msg.createdAt).getTime() < EDIT_WINDOW_MS;
     if (editable) {
       acts.push({ key: 'edit', label: 'Edit', icon: 'create-outline', onPress: () => { setEditingId(msg.id); setInput(plain); } });
@@ -1708,7 +1819,8 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
     // VaultCheck — authenticity verification on received photos/video. Offered
     // on media you did NOT send (verifying your own file tells you nothing) and
     // only where there are pixels to analyse.
-    if (!isMine && !msg.deletedAt && msg.meta?.attachmentId && !msg.meta?.revoked
+    // Never on view-once: checking it saved a permanent readable copy.
+    if (!isMine && !msg.deletedAt && attId && !mediaGone && !isViewOnce
         && (msg.type === 'image' || msg.type === 'video')) {
       acts.push({ key: 'verify', label: 'Verify', icon: 'shield-checkmark-outline', onPress: () => {
           router.push({
@@ -1719,6 +1831,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
               mime: String(msg.meta?.mime || ''),
               filename: String(msg.meta?.filename || ''),
               isMine: '',
+              encrypted: msg.meta?.encrypted ? '1' : '',
             },
           });
         } });
@@ -1784,9 +1897,11 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                 // was not in the outbox. Silent, permanent, and the user
                 // believed the opposite.
                 try {
-                  await enqueueDelete(chatId, msg.id);
+                  const q = await enqueueDelete(chatId, msg.id);
+                  // To undo it if the server refuses (see the 'failed' handler).
+                  deleteRollbacks.current.set(q.tempId, msg);
                 } catch (e: any) {
-                  Alert.alert('Could not delete', e?.message ?? 'Try again');
+                  Alert.alert('Could not delete', friendlyError(e, 'Try again'));
                   return;   // leave the message visible — it was NOT revoked
                 }
                 setMessages(prev => prev.map(x => x.id === msg.id
@@ -1835,7 +1950,10 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
     return () => { cancelled = true; };
   }, [otherMembers]);
   useEffect(() => {
-    if (Platform.OS === 'web' || !chat) return;
+    // Only while this screen is the one being looked at: it stays mounted under
+    // whatever it opens, and "allow" there left contact info, media and every other
+    // screen above it capturable too.
+    if (Platform.OS === 'web' || !chat || !cvFocused) return;
     // THE POLICY THIS DEVICE OBEYS IS THE **PEERS'**, NOT ITS OWN.
     //
     // This used to read `chat.screenshotMode`, which is the CALLER'S OWN row —
@@ -1889,7 +2007,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       // Restore the global-block posture (matches _layout.tsx default)
       setSecure(true).catch(() => {});
     };
-  }, [chat?.peerBlocksCapture, chat?.peerWantsCaptureNotice, chatId]);
+  }, [chat?.peerBlocksCapture, chat?.peerWantsCaptureNotice, chatId, cvFocused]);
 
   // Auto-dismiss the inbound screenshot banner after 4 seconds.
   useEffect(() => {
@@ -2067,7 +2185,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           const next = !chat.hidden;
           try {
             await setHidden(chatId, next);
-            if (next) router.replace('/(tabs)/chats' as any);
+            if (next) { revokeChatAccess(chatId); router.replace('/(tabs)/chats' as any); }
             else setChat(prev => prev ? { ...prev, hidden: next } : prev);
           } catch (e: any) { Alert.alert('Could not update', e?.message ?? 'Try again'); }
         },
@@ -2134,7 +2252,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
               );
               getChat(chatId).then(setChat).catch(() => {});
             } catch (e: any) {
-              Alert.alert('Could not save', e?.message ?? 'Try again.');
+              Alert.alert('Could not save', friendlyError(e, 'Try again.'));
             }
           },
         });
@@ -2159,7 +2277,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                 try {
                   await resetChatSession(chatId);
                   Alert.alert('Session reset', 'Send a message to re-establish encryption.');
-                } catch (e: any) { Alert.alert('Reset failed', e?.message ?? 'Try again'); }
+                } catch (e: any) { Alert.alert('Reset failed', friendlyError(e, 'Try again')); }
               } },
           ],
         ),
@@ -2190,7 +2308,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                   await setHidden(chatId, true);
                   setMessages([]);
                   router.back();
-                } catch (e: any) { Alert.alert('Could not clear', e?.message ?? 'Try again'); }
+                } catch (e: any) { Alert.alert('Could not clear', friendlyError(e, 'Try again')); }
               } },
           ],
         ),
@@ -2276,7 +2394,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         content: m.content, meta: m.meta,
       }, target.id);
     } catch (e: any) {
-      Alert.alert('Forward failed', e?.message ?? 'Try again');
+      Alert.alert('Forward failed', friendlyError(e, 'Try again'));
     }
   }, [forwardMsg]);
 
@@ -2294,7 +2412,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       setRecElapsedMs(0);
       recTimerRef.current = setInterval(() => setRecElapsedMs(recElapsed()), 200);
     } catch (e: any) {
-      Alert.alert('Cannot record', e?.message ?? 'Microphone unavailable');
+      Alert.alert('Cannot record', friendlyError(e, 'Microphone unavailable'));
     }
   }, [recording, sending, editingId]);
 
@@ -2371,7 +2489,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       );
       setRecElapsedMs(0);
     } catch (e: any) {
-      Alert.alert('Voice send failed', e?.message ?? 'Try again');
+      Alert.alert('Voice send failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -2488,7 +2606,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         await enqueueMediaOptimistic(pm.mediaType, { uri: pm.uri, filename: pm.filename, mime: pm.mime },
           { caption: pm.caption.trim() || undefined, viewOnce: pm.viewOnce, metaExtra: pm.metaExtra });
       } catch (e: any) {
-        Alert.alert('Could not send', e?.message ?? 'Try again');
+        Alert.alert('Could not send', friendlyError(e, 'Try again'));
       }
     }
   }, [pendingItems, enqueueMediaOptimistic]);
@@ -2650,7 +2768,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       const mime     = asset.mimeType || 'application/octet-stream';
       await enqueueMediaOptimistic('file', { uri: asset.uri, filename, mime });
     } catch (e: any) {
-      Alert.alert('Upload failed', e?.message ?? 'Try again');
+      Alert.alert('Upload failed', friendlyError(e, 'Try again'));
     } finally {
       setSending(false);
     }
@@ -2687,7 +2805,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       });
       setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [msg, ...prev]);
     } catch (e: any) {
-      Alert.alert('VaultBeam', e?.message ?? 'Could not start the transfer.');
+      Alert.alert('VaultBeam', friendlyError(e, 'Could not start the transfer.'));
     } finally {
       setSending(false);
     }
@@ -2717,7 +2835,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       const msg = await sendMessage(chatId, '', 'image', { meta: { gifUrl: url, preview, source: 'klipy' } });
       setMessages(prev => prev.some(x => x.id === msg.id) ? prev : [msg, ...prev]);
     } catch (e: any) {
-      Alert.alert('Could not send GIF', e?.message ?? 'Try again');
+      Alert.alert('Could not send GIF', friendlyError(e, 'Try again'));
     }
   }, [chatId]);
 
@@ -3220,15 +3338,6 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
   // If this chat is locked, cover it until the user authenticates. Biometric is
   // attempted automatically; PIN-locked chats show a keypad. Enforced on every
   // focus so backgrounding + returning re-locks.
-  const [lockInfo, setLockInfo] = useState<LockedChat | null>(null);
-  // Three states, not a boolean (2026-09-17). A boolean cannot say "we do not
-  // know yet", and BOTH of its defaults are wrong: `true` painted a locked
-  // chat's messages until getLock answered — and FOREVER if getLock threw,
-  // because the overlay needed both !lockOpen AND lockInfo and a throw set
-  // neither; `false` would flash a padlock over every unlocked chat. 'checking'
-  // shows the bare veil: no messages, no padlock, and nothing opens until the
-  // lock is known.
-  const [lockState, setLockState] = useState<'checking' | 'open' | 'locked'>('checking');
   const [lockPin, setLockPin] = useState('');
   // The message, not a boolean: 'both' can now fail for a reason other than a
   // wrong PIN, and "Incorrect PIN" would be a lie the user cannot act on.
@@ -3400,6 +3509,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
     for (const m of messages) {
       if (!m.createdAt || !m.content || m.deletedAt) continue;
       if (m.type !== 'text') continue;                  // anniversary banner is text-only
+      if (looksEncrypted(m.content) || m.meta?.invisibleInk) continue;   // ciphertext, or text its bubble covers
       if (dismissedMemoryIds.has(m.id)) continue;
       const d = new Date(m.createdAt);
       if (Number.isNaN(d.getTime())) continue;
@@ -3612,7 +3722,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           />
           {searchQ.length > 0 && (
             <Text style={S.inChatSearchCount} numberOfLines={1}>
-              {messages.filter(m => !m.deletedAt && (m.content || '').toLowerCase().includes(searchQ.toLowerCase())).length} matches
+              {messages.filter(m => !m.deletedAt && m.type === 'text' && !looksEncrypted(m.content) && (m.content || '').toLowerCase().includes(searchQ.toLowerCase())).length} matches
             </Text>
           )}
           {/* The dismiss lives on the bar now that the header toggle is gone.
@@ -3960,7 +4070,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           <Text style={S.typingTxt}>
             {Array.from(typingUids).map(uid => {
               const m = membersById.get(uid);
-              return m?.name || m?.email || uid.slice(0, 8);
+              return m?.name || m?.email || 'Someone';
             }).join(', ')} {typingUids.size === 1 ? 'is' : 'are'} typing…
           </Text>
         </View>
@@ -3969,7 +4079,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
       {/* Edit-mode banner */}
       {editingId != null && (
         <View style={S.editBar}>
-          <Text style={S.editTxt}>Editing message #{editingId}</Text>
+          <Text style={S.editTxt}>Editing message</Text>
           <TouchableOpacity onPress={onCancelEdit} hitSlop={8}>
             <Text style={S.editCancelTxt}>Cancel</Text>
           </TouchableOpacity>
@@ -4033,6 +4143,9 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                   : replyTo.type === 'video' ? 'Video'
                   : replyTo.type === 'file'  ? 'File'
                   : replyTo.type === 'vaultbeam' ? 'File'
+                  : replyTo.type === 'location' ? 'Location'
+                  : replyTo.meta?.invisibleInk && replyTo.senderId !== meId ? 'Invisible Ink message'
+                  : looksEncrypted(replyTo.content) ? 'Message'
                   : replyTo.content ?? ''}
               </Text>
             </View>
@@ -4051,7 +4164,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
         <View style={[S.composer, S.recordingComposer]}>
           <View style={S.recordingDot} />
           <Text style={S.recordingTimer}>{formatRecDuration(recElapsedMs)}</Text>
-          <Text style={S.recordingHint}>Slide to cancel · tap send</Text>
+          <Text style={S.recordingHint} numberOfLines={1}>Tap send, or the bin to cancel</Text>
           <TouchableOpacity style={S.recCancelBtn} onPress={cancelRecording} activeOpacity={0.8} accessibilityLabel="Discard voice message">
             <Ionicons name="trash-outline" size={22} color={colors.danger} />
           </TouchableOpacity>
@@ -4498,7 +4611,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                     activeOpacity={0.7}
                   >
                     <Text style={S.forwardRowTxt} numberOfLines={1}>
-                      {item.name || item.id.slice(0, 8)}
+                      {(item.type === 'direct' ? item.peerName || item.name : item.name) || (item.type === 'group' ? 'Group chat' : 'Direct chat')}
                     </Text>
                     <Text style={S.forwardRowSub}>{item.type}</Text>
                   </TouchableOpacity>
@@ -4508,6 +4621,43 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
           </Pressable>
         </Pressable>
       </Modal>
+
+      {/* Hidden-chat gate, once the chat's own lock (below) is out of the way. */}
+      {lockState === 'open' && hiddenGate && (
+        <View style={S.lockGate}>
+          {hiddenGate === 'pin' ? (<>
+          <Ionicons name="eye-off" size={56} color={colors.primary} />
+          <Text style={S.lockGateTitle}>Hidden chat</Text>
+          <Text style={S.lockGateSub}>Enter your app PIN to open it</Text>
+          <View style={{ width: '100%', maxWidth: 280, marginTop: 18 }}>
+            <TextInput
+              style={S.lockGateInput}
+              value={hiddenPin}
+              onChangeText={(t) => { setHiddenPin(t.replace(/\D/g, '')); setHiddenErr(null); }}
+              keyboardType="number-pad"
+              secureTextEntry
+              maxLength={8}
+              editable={!hiddenBusy}
+              placeholder="Enter PIN"
+              placeholderTextColor={colors.textFaint}
+              onSubmitEditing={submitHiddenPin}
+            />
+            {!!hiddenErr && <Text style={S.lockGateErr}>{hiddenErr}</Text>}
+            <TouchableOpacity style={[S.lockGateBtn, { marginTop: 12 }]} onPress={submitHiddenPin} disabled={hiddenBusy}>
+              <Text style={S.lockGateBtnTxt}>{hiddenBusy ? 'Checking…' : 'Unlock'}</Text>
+            </TouchableOpacity>
+          </View>
+          </>) : (<>
+          {chatFetch === 'loading' && <ActivityIndicator color={colors.primary} />}
+          <Text style={S.lockGateSub}>
+            {chatFetch === 'loading' ? 'Opening chat…' : "Couldn't open this chat. Check your connection and try again."}
+          </Text>
+          </>)}
+          <TouchableOpacity style={{ marginTop: 20 }} onPress={() => router.replace('/(tabs)/chats' as any)}>
+            <Text style={S.lockGateBack}>Back to chats</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       {/* Per-chat lock gate. The condition is "not proven OPEN", never "known
           locked": while the lock is still being read, and when reading it failed,
@@ -4561,7 +4711,7 @@ export default function ChatScreen({ chatIdProp, embedded }: { chatIdProp?: stri
                 placeholderTextColor={colors.textFaint}
                 onSubmitEditing={submitLockPin}
               />
-              {!!lockErr && <Text style={S.lockGateErr}>{lockErr}</Text>}
+              {!!lockErr && <Text style={S.lockGateErr}>{(lockInfo && chatPinWaitText(lockInfo.chatId)) || lockErr}</Text>}
               <TouchableOpacity style={[S.lockGateBtn, { marginTop: 12 }]} onPress={submitLockPin}>
                 <Text style={S.lockGateBtnTxt}>Unlock</Text>
               </TouchableOpacity>

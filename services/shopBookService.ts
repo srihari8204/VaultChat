@@ -606,8 +606,9 @@ export function nearbyShops(lat?: number, lng?: number, category?: string) {
   return api<{ shops: Shop[] }>(`/shopbook/shops${qs ? '?' + qs : ''}`).then((r) => r.shops);
 }
 
+// `id` can come straight from a scanned QR or a link, so it is escaped.
 export function shopDetails(id: string) {
-  return api<Shop>(`/shopbook/shops/${id}`);
+  return api<Shop>(`/shopbook/shops/${encodeURIComponent(id)}`);
 }
 
 export function shopProducts(id: string) {
@@ -787,10 +788,11 @@ export function setItemAvailability(
 }
 
 // `reason` is required for 'rejected' (one of the six codes) and 'cancelled'
-// (free text); the backend validates transitions and windows.
-export function setOrderStatus(orderId: string, status: OrderStatus, reason = '') {
+// (free text); the backend validates transitions and windows. `note` is what the
+// owner typed for a rejection with reason 'other' (at most 200 characters kept).
+export function setOrderStatus(orderId: string, status: OrderStatus, reason = '', note = '') {
   return api<{ ok: boolean; status: OrderStatus }>(`/shopbook/my-shop/orders/${orderId}/status`, {
-    method: 'POST', json: { status, reason },
+    method: 'POST', json: { status, reason, note },
   });
 }
 

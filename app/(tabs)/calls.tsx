@@ -8,9 +8,10 @@
 
 import { useAuthHeader } from '../../hooks/useAuthHeader';
 import { HEADER_TOP, TAB_BAR_SPACE } from '../../constants/layout';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { FlatList, StyleSheet, TouchableOpacity, View, Alert, Modal, Pressable, ScrollView } from 'react-native';
 import { useFocusEffect, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
@@ -19,6 +20,7 @@ import { AppText as Text } from '../../components/ui/Text';
 import { Avatar, AuroraBackground } from '../../components/ui';
 import { Sheet, type SheetAction } from '../../components/ui/Sheet';
 import { getCallLog, clearCallLog, removeCallLog, callLogKey, getHiddenServerCalls, hideServerCalls, type CallLogEntry } from '../../lib/callLog';
+import { drainNativeCallLog } from '../../lib/CallService';
 import { listChats, attachmentUrl } from '../../lib/chatService';
 import { getCachedUser } from '../../lib/api';
 import { fetchCallHistory } from '../../lib/callSession';
@@ -67,6 +69,7 @@ export default function CallsScreen() {
   const { colors } = useTheme();
   const S = useS();
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [log, setLog] = useState<CallHistoryEntry[]>([]);
   // Android's native dialog renders only 3 buttons, so a 5-action Alert menu
   // silently dropped 'Call info' and 'Remove from log'. Sheet scrolls instead.
@@ -81,21 +84,24 @@ export default function CallsScreen() {
     // network. It is already on disk, so the list is never blank waiting on a
     // request — and on an offline device or an unmigrated server, this is the
     // whole story and nothing below changes what's on screen.
-    getCallLog().then(l => { if (alive) setLog(l); });
+    // Calls that rang while the app was closed are waiting on the native side.
+    const local = drainNativeCallLog().then(getCallLog);
+    local.then(l => { if (alive) setLog(l); });
 
-    Promise.all([listChats(), getCachedUser(), fetchCallHistory(), getHiddenServerCalls()])
+    Promise.all([listChats(), getCachedUser(), fetchCallHistory(), getHiddenServerCalls(), local])
       .then(([chats, me, server, hidden]) => {
         if (!alive) return;
         const m = new Map<string, string>();
         // chatId → how to name a call the server told us about but this device
         // never made. Built from the chat list the screen already loads.
-        const byChat = new Map<string, { name: string; photo?: string | null; direct?: boolean }>();
+        const byChat = new Map<string, { name: string; photo?: string | null; direct?: boolean; peerUid?: string }>();
         for (const c of chats) {
           if (c.peerUserId && c.peerPhotoURL) m.set(c.peerUserId, c.peerPhotoURL);
           byChat.set(c.id, {
             name: (c.type === 'direct' ? c.peerName : c.name) || 'Call',
             photo: c.type === 'direct' ? c.peerPhotoURL : null,
             direct: c.type === 'direct',
+            peerUid: c.type === 'direct' ? c.peerUserId ?? undefined : undefined,
           });
         }
         setPhotos(m);
@@ -104,7 +110,12 @@ export default function CallsScreen() {
         // this is a no-op and the log stays exactly as it was.
         if (server.length && me?.id) {
           getCallLog().then(local => {
-            if (alive) setLog(mergeCallHistory(local, server, me.id, { get: (id) => byChat.get(id) }, hidden));
+            if (!alive) return;
+            const merged = mergeCallHistory(local, server, me.id, { get: (id) => byChat.get(id) }, hidden);
+            // The server does not say who a 1:1 call was with. Left empty, calls
+            // with different people were stacked into one row, and tapping it
+            // called nobody.
+            setLog(merged.map(e => (e.peerUid || e.group ? e : { ...e, peerUid: byChat.get(e.chatId)?.peerUid ?? '' })));
           });
         }
       }).catch(() => {});
@@ -126,9 +137,13 @@ export default function CallsScreen() {
 
   // Redial. A group call can't be redialled 1:1 — it goes back to the group call
   // hub for that chat, which loads the current member list and rings it.
+  const lastCallTap = useRef(0);
   const call = useCallback((
     g: { chatId?: string; peerUid: string; peerName: string; group?: boolean }, kind: 'audio' | 'video',
   ) => {
+    // A double tap opened two call screens, and closing one ended the call.
+    if (Date.now() - lastCallTap.current < 1000) return;
+    lastCallTap.current = Date.now();
     if (g.group) {
       router.push({
         pathname: '/group-calls' as any,
@@ -143,10 +158,11 @@ export default function CallsScreen() {
   // Removing a row has to reach BOTH sources. Local entries are deleted from
   // the device log; server-only ones have nothing to delete, so their callId is
   // remembered as dismissed — otherwise the row would disappear and come
-  // straight back on the next sync.
+  // straight back on the next sync. A call in BOTH needs both: with only the
+  // local entry gone, the server's copy took its place.
   const removeGroup = useCallback(async (g: CallGroup) => {
     await removeCallLog(g.entries.filter(e => !e.remote).map(e => e.id));
-    await hideServerCalls(g.entries.filter(e => e.remote && e.callId).map(e => e.callId!));
+    await hideServerCalls(g.entries.filter(e => e.callId).map(e => e.callId!));
     setLog(prev => prev.filter(e => !g.entries.some(x => x.id === e.id)));
   }, []);
 
@@ -178,7 +194,7 @@ export default function CallsScreen() {
         // repopulating itself from the server a moment later.
         await Promise.all([
           clearCallLog(),
-          hideServerCalls(log.filter(e => e.remote && e.callId).map(e => e.callId!)),
+          hideServerCalls(log.filter(e => e.callId).map(e => e.callId!)),
         ]);
         setLog([]);
       } },
@@ -265,7 +281,7 @@ export default function CallsScreen() {
       {/* Call info — every call with this person */}
       <Modal visible={infoGroup != null} transparent animationType="slide" onRequestClose={() => setInfoGroup(null)}>
         <Pressable style={S.infoBackdrop} onPress={() => setInfoGroup(null)}>
-          <Pressable style={S.infoSheet} onPress={() => {}}>
+          <Pressable style={[S.infoSheet, { paddingBottom: Math.max(28, insets.bottom + 16) }]} onPress={() => {}}>
             <View style={S.grip} />
             {infoGroup && (
               <>

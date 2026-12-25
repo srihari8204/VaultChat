@@ -37,6 +37,8 @@ import { statsForPlace, type PlaceLockStats } from '../lib/lock/lockStore';
 import { navigateTo } from '../lib/nav/openNavigation';
 import { getCurrentUserAsync } from './(constants)/authService';
 import { permissionDenied } from '../lib/permissionDenied';
+import { getPosition } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
 
 const RADII = [100, 200, 500, 1000];
 const MIN_RADIUS = 50;
@@ -133,10 +135,19 @@ export default function FamilyPlacesScreen() {
     })();
   }, [places]);
 
-  const persist = async (next: Geofence[]) => {
+  /** Save the list. False, with the list on screen put back, when it could not
+   *  be stored: a zone that looks saved and is not never raises an alert. */
+  const persist = async (next: Geofence[]): Promise<boolean> => {
+    const prev = places;
     setPlacesState(next);
-    await setPlaces(cid, next);
-    await reloadPlaces(cid);   // push the new fence set into the live watcher
+    try { await setPlaces(cid, next); }
+    catch (e) {
+      setPlacesState(prev);
+      Alert.alert('Could not save', friendlyError(e, 'Your safe zones could not be saved. Try again.'));
+      return false;
+    }
+    await reloadPlaces(cid).catch(() => {});   // push the new fence set into the live watcher
+    return true;
   };
 
   /** Resolve the "where" box: blank → GPS, "lat,lng" → parsed, else geocoded. */
@@ -148,11 +159,24 @@ export default function FamilyPlacesScreen() {
         permissionDenied('Location needed', 'Enable location to drop a place where you are, or type an address instead.', perm.canAskAgain);
         return null;
       }
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-      return { lat: loc.coords.latitude, lng: loc.coords.longitude };
+      // A zone drawn round an old position would alert for the wrong place, so
+      // only a current fix will do — with a time limit, not a spinner for ever.
+      const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 12_000 });
+      if (!fix || fix.stale) {
+        Alert.alert("Couldn't find you", 'No current GPS fix. Check that Location is turned on and try again, or type an address instead.');
+        return null;
+      }
+      return { lat: fix.location.coords.latitude, lng: fix.location.coords.longitude };
     }
     const m = q.match(COORD_RE);
-    if (m) return { lat: Number(m[1]), lng: Number(m[2]) };
+    if (m) {
+      const lat = Number(m[1]), lng = Number(m[2]);
+      if (Math.abs(lat) > 90 || Math.abs(lng) > 180) {
+        Alert.alert('Not a valid position', 'Latitude is between -90 and 90, longitude between -180 and 180.');
+        return null;
+      }
+      return { lat, lng };
+    }
     // Server-proxied geocoder first, platform second — same order as
     // location-lock.tsx / navigate.tsx. Places search used to call
     // Location.geocodeAsync ALONE, which is dead on no-GMS devices, so on those
@@ -178,8 +202,7 @@ export default function FamilyPlacesScreen() {
         enabled: true,
         icon: iconFor(name),
       };
-      await persist([g, ...places]);
-      setName(''); setWhere('');
+      if (await persist([g, ...places])) { setName(''); setWhere(''); }
     } catch (e: any) {
       Alert.alert('Could not add place', e?.message ?? 'Try again.');
     } finally { setBusy(false); }
@@ -195,9 +218,9 @@ export default function FamilyPlacesScreen() {
         // Deleting the place I am measured from must clear the choice, or the
         // publisher keeps looking for a name that no longer exists and the
         // reference line silently disappears with no way to see why.
-        if (p.name === refName) { setRefName(null); await setDefaultRef(cid, null); }
-        await persist(places.filter((x) => x.id !== p.id));
+        if (!(await persist(places.filter((x) => x.id !== p.id)))) return;
         setEditing(null);
+        if (p.name === refName) { setRefName(null); await setDefaultRef(cid, null).catch(() => {}); await reloadPlaces(cid).catch(() => {}); }
       } },
     ]);
   };
@@ -246,13 +269,7 @@ export default function FamilyPlacesScreen() {
       Alert.alert('Radius', `Pick a radius between ${MIN_RADIUS} and ${MAX_RADIUS} metres.`);
       return;
     }
-    // The reference is stored by NAME, so a rename has to follow it across or
-    // the choice silently detaches from the place it was made for.
-    if (editing.name === refName && nm !== refName) {
-      setRefName(nm);
-      await setDefaultRef(cid, nm);
-    }
-    await persist(places.map((p) => (p.id === editing.id ? {
+    const saved = await persist(places.map((p) => (p.id === editing.id ? {
       ...p, name: nm, radiusM: r, icon: iconFor(nm),
       // Undefined rather than null, so an "always on / permanent" zone carries
       // no schedule keys at all and reads identically to one saved before
@@ -260,7 +277,15 @@ export default function FamilyPlacesScreen() {
       schedule: editSched ?? undefined,
       expiresAt: editExpiry ?? undefined,
     } : p)));
+    if (!saved) return;
     setEditing(null);
+    // The reference is stored by NAME, so a rename has to follow it across or
+    // the choice silently detaches from the place it was made for.
+    if (editing.name === refName && nm !== refName) {
+      setRefName(nm);
+      await setDefaultRef(cid, nm);
+      await reloadPlaces(cid);
+    }
   };
 
   const activeCount = places.filter((p) => p.enabled !== false).length;
@@ -388,7 +413,7 @@ export default function FamilyPlacesScreen() {
                   {lockStats[p.name]?.visits ? ` · ${lockStats[p.name].visits} lock${lockStats[p.name].visits > 1 ? 's' : ''}` : ''}
                 </Text>
               </View>
-              <Switch value={on} onValueChange={(v) => toggle(p.id, v)} trackColor={{ true: colors.primary }} />
+              <Switch value={on} onValueChange={(v) => { toggle(p.id, v); }} trackColor={{ true: colors.primary }} />
             </TouchableOpacity>
           );
         })}

@@ -12,7 +12,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useFocusEffect } from 'expo-router';
 import React, { useCallback, useState , useMemo} from 'react';
 import {
-  ActivityIndicator, FlatList, RefreshControl, StyleSheet,
+  ActivityIndicator, Alert, FlatList, RefreshControl, StyleSheet,
   TouchableOpacity, View,
 } from 'react-native';
 import { useTheme } from '../../lib/theme';
@@ -88,6 +88,7 @@ export default function AlertsScreen() {
       setStatus(st);
     } catch (e: any) {
       setError(e?.message || 'Could not load security events');
+      setStatus(null);   // "Log verified" is not known any more
     } finally {
       setLoading(false);
     }
@@ -110,7 +111,8 @@ export default function AlertsScreen() {
     try {
       await scanDeviceAndRecord();
     } catch {
-      // scan failures are non-fatal; the entry simply won't be added
+      // Nothing is added to the log, so without this the button did nothing.
+      Alert.alert('Scan failed', 'The device scan could not complete. Please try again.');
     } finally {
       setScanning(false);
       load();
@@ -194,6 +196,9 @@ export default function AlertsScreen() {
           data={events}
           keyExtractor={(e) => String(e.seq)}
           renderItem={renderItem}
+          ListHeaderComponent={error && events.length > 0
+            ? <Text style={[S.emptySub, { paddingVertical: 10 }]}>Couldn’t refresh the log. These are the last events that were read. Pull down to try again.</Text>
+            : null}
           contentContainerStyle={events.length === 0 ? S.emptyWrap : { paddingVertical: 8, paddingBottom: TAB_BAR_SPACE + 16 }}
           refreshControl={
             <RefreshControl refreshing={false} onRefresh={load} tintColor={colors.primary} />

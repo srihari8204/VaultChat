@@ -23,8 +23,10 @@ import {
 } from 'react-native';
 import { useTheme } from '../lib/theme';
 import { sendMessage } from '../lib/chatService';
-import { emit } from '../lib/socket';
-import { newLiveKey, encryptPosition } from '../lib/liveLocationCrypto';
+import { newLiveKey } from '../lib/liveLocationCrypto';
+import { getLiveShare, onLiveShareChange, startLiveShare, stopLiveShare } from '../lib/liveShareSession';
+import { getPosition, describeAge } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
 import { AuroraBackground } from '../components/ui';
 import LocationMap, { type MapPoint } from '../components/LocationMap';
 import { readCache, writeCache } from '../lib/localCache';
@@ -59,10 +61,18 @@ export default function LocationScreen() {
   const chatName = (params.name as string) || 'this chat';
 
   const [loc, setLoc] = useState<Location.LocationObject | null>(null);
+  // Set when no current fix could be had and `loc` is the device's last known
+  // position: how old it was when read. null = `loc` is current.
+  const [staleAgeMs, setStaleAgeMs] = useState<number | null>(null);
   const [address, setAddress] = useState('Getting your location…');
   const [loading, setLoading] = useState(true);
   const [permDenied, setPermDenied] = useState(false);
+  const [locFailed, setLocFailed] = useState(false);
   const [sending, setSending] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const busyRef = useRef(false);      // a send or a live start is in flight
+  const mountedRef = useRef(true);
+  useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
 
   const [selDuration, setSelDuration] = useState(0);
   const [live, setLive] = useState(false);
@@ -75,9 +85,6 @@ export default function LocationScreen() {
   // keeps saying "Getting your location…", so nothing stale is presented as now.
   const [lastFix, setLastFix] = useState<MapPoint | null>(null);
 
-  const watchRef = useRef<Location.LocationSubscription | null>(null);
-  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
-
   const reverseGeocode = useCallback(async (latitude: number, longitude: number) => {
     try {
       const g = await Location.reverseGeocodeAsync({ latitude, longitude });
@@ -88,56 +95,103 @@ export default function LocationScreen() {
     }
   }, []);
 
-  useEffect(() => {
-    (async () => {
-      setLoading(true);
-      readCache<MapPoint>(LAST_FIX).then((c) => { if (c) setLastFix(c); });
+  // Also the Try again action.
+  const locate = useCallback(async () => {
+    setLoading(true);
+    setLocFailed(false);
+    try {
       const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status !== 'granted') { setPermDenied(true); setLoading(false); return; }
-      try {
-        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        setLoc(pos);
-        writeCache(LAST_FIX, { lat: pos.coords.latitude, lng: pos.coords.longitude });
-        reverseGeocode(pos.coords.latitude, pos.coords.longitude);
-      } catch {
-        Alert.alert('GPS error', 'Could not get your location. Check that GPS is enabled.');
-      } finally {
-        setLoading(false);
-      }
-    })();
-    return () => stopLive();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+      if (!mountedRef.current) return;
+      setPermDenied(status !== 'granted');
+      if (status !== 'granted') return;
+      const fix = await getPosition();
+      if (!mountedRef.current) return;
+      if (!fix) { setLocFailed(true); return; }
+      const { latitude, longitude } = fix.location.coords;
+      setLoc(fix.location);
+      setStaleAgeMs(fix.stale ? fix.ageMs : null);
+      writeCache(LAST_FIX, { lat: latitude, lng: longitude });
+      setAddress(`${latitude.toFixed(5)}, ${longitude.toFixed(5)}`);   // what a pin sent before the lookup answers says
+      reverseGeocode(latitude, longitude);
+    } catch {
+      if (mountedRef.current) setLocFailed(true);
+    } finally {
+      if (mountedRef.current) setLoading(false);
+    }
+  }, [reverseGeocode]);
 
-  const sendCurrent = useCallback(async () => {
-    if (!loc) { Alert.alert('Please wait', 'Still getting your location…'); return; }
-    if (!chatId) { Alert.alert('No chat', 'Open this from a chat to share your location.'); return; }
+  useEffect(() => {
+    readCache<MapPoint>(LAST_FIX).then((c) => { if (c) setLastFix(c); });
+    locate();
+    // Leaving this screen does NOT stop a live share: it runs in
+    // lib/liveShareSession until its time is up or the user presses Stop.
+  }, [locate]);
+
+  // Mirror the running share, if it is this chat's: state, path and countdown.
+  useEffect(() => {
+    const sync = () => {
+      const cur = getLiveShare();
+      const mine = cur?.chatId === chatId ? cur : null;
+      setLive(!!mine);
+      setTimeLeft(mine ? Math.max(0, Math.round((mine.until - Date.now()) / 1000)) : 0);
+      setTrail(mine?.trail ?? []);
+    };
+    sync();
+    const off = onLiveShareChange(sync);
+    const t = setInterval(sync, 1000);
+    return () => { off(); clearInterval(t); };
+  }, [chatId]);
+
+  const doSend = useCallback(async (label: string) => {
+    if (!loc || busyRef.current) return;
+    busyRef.current = true;
     setSending(true);
     try {
       const payload = JSON.stringify({
-        lat: loc.coords.latitude, lng: loc.coords.longitude, address, live: false,
+        lat: loc.coords.latitude, lng: loc.coords.longitude, address: label, live: false,
       });
       await sendMessage(chatId, payload, 'location');
       router.back();
     } catch (e: any) {
-      Alert.alert('Could not send', e?.message ?? 'Try again');
+      Alert.alert('Could not send', friendlyError(e, "Couldn't send your location."));
     } finally {
-      setSending(false);
+      busyRef.current = false;
+      if (mountedRef.current) setSending(false);
     }
-  }, [loc, chatId, address, router]);
+  }, [loc, chatId, router]);
 
-  const stopLive = useCallback(() => {
-    if (watchRef.current) { watchRef.current.remove(); watchRef.current = null; }
-    if (timerRef.current) { clearInterval(timerRef.current); timerRef.current = null; }
-    if (chatId) emit('live_location_stop', { chatId }).catch(() => {});
-    setLive(false);
-    setTimeLeft(0);
-    setTrail([]);
-  }, [chatId]);
+  const sendCurrent = useCallback(() => {
+    if (!loc) { Alert.alert('Location unavailable', "We couldn't get your location. Tap Try again above."); return; }
+    if (!chatId) { Alert.alert('No chat', 'Open this from a chat to share your location.'); return; }
+    if (staleAgeMs == null) { doSend(address); return; }
+    // An old position must not arrive looking like "I am here": ask first, and
+    // put the time it was taken in the text the other person sees on the pin.
+    const taken = new Date(loc.timestamp || Date.now() - staleAgeMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    Alert.alert(
+      'Not your current location',
+      `We couldn't get a GPS fix. This is where your phone last knew it was, ${describeAge(staleAgeMs)}. Send it anyway?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Try again', onPress: () => { locate(); } },
+        { text: 'Send last known', onPress: () => { doSend(`Last known location at ${taken} · ${address}`); } },
+      ],
+    );
+  }, [loc, chatId, address, staleAgeMs, doSend, locate]);
 
   const startLive = useCallback(async () => {
-    if (!loc) { Alert.alert('Please wait', 'Still getting your location…'); return; }
+    if (busyRef.current) return;
+    if (!loc) { Alert.alert('Location unavailable', "We couldn't get your location. Tap Try again above."); return; }
     if (!chatId) { Alert.alert('No chat', 'Open this from a chat to share live location.'); return; }
+    if (staleAgeMs != null) {
+      // Live means "where I am now"; an old position would be shown as that.
+      Alert.alert('No current location', `We only have where your phone was ${describeAge(staleAgeMs)}. Check that GPS is enabled, tap Try again, then start live location.`);
+      return;
+    }
+    const other = getLiveShare();
+    if (other && other.chatId !== chatId) {
+      Alert.alert('Already sharing', 'You are sharing your live location in another chat. Stop that share first.');
+      return;
+    }
     const dur = DURATIONS[selDuration];
     const until = Date.now() + dur.seconds * 1000;
 
@@ -145,48 +199,19 @@ export default function LocationScreen() {
     // 'location' message (content.lk), then used to encrypt every relayed update
     // so the server only ever sees opaque blobs.
     const liveKey = newLiveKey();
+    busyRef.current = true;             // a second tap started a second, unstoppable watcher
+    setStarting(true);
     try {
-      await sendMessage(chatId, JSON.stringify({
-        lat: loc.coords.latitude, lng: loc.coords.longitude, address, live: true, lk: liveKey, until,
-      }), 'location');
+      const first = { lat: loc.coords.latitude, lng: loc.coords.longitude };
+      await sendMessage(chatId, JSON.stringify({ ...first, address, live: true, lk: liveKey, until }), 'location');
+      await startLiveShare({ chatId, key: liveKey, until, address, first });
     } catch (e: any) {
-      Alert.alert('Could not start', e?.message ?? 'Try again');
-      return;
+      Alert.alert('Could not start', friendlyError(e, "Couldn't start live location."));
+    } finally {
+      busyRef.current = false;
+      if (mountedRef.current) setStarting(false);
     }
-
-    setLive(true);
-    setTimeLeft(dur.seconds);
-    setTrail([{ lat: loc.coords.latitude, lng: loc.coords.longitude }]);
-
-    // Encrypt each position with the session key and relay the opaque blob.
-    const pushUpdate = (latitude: number, longitude: number) => {
-      const blob = encryptPosition(liveKey, { lat: latitude, lng: longitude, address });
-      if (blob) emit('live_location_update', { chatId, blob, until }).catch(() => {});
-    };
-    pushUpdate(loc.coords.latitude, loc.coords.longitude);
-
-    try {
-      watchRef.current = await Location.watchPositionAsync(
-        { accuracy: Location.Accuracy.Balanced, timeInterval: 5000, distanceInterval: 10 },
-        (newPos) => {
-          setLoc(newPos);
-          setTrail((t) => [...t, { lat: newPos.coords.latitude, lng: newPos.coords.longitude }]);
-          pushUpdate(newPos.coords.latitude, newPos.coords.longitude);
-        },
-      );
-    } catch (e: any) {
-      Alert.alert('Could not start', e?.message ?? 'Try again');
-      stopLive();
-      return;
-    }
-
-    timerRef.current = setInterval(() => {
-      setTimeLeft((t) => {
-        if (t <= 1) { stopLive(); return 0; }
-        return t - 1;
-      });
-    }, 1000);
-  }, [loc, chatId, selDuration, address, stopLive]);
+  }, [loc, chatId, selDuration, address, staleAgeMs]);
 
   if (permDenied) {
     return (
@@ -197,6 +222,9 @@ export default function LocationScreen() {
         <TouchableOpacity style={S.primaryBtn} onPress={() => Linking.openSettings()}>
           <Text style={S.primaryBtnText}>Open settings</Text>
         </TouchableOpacity>
+        <TouchableOpacity onPress={locate} disabled={loading} style={{ marginTop: 14 }}>
+          <Text style={S.link}>Try again</Text>
+        </TouchableOpacity>
         <TouchableOpacity onPress={() => router.back()} style={{ marginTop: 14 }}>
           <Text style={S.link}>Back</Text>
         </TouchableOpacity>
@@ -204,8 +232,10 @@ export default function LocationScreen() {
     );
   }
 
-  const lat = loc?.coords.latitude;
-  const lng = loc?.coords.longitude;
+  // While sharing, the newest position sent is where the user is.
+  const here = live && trail.length ? trail[trail.length - 1] : null;
+  const lat = here?.lat ?? loc?.coords.latitude;
+  const lng = here?.lng ?? loc?.coords.longitude;
 
   return (
     <View style={S.container}>
@@ -232,9 +262,29 @@ export default function LocationScreen() {
         <View style={S.mapCard}>
           {loading ? (
             <ActivityIndicator color={colors.primary} style={{ marginTop: 8 }} />
+          ) : locFailed && lat == null ? (
+            <>
+              <Text style={S.address}>Couldn’t get your location</Text>
+              <Text style={[S.coords, { textAlign: 'center' }]}>Check that GPS is enabled, then try again.</Text>
+              <TouchableOpacity style={S.mapsBtn} onPress={locate}>
+                <Ionicons name="refresh" size={15} color={colors.primary} />
+                <Text style={S.mapsBtnText}>Try again</Text>
+              </TouchableOpacity>
+            </>
           ) : (
             <>
               <Text style={S.address} numberOfLines={2}>{address}</Text>
+              {staleAgeMs != null && !live && (
+                <>
+                  <Text style={[S.coords, { textAlign: 'center' }]}>
+                    Not a current fix: this is where your phone last knew it was, {describeAge(staleAgeMs)}.
+                  </Text>
+                  <TouchableOpacity style={S.mapsBtn} onPress={locate}>
+                    <Ionicons name="refresh" size={15} color={colors.primary} />
+                    <Text style={S.mapsBtnText}>Try again</Text>
+                  </TouchableOpacity>
+                </>
+              )}
               {lat != null && lng != null && (
                 <Text style={S.coords}>{lat.toFixed(5)}, {lng.toFixed(5)}</Text>
               )}
@@ -254,16 +304,16 @@ export default function LocationScreen() {
               <View style={S.liveDot} />
               <Text style={S.liveTitle}>Sharing live with {chatName}</Text>
             </View>
-            <Text style={S.liveSub}>{fmtClock(timeLeft)} remaining · updates as you move</Text>
-            <TouchableOpacity style={[S.primaryBtn, { backgroundColor: colors.danger, marginTop: 12 }]} onPress={stopLive}>
+            <Text style={S.liveSub}>{fmtClock(timeLeft)} remaining · updates as you move, and keeps sharing after you leave this screen</Text>
+            <TouchableOpacity style={[S.primaryBtn, { backgroundColor: colors.danger, marginTop: 12 }]} onPress={() => stopLiveShare()}>
               <Text style={S.primaryBtnText}>Stop sharing</Text>
             </TouchableOpacity>
           </View>
         ) : (
           <>
             {/* Send current location */}
-            <TouchableOpacity style={[S.primaryBtn, sending && { opacity: 0.5 }]} onPress={sendCurrent} disabled={sending || loading}>
-              {sending ? <ActivityIndicator size="small" color="#fff" /> : <Text style={S.primaryBtnText}>Send current location</Text>}
+            <TouchableOpacity style={[S.primaryBtn, (sending || starting) && { opacity: 0.5 }]} onPress={sendCurrent} disabled={sending || starting || loading}>
+              {sending ? <ActivityIndicator size="small" color="#fff" /> : <Text style={S.primaryBtnText}>{staleAgeMs != null ? 'Send last known location' : 'Send current location'}</Text>}
             </TouchableOpacity>
             <Text style={S.note}>
               Sends a pin to {chatName}. In direct chats it’s end-to-end encrypted, just like your messages.
@@ -282,8 +332,8 @@ export default function LocationScreen() {
                 </TouchableOpacity>
               ))}
             </View>
-            <TouchableOpacity style={[S.primaryBtn, { backgroundColor: colors.surfaceSolid, borderWidth: 1, borderColor: colors.glassStroke }]} onPress={startLive} disabled={loading}>
-              <Text style={[S.primaryBtnText, { color: colors.primary }]}>Start live location</Text>
+            <TouchableOpacity style={[S.primaryBtn, { backgroundColor: colors.surfaceSolid, borderWidth: 1, borderColor: colors.glassStroke }]} onPress={startLive} disabled={loading || sending || starting}>
+              {starting ? <ActivityIndicator size="small" color={colors.primary} /> : <Text style={[S.primaryBtnText, { color: colors.primary }]}>Start live location</Text>}
             </TouchableOpacity>
             <Text style={S.note}>
               Streams your position in real time. It’s relayed through the server and never stored,

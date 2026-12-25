@@ -31,7 +31,6 @@ const SETTINGS_KEY = 'vc_backup_settings';
 export interface BackupSettings {
   frequency: 'daily' | 'weekly' | 'monthly' | 'manual';
   network: 'wifi' | 'any';
-  includeVideos: boolean;
   lastBackupAt: number;
 }
 // DAILY by default — the WhatsApp model, and the only thing that makes chat
@@ -57,7 +56,7 @@ export interface BackupSettings {
 //
 // Wi-Fi-only stays the default, so this never spends someone's mobile data.
 export const DEFAULT_BACKUP_SETTINGS: BackupSettings = {
-  frequency: 'daily', network: 'wifi', includeVideos: false, lastBackupAt: 0,
+  frequency: 'daily', network: 'wifi', lastBackupAt: 0,
 };
 
 const INTERVAL_MS: Record<string, number> = {
@@ -135,9 +134,9 @@ export async function runScheduledBackupIfDue(): Promise<void> {
     //
     // Waiting for Wi-Fi is a reasonable way to spend someone's data allowance on
     // the SECOND backup onward. It is not a reasonable way to decide whether the
-    // user has any recoverable history at all. `includeVideos` is false by
-    // default, so the first bundle is the SQLite DB, the plaintext cache and
-    // prefs — small enough that the trade is not close.
+    // user has any recoverable history at all. A bundle never holds media: it is
+    // the SQLite DB, the plaintext cache and prefs — small enough that the trade
+    // is not close.
     const neverBackedUp = !s.lastBackupAt;
     if (s.network === 'wifi' && !onWifi && !neverBackedUp) return;
 
@@ -159,10 +158,17 @@ export async function runScheduledBackupIfDue(): Promise<void> {
     //
     // Ordered so the one that matters runs while the radio is known good.
     let ok = false;
-    try { await uploadCloudBackup(); ok = true; } catch (e) {
+    try { await uploadCloudBackup({ auto: true }); ok = true; } catch (e) {
+      // There is a backup this phone has not restored (a reinstall, or signing
+      // back in), or we could not find out. Leave everything as it is — Drive
+      // holds a single file too.
+      if ((e as any)?.code === 'BACKUP_HELD') return;
       console.warn('[backup] cloud upload failed:', (e as any)?.message);
     }
-    try { await writeLocalBackup(new Date()); ok = true; } catch {}
+    // Not a reason to reset the timer: this file is deleted with the app. Counted
+    // as a backup, one failed upload meant no real copy for a day (or a month),
+    // and on a phone without Wi-Fi, never — the first-run exception was spent.
+    try { await writeLocalBackup(new Date()); } catch {}
     try { await backupToGoogleDrive(false); ok = true; } catch {}
 
     // Only reset the timer if something was actually written. The old code
@@ -171,7 +177,9 @@ export async function runScheduledBackupIfDue(): Promise<void> {
     // wait another full day before retrying while the backup screen reported it
     // as backed up. A failed backup the user believes succeeded is worse than
     // no backup at all: it is the one they will rely on.
-    if (ok) await saveBackupSettings({ ...s, lastBackupAt: Date.now() });
+    // markBackupDone re-reads the settings: they may have been changed while the
+    // backup was running.
+    if (ok) await markBackupDone();
   } catch { /* never let a backup attempt crash startup */ }
 }
 

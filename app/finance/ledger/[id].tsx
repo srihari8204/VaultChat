@@ -1,27 +1,20 @@
 // app/finance/ledger/[id].tsx — Ledger detail: computed totals, actions, timeline.
 
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useRef, useState } from 'react';
 import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { financeStatusColors, FIN_HERO, TABULAR, type FinancePalette } from '../../../constants/financeTheme';
-import { FinHeader, Card, HeroCard, RowLine, Pill } from '../../../components/finance/ui';
+import { FinHeader, Card, HeroCard, RowLine, Pill, EmptyState, LoadingState, ErrorState } from '../../../components/finance/ui';
 import { formatINR, fmtDate, fmtDateTime, PERIOD_LABEL } from '../../../utils/financeFormat';
 import { getLedger, deleteLedger, type LedgerEntry } from '../../../db/ledger';
 import { listTimeline, type TimelineRow } from '../../../db/financeTimeline';
-import { simpleInterest, compoundInterest, round2 } from '../../../utils/interest';
-import { periodRateToAnnualPct } from '../../../utils/finance';
+import { ledgerInterest, ledgerStatus } from '../../../components/finance/calc';
+import { dropRemindersOf } from '../../../components/finance/notify';
+import { useLoadStatus } from '../../../components/finance/useLoad';
+import { friendlyError } from '../../../lib/friendlyError';
 import { sharePdf, pdfDocument, kvTable } from '../../../utils/financeIO';
-
-function computeInterest(e: LedgerEntry) {
-  const annual = periodRateToAnnualPct(e.rate, e.rate_mode, e.period);
-  const years = e.end_date ? Math.max(0, (e.end_date - e.start_date) / 31536000000) : 1;
-  const res = e.interest_type === 'simple'
-    ? simpleInterest(e.principal, annual, years)
-    : compoundInterest(e.principal, annual, years, 1);
-  return { interest: round2(res.interest), total: round2(res.total), years, annual };
-}
 
 export default function LedgerDetail() {
   const FIN = useFinanceTheme();
@@ -32,20 +25,35 @@ export default function LedgerDetail() {
   const [e, setE] = useState<LedgerEntry | null>(null);
   const [tl, setTl] = useState<TimelineRow[]>([]);
 
+  const { status: load, begin, done, fail } = useLoadStatus();
+  const sharing = useRef(false);
+
   const reload = useCallback(() => {
-    if (!id) return;
-    getLedger(id).then(setE).catch(() => {});
+    if (!id) { done(); return; }
+    begin();
+    getLedger(id).then(row => { setE(row); done(); }).catch(fail);
     listTimeline('ledger', id).then(setTl).catch(() => {});
-  }, [id]);
+  }, [id, begin, done, fail]);
   useFocusEffect(reload);
 
-  if (!e) return <View style={s.screen}><FinHeader title="Ledger" /></View>;
+  if (!e) return (
+    <View style={s.screen}>
+      <FinHeader title="Ledger" />
+      {load === 'loading' ? <LoadingState label="Loading this ledger" />
+        : load === 'error' ? <ErrorState title="Could not load this ledger" sub="It could not be read. Nothing has been lost." onRetry={reload} />
+        : <EmptyState icon="document-outline" title="Ledger not found" sub="It may have been deleted." />}
+    </View>
+  );
 
-  const c = computeInterest(e);
-  const sc = STATUS_COLORS[e.status];
+  const c = ledgerInterest(e);
+  const sc = STATUS_COLORS[ledgerStatus(e)];
   const lent = e.direction === 'lend';
+  // what the interest figure covers, so the total cannot be misread
+  const basis = `${c.days} day${c.days === 1 ? '' : 's'} · ${e.end_date ? 'to end date' : e.status === 'completed' ? 'to settlement' : 'to today'}`;
 
   const onShare = async () => {
+    if (sharing.current) return;   // a second tap would open a second share sheet
+    sharing.current = true;
     const html = pdfDocument(`${lent ? 'Lent to' : 'Borrowed from'} ${e.name}`, kvTable([
       { k: 'Direction', v: lent ? 'Lent' : 'Borrowed' },
       { k: 'Mobile', v: e.mobile ?? '—' },
@@ -53,17 +61,22 @@ export default function LedgerDetail() {
       { k: 'Interest type', v: e.interest_type === 'simple' ? 'Simple' : 'Compound' },
       { k: 'Rate', v: `${e.rate}${e.rate_mode === 'rupees' ? '₹ per ₹100' : '%'} ${PERIOD_LABEL[e.period]}` },
       { k: 'Interest', v: formatINR(c.interest) },
+      { k: 'Interest counted for', v: basis },
       { k: 'Total amount', v: formatINR(c.total), tot: true },
       { k: 'Remaining', v: formatINR(e.remaining) },
       { k: 'Start date', v: fmtDate(e.start_date) },
       { k: 'End date', v: e.end_date ? fmtDate(e.end_date) : '—' },
     ]));
-    try { await sharePdf(html, `ledger-${e.name}`); } catch (err: any) { Alert.alert('Share failed', err?.message ?? 'Try again'); }
+    try { await sharePdf(html, `ledger-${e.name}`); }
+    catch (err) { Alert.alert('Share failed', friendlyError(err, 'Could not create the PDF. Please try again.')); }
+    finally { sharing.current = false; }
   };
 
   const onDelete = () => Alert.alert('Delete ledger?', `Delete ${e.name}? This cannot be undone here.`, [
     { text: 'Cancel', style: 'cancel' },
-    { text: 'Delete', style: 'destructive', onPress: () => deleteLedger(e.id).then(() => router.back()) },
+    { text: 'Delete', style: 'destructive', onPress: () => deleteLedger(e.id)
+      .then(() => { dropRemindersOf('ledger', e.id).catch(() => {}); router.back(); })
+      .catch(err => Alert.alert('Could not delete', friendlyError(err, 'Could not delete this ledger. Please try again.'))) },
   ]);
 
   return (
@@ -99,6 +112,7 @@ export default function LedgerDetail() {
           <RowLine k="Interest type" v={e.interest_type === 'simple' ? 'Simple' : 'Compound'} />
           <RowLine k="Rate" v={`${e.rate}${e.rate_mode === 'rupees' ? '₹/₹100' : '%'} · ${PERIOD_LABEL[e.period]}`} />
           <RowLine k="Interest amount" v={formatINR(c.interest)} />
+          <RowLine k="Interest counted for" v={basis} />
           <RowLine k="Total amount" v={formatINR(c.total)} bold />
           <RowLine k="Remaining" v={formatINR(e.remaining)} bold tone={e.remaining > 0 ? 'warn' : 'good'} />
           <RowLine k="Start date" v={fmtDate(e.start_date)} />

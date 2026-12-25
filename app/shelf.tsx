@@ -24,6 +24,7 @@ import {
   classify, countsByKind, formatSize, queryShelf,
   type ShelfFile, type ShelfKind, type ShelfSort,
 } from '../lib/shelf';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 import { AuroraBackground } from '../components/ui';
 
 const PINS_KEY = 'vc_shelf_pins_v1';
@@ -72,7 +73,12 @@ export default function ShelfScreen() {
       const [rows, pinRaw] = await Promise.all([listAllAttachments(), getMeta(PINS_KEY)]);
       const pinned = new Set<string>(pinRaw ? JSON.parse(pinRaw) : []);
       setPins(pinned);
-      setFiles(rows.map(r => ({
+      // Files of a locked or hidden chat stay behind its PIN here too.
+      const closed = new Set<string>();
+      await Promise.all([...new Set(rows.map(r => r.chatId))].map(async (id) => {
+        if (await chatNeedsUnlock(id)) closed.add(id);
+      }));
+      setFiles(rows.filter(r => !closed.has(r.chatId)).map(r => ({
         ...r,
         kind: classify(r.filename, r.mime),
         pinned: pinned.has(r.attachmentId),
@@ -102,7 +108,7 @@ export default function ShelfScreen() {
       params: {
         attachmentId: f.attachmentId, filename: f.filename, mime: f.mime ?? '',
         msgType: f.kind === 'image' ? 'image' : f.kind === 'video' ? 'video' : f.kind === 'audio' ? 'audio' : 'file',
-        chatId: f.chatId,
+        chatId: f.chatId, encrypted: f.encrypted ? '1' : '',
       },
     } as any);
   }, [router]);

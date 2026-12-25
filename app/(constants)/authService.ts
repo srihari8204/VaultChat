@@ -16,10 +16,11 @@ import {
   clearTokens,
   getAccessToken,
   getCachedUser,
+  getRefreshToken,
   setCachedUser,
   setTokens,
 } from '../../lib/api';
-import { lockSession } from '../../lib/sessionLock';
+import { holdAt, lockSession, markUnlocked } from '../../lib/sessionLock';
 import { profileFromProtobuf } from '../../lib/userProfilePolicy';
 import * as pinStore from '../../services/security/pinStore';
 
@@ -84,8 +85,11 @@ export async function signInWithGoogle(): Promise<{
     accessToken: string; refreshToken: string; user: any; isNewUser: boolean;
   }>('/auth/google', { method: 'POST', json: { idToken }, auth: false });
 
+  // Asks first when the phone still holds another account's data.
+  await require('../../lib/accountData').takeOverDevice(String(r.user?.id ?? ''), r.refreshToken);
   await setTokens(r.accessToken, r.refreshToken);
   await setCachedUser(r.user);
+  markUnlocked();
 
   return {
     isNewUser: r.isNewUser,
@@ -147,7 +151,9 @@ export async function verifyPhoneOTP(
     auth: !!opts.link,
   });
   if (r.accessToken && r.refreshToken) {
+    await require('../../lib/accountData').takeOverDevice(String(r.user?.id ?? ''), r.refreshToken);
     await setTokens(r.accessToken, r.refreshToken);
+    markUnlocked();
   }
   if (r.user) await setCachedUser(r.user);
   return { isNewUser: r.isNewUser, linked: r.linked, user: r.user };
@@ -293,14 +299,25 @@ export async function isSetupComplete(): Promise<boolean> {
 // that on-device chats and media are removed, so this is not a surprise.
 export async function logoutUser() {
   lockSession();
+  const { quiesceAccount, quietly } = require('../../lib/accountData');
+  // While the session still works: tell the people we share a location with that
+  // it stopped, and the server to stop ringing this phone.
+  await Promise.all([
+    quiesceAccount(),
+    quietly(() => require('../../lib/CallService').unregisterForCalls()),
+  ]);
   try { await signOutGoogle(); } catch {}
-  try {
-    const refreshToken = await SecureStore.getItemAsync('vc_refresh_token');
+  // getRefreshToken, not SecureStore: with a device PIN set the token is sealed
+  // and only in memory. Reading the store found nothing, so the server was never
+  // told and the session stayed valid for its whole 30 days.
+  await quietly(async () => {
+    const refreshToken = await getRefreshToken();
     if (refreshToken) {
       await api('/auth/logout', { method: 'POST', json: { refreshToken }, auth: false });
     }
-  } catch {}
+  }, 10_000);
   await purgeAccountData();
+  holdAt('/onboard');   // signed out: no screen of the app opens from here on
 }
 
 /**
@@ -364,6 +381,16 @@ export async function purgeAccountData() {
 
   try { await clearTokens(); } catch {}
   try { await setCachedUser(null); } catch {}
+  // Whatever still acts for the account: background location, alarms, reminders
+  // and other scheduled notifications (names, amounts, message text), the socket.
+  // Then the readable files in the cache folder and the chat text kept outside
+  // the message database. (lib/accountData.ts; none of these throws.)
+  try {
+    const acct = require('../../lib/accountData');
+    await acct.quiesceAccount();
+    await acct.purgeCacheFiles();
+    await acct.purgeChatLeftovers();
+  } catch {}
   // The in-RAM onboarding store, which nothing outside the signup screens ever
   // cleared. It holds the PREVIOUS signup's userId and setupTicket, and both
   // outlive a sign-out because this process does not restart. Sign out, sign up

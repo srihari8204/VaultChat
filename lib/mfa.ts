@@ -28,13 +28,21 @@ export async function enableMfa(): Promise<boolean> {
   const bytes = await Crypto.getRandomBytesAsync(32);
   const token = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
   await SecureStore.setItemAsync(MFA_TOKEN_KEY, token);
-  await configureMfa(true);
+  try {
+    await configureMfa(true);
+  } catch (e) {
+    // The caller reports a failure, so do not leave the lock switched on.
+    await SecureStore.deleteItemAsync(MFA_TOKEN_KEY).catch(() => {});
+    throw e;
+  }
   return true;
 }
 
 export async function disableMfa(): Promise<void> {
-  try { await SecureStore.deleteItemAsync(MFA_TOKEN_KEY); } catch { /* ignore */ }
+  // Server first: when it fails the switch stays on, and so must the lock. The
+  // other order showed "on" with no lock at the next launch.
   await configureMfa(false);
+  try { await SecureStore.deleteItemAsync(MFA_TOKEN_KEY); } catch { /* ignore */ }
 }
 
 // Launch-gate biometric prompt (no enrollment side effects).

@@ -5,9 +5,9 @@
 // /videocall or /voicecall with isIncoming=true so the call screen
 // answers the carried offer instead of creating a new one.
 
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useEffect, useRef, useState } from 'react';
-import { Alert, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert, BackHandler, StatusBar, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { CALL } from '../constants/callTheme';
@@ -15,18 +15,29 @@ import { getSocket } from '../lib/socket';
 import { startRingtone, stopRingtone } from '../lib/sounds';
 import { addCallLog } from '../lib/callLog';
 import { holdActiveCall } from '../lib/callState';
-import { setRingingPeer, setRingScreenPeer } from '../lib/ringTracker';
+import { releaseRing, setRingingPeer, setRingScreenAccept, setRingScreenPeer } from '../lib/ringTracker';
 import { cancelIncomingCall } from '../lib/callNotification';
+import { dismissIncomingNotification, quietIncomingNotification } from '../lib/CallService';
+import { RING_TIMEOUT_MS } from '../lib/call/types';
+import { useLeaveCallScreen } from '../lib/call/useLeaveCallScreen';
+import { getHold } from '../lib/sessionLock';
 import { callStage, offerTag } from '../lib/call/diag';
 import { initialOf } from '../lib/format';
 
 // Call chrome is always dark (independent of app theme).
 const S = makeStyles();
 
+// The caller gives up after RING_TIMEOUT_MS and says so. When that never arrives
+// (their app died, the connection dropped) this screen rang for ever. A little
+// longer than theirs, so an ordinary unanswered call still ends by their word.
+const RING_SCREEN_MS = RING_TIMEOUT_MS + 10_000;
+
+type Outcome = 'accepted' | 'declined' | 'ignored' | 'missed';
+
 export default function IncomingCallScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
-  const { chatId, peerUid, peerName, type, offer, group, groupName, waiting } = useLocalSearchParams<{
+  const { chatId, peerUid, peerName, type, offer, group, groupName, waiting, rangAt } = useLocalSearchParams<{
     chatId: string;
     peerUid: string;
     peerName: string;
@@ -35,6 +46,7 @@ export default function IncomingCallScreen() {
     group?:  string;          // '1' for a mesh group call
     groupName?: string;
     waiting?: string;         // '1' when a call arrives while already on a call
+    rangAt?: string;          // epoch ms this ring began, when the screen was reopened
   }>();
   const isGroup = group === '1';
   const isWaiting = waiting === '1';
@@ -67,6 +79,8 @@ export default function IncomingCallScreen() {
 
   /** Best name we have, in order of freshness. */
   const displayName = (peerName || lookedUpName || 'crazzychat user');
+  const nameRef = useRef(displayName);
+  nameRef.current = displayName;
   // What we hand to the NEXT screen. Never displayName: that may already be the
   // placeholder, and the call screen's own getChat lookup is guarded on the name
   // being blank — so passing the placeholder forward would disable the one
@@ -74,17 +88,76 @@ export default function IncomingCallScreen() {
   // not leave this screen.
   const routableName = (peerName || lookedUpName || '');
 
+  // What became of this ring — decided ONCE, whoever decides first: Accept,
+  // Decline, Back, the caller hanging up, or time running out.
+  const outcomeRef = useRef<Outcome | null>(null);
+  const [over, setOver] = useState(false);
+  useLeaveCallScreen(over, 0);
+
+  /** The ring ended without a call. False when it was already decided. */
+  const close = useCallback((outcome: Exclude<Outcome, 'accepted'>): boolean => {
+    if (outcomeRef.current) return false;
+    outcomeRef.current = outcome;
+    stopRingtone();
+    dismissIncomingNotification();   // recorded here, so the caller's cancel push must not add "Missed call"
+    // A group ring belongs to the chat, not to whoever started it (lib/callLog).
+    const who = isGroup
+      ? { chatId, peerUid: '', peerName: groupName || peerName || 'Group call', group: true }
+      : { chatId, peerUid, peerName: nameRef.current };
+    const entry = { ...who, kind: type === 'video' ? 'video' as const : 'audio' as const, at: Date.now(), durationSec: 0 };
+    void (outcome === 'declined'
+      ? addCallLog({ ...entry, direction: 'declined' })
+      : addCallLog({ ...entry, direction: 'missed' }));
+    setOver(true);
+    return true;
+  }, [chatId, peerUid, peerName, groupName, isGroup, type]);
+
   // Ring (looping ringtone + vibration, per the user's sound prefs)
+  const startedRef = useRef(Number(rangAt) || Date.now());
   useEffect(() => {
     startRingtone();
-    cancelIncomingCall();   // dismiss the OS full-screen call notification — in-app UI now owns the ring
-    // Clear the ring-tracker when this screen goes away (so a fresh call from
-    // the same person isn't de-duped away).
-    // Clear BOTH trackers: ringingPeer (de-dupes repeat call_incoming packets)
-    // and ringScreenPeer (says whether this screen is on the stack). Leaving the
-    // latter set would make the next call from the same person a no-op.
-    return () => { stopRingtone(); setRingingPeer(null); setRingScreenPeer(null); cancelIncomingCall(); };
-  }, []);
+    cancelIncomingCall();          // dismiss the OS full-screen call notification — in-app UI now owns the ring
+    quietIncomingNotification();   // …and the native one, or both ring at once
+    return () => {
+      stopRingtone();
+      cancelIncomingCall();
+      const outcome = outcomeRef.current;
+      // Accepted: the call screen has the ring now and releases it when it
+      // closes. Letting go here opened a gap — the caller re-rings every 3 s
+      // until the call connects — in which this screen came back over the call.
+      if (outcome === 'accepted') return;
+      releaseRing(peerUid, outcome === 'declined');
+      // Closed with Back: the caller goes on ringing, and the next repeat must
+      // not bring the screen back. Their hang-up clears it (app/_layout.tsx).
+      if (outcome === 'ignored') setRingingPeer(peerUid);
+      // Closed by something else — unlocking the app clears every screen above
+      // the lock. A 1:1 caller rings again in a moment; a group ring is sent
+      // once, so it has to bring itself back.
+      if (!outcome && isGroup && Date.now() - startedRef.current < RING_SCREEN_MS) {
+        setTimeout(() => {
+          if (getHold() === '/onboard') return;   // closed by signing out
+          setRingingPeer(peerUid);
+          setRingScreenPeer(peerUid);
+          router.push({ pathname: '/incoming-call' as any, params: {
+            chatId, peerUid, peerName, type, offer: '', group: '1', groupName: groupName ?? '',
+            waiting: waiting ?? '', rangAt: String(startedRef.current),
+          } });
+        }, 400);
+      }
+    };
+  // One ring per mount: the params are fixed for the life of this screen.
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const t = setTimeout(() => close('missed'), Math.max(0, startedRef.current + RING_SCREEN_MS - Date.now()));
+    return () => clearTimeout(t);
+  }, [close]);
+
+  // Back = not now: stop ringing here, leave the caller to it.
+  useFocusEffect(useCallback(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { close('ignored'); return true; });
+    return () => sub.remove();
+  }, [close]));
 
   // ALWAYS track the caller's latest offer — this screen answers the FRESHEST
   // envelope, never the first one it happened to be opened with.
@@ -144,34 +217,36 @@ export default function IncomingCallScreen() {
   }, [peerUid]);
 
   // Listen for caller-side hangup before answer
-  const decidedRef = useRef(false);
   useEffect(() => {
     let off: (() => void) | null = null;
     let dead = false;
     (async () => {
       const s = await getSocket();
       const onEnd = (data: any) => {
-        if (decidedRef.current) return;
-        if (data?.from === peerUid || data?.fromUid === peerUid) {
-          decidedRef.current = true;
-          stopRingtone();
-          addCallLog({ chatId, peerUid, peerName: displayName, kind: type === 'video' ? 'video' : 'audio', direction: 'missed', at: Date.now(), durationSec: 0 }).catch(() => {});
-          router.back();
-        }
+        if (data?.from === peerUid || data?.fromUid === peerUid) close('missed');
+      };
+      // Nobody hangs up a GROUP call: it ends when the last person has left, and
+      // the server says so to the chat. Unheard, this screen went on ringing for
+      // a call that no longer existed.
+      const onSessionEnd = (data: any) => {
+        if (isGroup && String(data?.chatId ?? '') === String(chatId)) close('missed');
       };
       // Same `dead` guard as the offer effect. This one is the reason it
       // matters: the leaked handler calls router.back(), so a hangup arriving
       // after this screen had gone POPPED WHATEVER SCREEN THE USER WAS ON.
       if (dead) return;
       s.on('webrtc_end', onEnd);
-      off = () => s.off('webrtc_end', onEnd);
-    })();
+      s.on('call_session_ended', onSessionEnd);
+      off = () => { s.off('webrtc_end', onEnd); s.off('call_session_ended', onSessionEnd); };
+    })().catch(() => {});
     return () => { dead = true; if (off) off(); };
-  }, [peerUid, router]);
+  }, [peerUid, chatId, isGroup, close]);
 
   const accept = () => {
-    decidedRef.current = true;
+    if (outcomeRef.current) return;
+    outcomeRef.current = 'accepted';
     stopRingtone();
+    dismissIncomingNotification();
     if (isWaiting) holdActiveCall();   // put the call we're on now on hold
     if (isGroup) {
       router.replace({ pathname: '/group-call-active' as any, params: { chatId, video: type === 'video' ? '1' : '0', name: groupName || peerName } });
@@ -201,15 +276,21 @@ export default function IncomingCallScreen() {
     });
   };
 
+  const acceptRef = useRef(accept);
+  acceptRef.current = accept;
+  useEffect(() => {
+    setRingScreenAccept(peerUid, () => acceptRef.current());
+    return () => setRingScreenAccept(peerUid, null);
+  }, [peerUid]);
+
   const decline = async () => {
-    decidedRef.current = true;
-    stopRingtone();
-    addCallLog({ chatId, peerUid, peerName: displayName, kind: type === 'video' ? 'video' : 'audio', direction: 'declined', at: Date.now(), durationSec: 0 }).catch(() => {});
+    if (!close('declined')) return;   // logs direction: 'declined'
+    // The screen is already closing: while the socket was reconnecting it used
+    // to stay up, silent and with both buttons dead, until that finished.
     try {
       const s = await getSocket();
       s.emit('webrtc_end', { to: peerUid, chatId });
     } catch {}
-    router.back();
   };
 
   const initial = initialOf(displayName);
@@ -238,8 +319,10 @@ export default function IncomingCallScreen() {
         >
           <Ionicons name={type === 'video' ? 'videocam' : 'call'} size={28} color="#fff" />
           {/* Says what is actually happening while we wait for the caller's
-              offer, rather than looking like a dead button. */}
-          <Text style={S.btnLabel}>{waitingForOffer ? 'Connecting…' : isWaiting ? 'Hold & accept' : 'Accept'}</Text>
+              offer, rather than looking like a dead button. "End", not "Hold":
+              the engine runs one call at a time, so accepting hangs up the
+              first (bootstrap in lib/call/engine.ts). */}
+          <Text style={S.btnLabel}>{waitingForOffer ? 'Connecting…' : isWaiting ? 'End & accept' : 'Accept'}</Text>
         </TouchableOpacity>
       </View>
     </View>

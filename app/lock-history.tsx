@@ -4,7 +4,7 @@
 // via the OS share sheet, and per-session / clear-all deletion. Local-only:
 // these screens make no network requests (spec: lock-history).
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { View, TouchableOpacity, StyleSheet, FlatList, Alert, Share, TextInput } from 'react-native';
 import { Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -16,7 +16,10 @@ import {
 } from '../lib/lock/lockStore';
 import { fmtDistance } from '../lib/lock/format';
 import { useLockSettings } from '../lib/lock/lockSettings';
+import { useLockView } from '../lib/lock/lockService';
+import { friendlyError } from '../lib/friendlyError';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 
 const FILTERS: { key: HistoryFilter; label: string }[] = [
   { key: 'all', label: 'All' }, { key: 'exits', label: 'Exits' },
@@ -56,45 +59,101 @@ export default function LockHistoryScreen() {
   const [events, setEvents] = useState<LockEventRow[]>([]);
   const [noteDraft, setNoteDraft] = useState('');
 
+  const lock = useLockView();
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+
+  // Only the newest request may fill the list: a slower answer for an earlier
+  // filter must not replace it.
+  const loadSeq = useRef(0);
   const reload = useCallback(async () => {
-    setSessions(await getSessions(filter));
-    const days = RANGES.find((r) => r.key === range)!.days;
-    const now = new Date();
-    const from = days === 1
-      ? new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
-      : Date.now() - days * 86_400_000;
-    setStats(await statsForRange(from, Date.now() + 1));
-    setTrend(await distancePerDay(7));
+    const seq = ++loadSeq.current;
+    try {
+      const rows = await getSessions(filter);
+      const days = RANGES.find((r) => r.key === range)!.days;
+      const now = new Date();
+      const from = days === 1
+        ? new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        : Date.now() - days * 86_400_000;
+      const totals = await statsForRange(from, Date.now() + 1);
+      const perDay = await distancePerDay(7);
+      if (seq !== loadSeq.current) return;
+      setSessions(rows); setStats(totals); setTrend(perDay); setLoadErr(null);
+    } catch (e) {
+      // A failed read used to look exactly like "No lock sessions yet".
+      if (seq === loadSeq.current) setLoadErr(e);
+    }
   }, [filter, range]);
 
-  useEffect(() => { reload().catch(() => {}); }, [reload]);
+  useEffect(() => { reload(); }, [reload]);
 
+  const openRef = useRef<number | null>(null);
+  const setOpenId = (id: number | null) => { openRef.current = id; setOpen(id); };
   const toggle = async (id: number) => {
-    if (open === id) { setOpen(null); return; }
-    setOpen(id);
+    if (open === id) { setOpenId(null); return; }
+    setOpenId(id);
+    setEvents([]);   // not the previous session's events while these load
     setNoteDraft(sessions.find((s) => s.id === id)?.notes ?? '');
-    setEvents(await getEvents(id));
+    try {
+      const rows = await getEvents(id);
+      if (openRef.current === id) setEvents(rows);
+    } catch (e) {
+      if (openRef.current !== id) return;
+      setOpenId(null);
+      Alert.alert('Could not open', friendlyError(e, "Couldn't load this session. Please try again."));
+    }
+  };
+
+  const share = async (kind: 'csv' | 'json') => {
+    try {
+      const message = kind === 'csv' ? await exportHistoryCSV() : await exportHistoryJSON();
+      await Share.share({ message, title: `location-lock-history.${kind}` });
+    } catch (e) {
+      Alert.alert('Could not export', friendlyError(e, "Couldn't export the history. Please try again."));
+    }
   };
 
   const doExport = () => {
     Alert.alert('Export history', 'Choose a format', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'CSV', onPress: async () => { try { await Share.share({ message: await exportHistoryCSV(), title: 'location-lock-history.csv' }); } catch {} } },
-      { text: 'JSON', onPress: async () => { try { await Share.share({ message: await exportHistoryJSON(), title: 'location-lock-history.json' }); } catch {} } },
+      { text: 'CSV', onPress: () => { share('csv'); } },
+      { text: 'JSON', onPress: () => { share('json'); } },
     ]);
   };
 
   const doClear = () => {
-    Alert.alert('Delete all history?', 'This is immediate and irreversible.', [
+    // A lock that is running is still writing to its session: deleting that one
+    // would leave the rest of its events, exits included, attached to nothing.
+    Alert.alert('Delete all history?', lock.active
+      ? 'This is immediate and irreversible. The lock that is running now is kept.'
+      : 'This is immediate and irreversible.', [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete all', style: 'destructive', onPress: async () => { await clearAllHistory(); reload(); } },
+      { text: 'Delete all', style: 'destructive', onPress: async () => {
+        try {
+          if (lock.active) {
+            for (const s of await getSessions('all', 100_000)) if (s.ended_at) await deleteSession(s.id);
+          } else await clearAllHistory();
+          setOpenId(null);
+        } catch (e) {
+          Alert.alert('Could not delete', friendlyError(e, "Couldn't delete the history. Please try again."));
+        }
+        reload();
+      } },
     ]);
   };
 
-  const removeOne = (id: number) => {
+  const removeOne = ({ id, ended_at }: LockSessionRow) => {
+    if (lock.active && !ended_at) { Alert.alert('Lock still running', 'Unlock the location first, then delete this session.'); return; }
     Alert.alert('Delete this session?', undefined, [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Delete', style: 'destructive', onPress: async () => { await deleteSession(id); if (open === id) setOpen(null); reload(); } },
+      { text: 'Delete', style: 'destructive', onPress: async () => {
+        try {
+          await deleteSession(id);
+          if (openRef.current === id) setOpenId(null);
+        } catch (e) {
+          Alert.alert('Could not delete', friendlyError(e, "Couldn't delete this session. Please try again."));
+        }
+        reload();
+      } },
     ]);
   };
 
@@ -176,13 +235,15 @@ export default function LockHistoryScreen() {
         keyExtractor={(s) => String(s.id)}
         ListHeaderComponent={header}
         contentContainerStyle={st.body}
-        ListEmptyComponent={
+        ListEmptyComponent={loadErr ? (
+          <LoadError error={loadErr} fallback="Couldn't load your lock history." onRetry={reload} />
+        ) : (
           <Text style={{ color: colors.textDim, textAlign: 'center', marginTop: 40, fontSize: 13.5 }}>
             No lock sessions {filter !== 'all' ? 'matching this filter ' : ''}yet.
           </Text>
-        }
+        )}
         renderItem={({ item: s }) => (
-          <TouchableOpacity onPress={() => toggle(s.id)} onLongPress={() => removeOne(s.id)}
+          <TouchableOpacity onPress={() => toggle(s.id)} onLongPress={() => removeOne(s)}
             style={[st.session, { backgroundColor: colors.glass, borderColor: colors.glassStroke }]}>
             <View style={st.rowBetween}>
               <Text style={{ color: colors.text, fontWeight: '800', fontSize: 14 }}>{fmtT(s.started_at)}</Text>
@@ -227,7 +288,10 @@ export default function LockHistoryScreen() {
                   />
                   <TouchableOpacity
                     accessibilityRole="button" accessibilityLabel="Save note"
-                    onPress={async () => { await setSessionNotes(s.id, noteDraft); reload(); }}>
+                    onPress={async () => {
+                      try { await setSessionNotes(s.id, noteDraft); reload(); }
+                      catch (e) { Alert.alert('Note not saved', friendlyError(e, "Couldn't save the note. Please try again.")); }
+                    }}>
                     <Text style={{ color: colors.primary, fontWeight: '700', fontSize: 12 }}>Save</Text>
                   </TouchableOpacity>
                 </View>

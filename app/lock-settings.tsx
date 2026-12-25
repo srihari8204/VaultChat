@@ -21,6 +21,8 @@ import {
   applyAlertSettings, testAlarm, useLockView, enableKillSafe, disableKillSafe,
 } from '../lib/lock/lockService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { permissionDenied } from '../lib/permissionDenied';
+import { SCREEN_BOTTOM } from '../constants/layout';
 
 const VOLUMES = [0.2, 0.4, 0.6, 0.8, 1];
 const GRACES = [0, 5, 10, 30, 60];
@@ -70,7 +72,7 @@ export default function LockSettingsScreen() {
       <AuroraBackground />
       <Stack.Screen options={{
         headerShown: true, /* the root Stack sets headerShown:false app-wide, so the options below were inert and this screen had no back control at all */  title: 'Alarm & Alert Settings', headerTitleAlign: 'center' }} />
-      <ScrollView contentContainerStyle={st.body}>
+      <ScrollView contentContainerStyle={[st.body, { paddingBottom: 48 + SCREEN_BOTTOM }]}>
         {/* ── General ── */}
         <Text style={[st.h, { color: colors.text }]}>General · Units</Text>
         <View style={st.chips}>
@@ -109,7 +111,11 @@ export default function LockSettingsScreen() {
           <Switch
             value={lock.active ? lock.killSafe : true}
             disabled={!lock.active}
-            onValueChange={(v) => { (v ? enableKillSafe() : disableKillSafe()).catch(() => {}); }}
+            onValueChange={async (v) => {
+              if (!v) { disableKillSafe().catch(() => {}); return; }
+              if (await enableKillSafe().catch(() => false)) return;
+              permissionDenied('Background tracking is still off', 'The lock only works while the app is open. To keep it working after the app is closed, set location access to "Allow all the time".');
+            }}
             trackColor={{ true: colors.primary + '88', false: colors.border }}
             thumbColor={lock.killSafe ? colors.primary : '#999'}
           />

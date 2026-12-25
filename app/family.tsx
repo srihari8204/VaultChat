@@ -13,7 +13,6 @@ import {
   Switch, Modal, TextInput, Animated, Vibration, Pressable,
   Linking, AppState,
 } from 'react-native';
-import * as Location from 'expo-location';
 import { Stack, useRouter, useFocusEffect, useLocalSearchParams } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import ChatDoorButton from '../components/spaces/ChatDoorButton';
@@ -30,14 +29,15 @@ import { getSettings, setSettings, removeCircle, getPlaces } from '../lib/family
 import { freshnessOf, speedBand, statusBoard, markSharingOff } from '../lib/family/status';
 import { subscribeSpaceLocations, mergePresence, fetchSpaceSnapshot } from '../lib/location/live';
 import { startRefreshController } from '../lib/family/refresh';
-import { setPresenceForeground, currentPlan, startPresence, stopPresence, setSharing, subscribeCircle, canShareInBackground, type PresenceEvent } from '../lib/family/presence';
+import { setPresenceForeground, currentPlan, startPresence, stopPresence, setSharing, isSharing, subscribeCircle, canShareInBackground, type PresenceEvent } from '../lib/family/presence';
 import { getRelations, memberLabel, type RelationMap } from '../lib/family/relations';
 import { useVisibleTick } from '../lib/family/useVisibleTick';
 import { type Geofence } from '../lib/family/geofence';
 // Groups & Circles: the registry is now typed groups. A Family Space circle is
 // one of them (migrated on first load by lib/groups/store), so this screen is
 // the group dashboard and no longer assumes there is exactly one family.
-import { listGroups, reconcileGroups, resolveActiveGroup, saveGroup, setActiveGroupId, type GroupRef } from '../lib/groups/store';
+import { listGroups, reconcileGroups, resolveActiveGroup, saveGroup, setActiveGroupId, removeGroup, getGroupPrivacy, type GroupRef } from '../lib/groups/store';
+import { isPublishing } from '../lib/groups/privacy';
 import { groupIdentity } from '../lib/groups/catalog';
 import { can as hasPerm, type Permission } from '../lib/groups/permissions';
 import { getRuns } from '../lib/spaces/api';
@@ -77,6 +77,9 @@ import {
 } from '../lib/family/distance';
 import { KeyboardSafe } from '../components/ui';
 import { initialOf } from '../lib/format';
+import * as Crypto from 'expo-crypto';
+import { friendlyError } from '../lib/friendlyError';
+import { sosPosition, sosLocationLine, sosWhere } from '../lib/currentPosition';
 
 const SOS_HOLD_MS = 1500;
 const AVATAR_COLORS = ['#4A9FFF', '#EC4899', '#22C55E', '#F59E0B', '#A855F7', '#EF4444', '#14B8A6', '#F97316'];
@@ -283,7 +286,7 @@ export default function FamilySpaceScreen() {
     setMe(u ? { id: String(u.id), name: u.name || u.email || 'Me' } : null);
     const cs = await loadGroupsReconciled();
     setCircles(cs);
-    if (!cs.length) { router.replace('/group-create' as any); return; }
+    if (!cs.length) { await noSpacesLeft(); return; }
     // Reopen on the group the user was last in, not blindly the first.
     const remembered = await resolveActiveGroup();
     // Settings are READ BEFORE the first setState so active + share land in ONE
@@ -338,17 +341,25 @@ export default function FamilySpaceScreen() {
   // simplified it back to a bare .catch(() => {}), which would have silently
   // reverted a real fix: a kicked member's phone retrying a 403 circle on every
   // focus and highlights poll.
+  const activeIdRef = useRef<string | undefined>(undefined);
+  activeIdRef.current = active?.id;
   const refreshMembers = () => {
     if (!active) return;
     const id = active.id;
-    circleMembers(id).then((m) => { setMembers(m); setMembersLoaded(true); }).catch(async (e: any) => {
+    circleMembers(id).then((m) => {
+      if (activeIdRef.current !== id) return;   // a slow answer for the space we just left
+      setMembers(m); setMembersLoaded(true);
+    }).catch(async (e: any) => {
       // Kicked, or the circle was deleted: the group now 403/404s forever.
       // Forget it locally instead of hammering the server from every focus
       // and highlights poll (seen live: one phone retrying a dead circle
       // every few seconds).
       if (e?.status === 403 || e?.status === 404) {
+        // Both registries: left in the typed one, the dead circle was simply
+        // picked again as the active space.
         await removeCircle(id);
-        await afterCircleGone();
+        await removeGroup(id).catch(() => {});
+        if (activeIdRef.current === id) await afterCircleGone(); else setCircles(await listGroups());
         return;
       }
       // Anything else — offline, a 500, a parse failure — used to vanish here
@@ -563,7 +574,7 @@ export default function FamilySpaceScreen() {
       const cs = await loadGroupsReconciled();
       if (!live) return;
       setCircles(cs);
-      if (!cs.length) { router.replace('/group-create' as any); return; }
+      if (!cs.length) { await noSpacesLeft(); return; }
       // Keep the user on the space they were looking at unless it is gone.
       setActive(prev => (prev && cs.some(c => c.id === prev.id)) ? prev : cs[0]);
     })();
@@ -692,7 +703,9 @@ export default function FamilySpaceScreen() {
           { text: 'Not now', style: 'cancel' },
           { text: 'Allow', onPress: async () => {
             const ok = await requestBackgroundPermission();
-            if (ok && active && me) { try { await setSharing(false); await setSharing(true); } catch {} }
+            // Only if it is still on: it may have been switched off while the
+            // system dialog was up.
+            if (ok && active && me && isSharing()) { try { await setSharing(false); await setSharing(true); } catch {} }
           } },
         ],
       );
@@ -961,30 +974,59 @@ export default function FamilySpaceScreen() {
   // ── SOS: hold-to-activate ────────────────────────────────────────────
   const sosProg = useRef(new Animated.Value(0)).current;
   const sosTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const fireSos = async () => {
+  const sosBusy = useRef(false);
+  // A hold in progress must not fire an SOS from a screen that has closed.
+  useEffect(() => () => { if (sosTimer.current) clearTimeout(sosTimer.current); }, []);
+  // `clientId` makes "Try again" the same message to the server: a send whose
+  // answer was lost must not alert the circle twice.
+  const fireSos = async (clientId: string = Crypto.randomUUID()) => {
+    sosTimer.current = null;
     sosProg.setValue(0);
-    if (!active || !me) return;
+    if (!active || !me || sosBusy.current) return;
+    sosBusy.current = true;
     Vibration.vibrate([0, 400, 150, 400]);
     try {
-      await toggleShare(true);
-      let where = '';
-      try { const c = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High }); where = ` (${c.coords.latitude.toFixed(5)}, ${c.coords.longitude.toFixed(5)})`; } catch {}
-      await sendMessage(active.id, `🆘 ${me.name} triggered an SOS — please respond${where}`, 'system');
+      // THE ALERT GOES OUT FIRST. It used to wait for toggleShare — permission,
+      // battery and auto-start dialogs included — and then for a GPS fix with
+      // no time limit, so indoors, or after a crash with nobody to answer a
+      // dialog, it was never sent. sosPosition asks nothing and gives up after
+      // a few seconds; an old position is labelled as one.
+      const p = await sosPosition();
+      await sendMessage(active.id, `🆘 ${me.name} triggered an SOS — please respond${sosWhere(p)}`, 'system', { clientId });
+      // My own inbox entry. Not a reason to say the SOS failed.
       await recordAlert({
         circleId: active.id, kind: 'sos', actorId: me.id, actorName: me.name,
         text: `${me.name} triggered an SOS`,
-      });
+      }).catch(() => {});
       setBump((b) => b + 1);
-      Alert.alert('SOS sent', 'Your circle has been alerted and your live location is on.', [
+      // Live location next, without the setup dialogs. Say what really happened:
+      // this space may still be one I am hidden from.
+      let live = false;
+      try {
+        if (await setSharing(true)) {
+          setShare(true);
+          setSettings({ sharing: true }).catch(() => {});
+          live = isPublishing(await getGroupPrivacy(active.id), Date.now());
+        }
+      } catch {}
+      Alert.alert('SOS sent', `Your SOS was sent to your circle. ${sosLocationLine(p)}\n\n${live
+        ? 'Your live location is on.' : 'Your live location is NOT being shared with them.'}`, [
         { text: 'Also alert trusted contacts', onPress: () => router.push('/emergency-sos' as any) },
         { text: 'OK' },
       ]);
-    } catch (e: any) { Alert.alert('SOS', e?.message ?? 'Could not send SOS.'); }
+    } catch (e: any) {
+      Alert.alert('SOS not sent', `${friendlyError(e, 'Could not send the SOS.')}\n\nYour circle has NOT been alerted.`, [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Alert trusted contacts', onPress: () => router.push('/emergency-sos' as any) },
+        { text: 'Try again', onPress: () => { fireSos(clientId); } },
+      ]);
+    } finally { sosBusy.current = false; }
   };
   const sosStart = () => {
+    if (sosTimer.current || sosBusy.current) return;
     Vibration.vibrate(30);
     Animated.timing(sosProg, { toValue: 1, duration: SOS_HOLD_MS, useNativeDriver: true }).start();
-    sosTimer.current = setTimeout(fireSos, SOS_HOLD_MS);
+    sosTimer.current = setTimeout(() => { fireSos(); }, SOS_HOLD_MS);
   };
   const sosEnd = () => {
     if (sosTimer.current) { clearTimeout(sosTimer.current); sosTimer.current = null; }
@@ -1070,7 +1112,7 @@ export default function FamilySpaceScreen() {
       setNote('');
       setPicked(null);
       setBump((b) => b + 1);
-    } catch (e: any) { Alert.alert('Check-in', e?.message ?? 'Could not send.'); }
+    } catch (e: any) { Alert.alert('Check-in', friendlyError(e, 'Could not send.')); }
   };
 
   // ── Escalation ladder (F6) ───────────────────────────────────────────
@@ -1102,7 +1144,7 @@ export default function FamilySpaceScreen() {
     try {
       await confirmImOk(active.id, me.id, me.name);
       setBump((b) => b + 1);
-    } catch (e: any) { Alert.alert('Check-in', e?.message ?? 'Could not send.'); }
+    } catch (e: any) { Alert.alert('Check-in', friendlyError(e, 'Could not send.')); }
   };
 
   // ── Member management (guardians) ────────────────────────────────────
@@ -1128,11 +1170,20 @@ export default function FamilySpaceScreen() {
   };
 
   // ── Circle management ────────────────────────────────────────────────
+  /** Nobody left to share with: end sharing for good, background task and its
+   *  "sharing your location" notification included, and do not carry the switch
+   *  over to whichever space is created or joined next. */
+  const noSpacesLeft = async () => {
+    await setSharing(false).catch(() => {});
+    setShare(false);
+    await setSettings({ sharing: false }).catch(() => {});
+    router.replace('/group-create' as any);
+  };
   const afterCircleGone = async () => {
     setManage(false);
     const cs = await listGroups();
     setCircles(cs);
-    if (!cs.length) { router.replace('/group-create' as any); return; }
+    if (!cs.length) { await noSpacesLeft(); return; }
     setActive(cs[0]);
   };
   const doRename = async () => {
@@ -1152,7 +1203,8 @@ export default function FamilySpaceScreen() {
     Alert.alert('Leave circle?', `You will stop sharing and seeing locations in "${active.name}".`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Leave', style: 'destructive', onPress: async () => {
-        await leaveCircle(active.id, me.id);
+        try { await leaveCircle(active.id, me.id); }
+        catch (e: any) { Alert.alert('Could not leave', `${friendlyError(e, 'Check your connection and try again.')}\n\nYou are still in this circle.`); return; }
         await afterCircleGone();
       } },
     ]);

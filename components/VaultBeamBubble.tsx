@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { useRouter } from 'expo-router';
 import { messageFor, isVideo } from '../lib/vaultBeam/openFile';
 import { useTheme } from '../lib/theme';
+import { friendlyError } from '../lib/friendlyError';
 import { BRAND_ACCENT } from '../constants/theme';
 import { VB_AUTO_MAX_BYTES } from '../constants/flags';
 import {
@@ -43,6 +44,11 @@ export default function VaultBeamBubble({
   plain: string;       // decrypted message content (the manifest JSON)
 }) {
   const { colors } = useTheme();
+  // Our own bubble is a strong blue in both themes: the theme's text, greys and
+  // accent are for the page, and on it they were unreadable.
+  const fg = isMine ? colors.bubbleOutText : colors.text;
+  const dim = isMine ? colors.bubbleMetaOut : colors.textDim;
+  const accent = isMine ? colors.bubbleOutText : BRAND_ACCENT;
   const router = useRouter();
   const transferId: string | undefined = msg.meta?.transferId;
   const st = useTransfer(transferId);
@@ -72,7 +78,7 @@ export default function VaultBeamBubble({
     // The offer's SERVER stamp, passed straight through — the receiver decides
     // whether it is still acceptable, using the same clock that issued it.
     try { await startReceive({ transferId, manifest, peerId: msg.senderId, offerCreatedAt: msg.createdAt }); }
-    catch (e: any) { Alert.alert('Download failed', e?.message ?? 'Try again'); }
+    catch (e: any) { Alert.alert('Download failed', friendlyError(e, 'Try again')); }
   }, [transferId, manifest, msg.senderId, msg.createdAt]);
 
   const onCancel = useCallback(() => { if (transferId) cancelTransfer(transferId); }, [transferId]);
@@ -118,31 +124,31 @@ export default function VaultBeamBubble({
   const via = st?.transport ? ` · ${st.transport}${detail ? ` (${detail})` : ''}` : '';
 
   if (isMine) {
-    if (status === 'uploading') { line = `${st?.tier === 'relay' ? 'Uploading via relay' : 'Sending direct'}… ${pct}%${meter ? ` · ${meter}` : ''}${via}`; action = <CancelBtn onPress={onCancel} colors={colors} />; }
-    else if (status === 'sent') { line = `${fmtBytes(totalBytes)} · Sent`; action = st?.savedPath ? <PillBtn label="Open" icon="open-outline" onPress={onOpen} colors={colors} /> : <Ionicons name="checkmark-done" size={18} color={colors.textDim} />; }
-    else if (status === 'complete') { line = `${fmtBytes(totalBytes)} · Delivered${avg ? ` · avg ${avg}` : ''}${via}`; action = st?.savedPath ? <PillBtn label="Open" icon="open-outline" onPress={onOpen} colors={colors} /> : <Ionicons name="checkmark-done" size={18} color={BRAND_ACCENT} />; }
+    if (status === 'uploading') { line = `${st?.tier === 'relay' ? 'Uploading via relay' : 'Sending direct'}… ${pct}%${meter ? ` · ${meter}` : ''}${via}`; action = <CancelBtn onPress={onCancel} tint={dim} />; }
+    else if (status === 'sent') { line = `${fmtBytes(totalBytes)} · Sent`; action = st?.savedPath ? <PillBtn label="Open" icon="open-outline" onPress={onOpen} tint={accent} /> : <Ionicons name="checkmark-done" size={18} color={dim} />; }
+    else if (status === 'complete') { line = `${fmtBytes(totalBytes)} · Delivered${avg ? ` · avg ${avg}` : ''}${via}`; action = st?.savedPath ? <PillBtn label="Open" icon="open-outline" onPress={onOpen} tint={accent} /> : <Ionicons name="checkmark-done" size={18} color={accent} />; }
     else if (status === 'failed') { line = st?.error ? `Upload failed — ${st.error}` : 'Upload failed'; }
     else if (status === 'cancelled') { line = 'Cancelled'; }
     // No retry affordance: the offer is past its window and the relay copy it
     // depended on is gone, so a button here would only fail slowly.
     else if (status === 'expired') { line = 'Transfer expired'; }
-    else { line = `${fmtBytes(totalBytes)} · Sent`; action = <Ionicons name="cloud-upload-outline" size={18} color={colors.textDim} />; }
+    else { line = `${fmtBytes(totalBytes)} · Sent`; action = <Ionicons name="cloud-upload-outline" size={18} color={dim} />; }
   } else {
-    if (status === 'queued') { line = `${fmtBytes(totalBytes)} · Queued`; action = <CancelBtn onPress={onCancel} colors={colors} />; }
-    else if (status === 'paused') { line = st?.error ? `Paused — ${st.error}` : 'Auto-download paused'; action = <PillBtn label="Resume" icon="download-outline" onPress={onAccept} colors={colors} />; }
+    if (status === 'queued') { line = `${fmtBytes(totalBytes)} · Queued`; action = <CancelBtn onPress={onCancel} tint={dim} />; }
+    else if (status === 'paused') { line = st?.error ? `Paused — ${st.error}` : 'Auto-download paused'; action = <PillBtn label="Resume" icon="download-outline" onPress={onAccept} tint={accent} />; }
     else if (status === 'receiving') {
       const verb = st?.auto ? 'Auto-downloading' : (st?.tier === 'relay' ? 'Downloading via relay' : 'Receiving direct');
-      line = `${verb}… ${pct}%${meter ? ` · ${meter}` : ''}${via}`; action = <CancelBtn onPress={onCancel} colors={colors} />;
+      line = `${verb}… ${pct}%${meter ? ` · ${meter}` : ''}${via}`; action = <CancelBtn onPress={onCancel} tint={dim} />;
     }
-    else if (status === 'complete') { line = `${fmtBytes(totalBytes)} · Saved${avg ? ` · avg ${avg}` : ''}${via}`; action = <PillBtn label="Open" icon="open-outline" onPress={onOpen} colors={colors} />; }
-    else if (status === 'failed') { line = st?.error ? `Failed — ${st.error}` : 'Download failed'; action = <PillBtn label="Retry" icon="refresh" onPress={onAccept} colors={colors} />; }
-    else if (status === 'cancelled') { line = 'Cancelled'; action = <PillBtn label="Accept" icon="download-outline" onPress={onAccept} colors={colors} />; }
+    else if (status === 'complete') { line = `${fmtBytes(totalBytes)} · Saved${avg ? ` · avg ${avg}` : ''}${via}`; action = <PillBtn label="Open" icon="open-outline" onPress={onOpen} tint={accent} />; }
+    else if (status === 'failed') { line = st?.error ? `Failed — ${st.error}` : 'Download failed'; action = <PillBtn label="Retry" icon="refresh" onPress={onAccept} tint={accent} />; }
+    else if (status === 'cancelled') { line = 'Cancelled'; action = <PillBtn label="Accept" icon="download-outline" onPress={onAccept} tint={accent} />; }
     else {
       // Incoming, not yet accepted. Files ≥ 2.5 GB always require a manual Accept
       // (never auto-download), so hint why the tap is required.
       const large = totalBytes >= VB_AUTO_MAX_BYTES;
       line = large ? `${fmtBytes(totalBytes)} · manual approval (large file)` : fmtBytes(totalBytes);
-      action = <PillBtn label="Accept" icon="download-outline" onPress={onAccept} colors={colors} disabled={!manifest} />;
+      action = <PillBtn label="Accept" icon="download-outline" onPress={onAccept} tint={accent} disabled={!manifest} />;
     }
   }
 
@@ -151,45 +157,45 @@ export default function VaultBeamBubble({
       <View style={styles.row}>
         <View style={[styles.iconWrap, { backgroundColor: colors.glassSoft }]}>
           {active
-            ? <ActivityIndicator size="small" color={BRAND_ACCENT} />
-            : <Ionicons name="cube-outline" size={22} color={BRAND_ACCENT} />}
+            ? <ActivityIndicator size="small" color={accent} />
+            : <Ionicons name="cube-outline" size={22} color={accent} />}
         </View>
         <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={[styles.name, { color: colors.text }]} numberOfLines={1}>{name}</Text>
-          <Text style={[styles.sub, { color: colors.textDim }]} numberOfLines={1}>{line}</Text>
+          <Text style={[styles.name, { color: fg }]} numberOfLines={1}>{name}</Text>
+          <Text style={[styles.sub, { color: dim }]} numberOfLines={1}>{line}</Text>
         </View>
         {action}
       </View>
       {active && (
-        <View style={[styles.track, { backgroundColor: colors.border }]}>
-          <View style={[styles.fill, { width: `${pct}%`, backgroundColor: BRAND_ACCENT }]} />
+        <View style={[styles.track, { backgroundColor: isMine ? 'rgba(255,255,255,0.3)' : colors.border }]}>
+          <View style={[styles.fill, { width: `${pct}%`, backgroundColor: accent }]} />
         </View>
       )}
-      <Text style={[styles.tag, { color: colors.textFaint ?? colors.textDim }]}>🔒 VaultBeam · end-to-end encrypted</Text>
+      <Text style={[styles.tag, { color: isMine ? dim : (colors.textFaint ?? colors.textDim) }]}>🔒 VaultBeam · end-to-end encrypted</Text>
     </View>
   );
 }
 
-function CancelBtn({ onPress, colors }: { onPress: () => void; colors: any }) {
+function CancelBtn({ onPress, tint }: { onPress: () => void; tint: string }) {
   return (
     <TouchableOpacity accessibilityRole="button" accessibilityLabel="Cancel transfer" onPress={onPress} hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }} style={styles.cancelBtn}>
-      <Ionicons name="close" size={18} color={colors.textDim} />
+      <Ionicons name="close" size={18} color={tint} />
     </TouchableOpacity>
   );
 }
 
-function PillBtn({ label, icon, onPress, colors, disabled }: {
-  label: string; icon: any; onPress: () => void; colors: any; disabled?: boolean;
+function PillBtn({ label, icon, onPress, tint, disabled }: {
+  label: string; icon: any; onPress: () => void; tint: string; disabled?: boolean;
 }) {
   return (
     <TouchableOpacity
       onPress={onPress}
       disabled={disabled}
       activeOpacity={0.8}
-      style={[styles.pill, { borderColor: BRAND_ACCENT, opacity: disabled ? 0.4 : 1 }]}
+      style={[styles.pill, { borderColor: tint, opacity: disabled ? 0.4 : 1 }]}
     >
-      <Ionicons name={icon} size={14} color={BRAND_ACCENT} />
-      <Text style={[styles.pillTxt, { color: BRAND_ACCENT }]}>{label}</Text>
+      <Ionicons name={icon} size={14} color={tint} />
+      <Text style={[styles.pillTxt, { color: tint }]}>{label}</Text>
     </TouchableOpacity>
   );
 }

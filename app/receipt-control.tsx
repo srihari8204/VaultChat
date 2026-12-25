@@ -9,7 +9,7 @@
 // Defaults to "everything visible" when no rule exists for a contact.
 
 import { HEADER_TOP } from '../constants/layout';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, TouchableOpacity, StyleSheet, FlatList, ActivityIndicator, TextInput,
 } from 'react-native';
@@ -20,6 +20,7 @@ import { useTheme } from '../lib/theme';
 import { listChats, listGhostMode, setGhostMode, type GhostMode } from '../lib/chatService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
 import { initialOf } from '../lib/format';
+import { LoadError } from '../components/ui/LoadError';
 
 interface Contact { userId: string; name: string }
 type Field = 'read' | 'typing' | 'lastSeen';
@@ -38,32 +39,37 @@ export default function ReceiptControlScreen() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // the list itself could not be loaded
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const [chats, ghost] = await Promise.all([listChats(), listGhostMode()]);
-        const seen = new Map<string, Contact>();
-        for (const c of chats) {
-          if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
-            seen.set(c.peerUserId, { userId: c.peerUserId, name: c.peerName || c.name || 'User' });
-          }
+  const active = useRef(true);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [chats, ghost] = await Promise.all([listChats(), listGhostMode()]);
+      const seen = new Map<string, Contact>();
+      for (const c of chats) {
+        if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
+          seen.set(c.peerUserId, { userId: c.peerUserId, name: c.peerName || c.name || 'User' });
         }
-        const rmap: Record<string, GhostMode> = {};
-        for (const g of ghost) rmap[g.targetId] = g;
-        if (active) {
-          setContacts(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
-          setRules(rmap);
-        }
-      } catch (e: any) {
-        if (active) setError(e?.message ?? 'Failed to load contacts');
-      } finally {
-        if (active) setLoading(false);
       }
-    })();
-    return () => { active = false; };
+      const rmap: Record<string, GhostMode> = {};
+      for (const g of ghost) rmap[g.targetId] = g;
+      if (active.current) {
+        setContacts(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
+        setRules(rmap);
+        setLoadErr(null);
+      }
+    } catch (e) {
+      if (active.current) setLoadErr(e ?? true);
+    } finally {
+      if (active.current) setLoading(false);
+    }
   }, []);
+  useEffect(() => {
+    active.current = true;
+    load();
+    return () => { active.current = false; };
+  }, [load]);
 
   // "Shown" state for a contact (defaults to all visible when no rule exists).
   const shownFor = useCallback((userId: string) => {
@@ -75,25 +81,34 @@ export default function ReceiptControlScreen() {
     };
   }, [rules]);
 
+  // Switches being saved right now, as "userId:field". A second tap on one of
+  // them is ignored instead of racing the first to the server.
+  const inFlight = useRef(new Set<string>());
   const toggleRule = useCallback(async (userId: string, field: Field) => {
+    const tag = `${userId}:${field}`;
+    if (inFlight.current.has(tag)) return;
+    inFlight.current.add(tag);
     const cur = shownFor(userId);
     const nextShown = !cur[field];           // user is toggling visibility
     const hideKey = field === 'read' ? 'hideRead' : field === 'typing' ? 'hideTyping' : 'hideLastSeen';
-    const prev = rules;
-    // Optimistic local patch.
-    setRules(r => {
+    const patch = (hide: boolean) => setRules(r => {
       const base = r[userId] ?? {
         targetId: userId, hideOnline: false, hideTyping: false, hideRead: false, hideLastSeen: false,
       };
-      return { ...r, [userId]: { ...base, [hideKey]: !nextShown } };
+      return { ...r, [userId]: { ...base, [hideKey]: hide } };
     });
+    setError(null);
+    patch(!nextShown);   // optimistic
     try {
       await setGhostMode(userId, { [hideKey]: !nextShown } as any);
     } catch (e: any) {
-      setRules(prev);
+      // Put back this one switch only — not every change made since.
+      patch(nextShown);
       setError(e?.message ?? 'Failed to update');
+    } finally {
+      inFlight.current.delete(tag);
     }
-  }, [rules, shownFor]);
+  }, [shownFor]);
 
   const filtered = useMemo(
     () => contacts.filter(c => !search || c.name.toLowerCase().includes(search.toLowerCase())),
@@ -155,7 +170,10 @@ export default function ReceiptControlScreen() {
 
         {error && <View style={s.errorBar}><Text style={s.errorTxt}>{error}</Text></View>}
 
-        {loading ? (
+        {loadErr ? (
+          // A failed load is not "No contacts yet".
+          <LoadError error={loadErr} fallback="Couldn't load your contacts." onRetry={load} retrying={loading} />
+        ) : loading ? (
           <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
         ) : (
           <FlatList

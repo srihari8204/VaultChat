@@ -27,13 +27,22 @@ export default function AddByVaultIdScreen() {
   const router = useRouter();
   const { segments } = useLocalSearchParams<{ segments?: string | string[] }>();
   const [error, setError] = useState<string | null>(null);
+  // Resolved contact, waiting for the user to confirm. Opening a link only looks
+  // the VaultID up; the chat is created when the user taps Start chat.
+  const [peer, setPeer] = useState<{ userId: string; name: string } | null>(null);
+  const [busy, setBusy] = useState(false);
   const ran = useRef(false);
 
   // First path segment is the VaultID; a second (optional) is a display name
   // hint we only use for the resolving label until the server name comes back.
   const parts = Array.isArray(segments) ? segments : segments ? [segments] : [];
   const vaultId = (parts[0] ?? '').replace(/^@/, '').trim();
-  const nameHint = parts[1] ? decodeURIComponent(parts[1]) : '';
+  // The link text is not ours: a stray "%" makes decodeURIComponent throw, which
+  // here would be a crash while rendering.
+  const nameHint = (() => {
+    if (!parts[1]) return '';
+    try { return decodeURIComponent(parts[1]); } catch { return ''; }
+  })();
 
   useEffect(() => {
     if (ran.current) return;
@@ -46,12 +55,8 @@ export default function AddByVaultIdScreen() {
           setError("That's your own VaultID.");
           return;
         }
-        const peer = await resolveVaultId(vaultId);
-        const { id } = await createDirectChat({ userId: peer.userId });
-        router.replace({
-          pathname: '/chat',
-          params: { id, peerUid: peer.userId, peerName: peer.name || vaultId },
-        } as any);
+        const found = await resolveVaultId(vaultId);
+        setPeer({ userId: found.userId, name: found.name || '' });
       } catch (e: any) {
         const msg = e?.status === 404
           ? `No crazzychat user found for @${vaultId}.`
@@ -61,12 +66,38 @@ export default function AddByVaultIdScreen() {
         setError(msg);
       }
     })();
-  }, [vaultId, router]);
+  }, [vaultId]);
+
+  const startChat = async () => {
+    if (!peer || busy) return;
+    setBusy(true);
+    try {
+      const { id } = await createDirectChat({ userId: peer.userId });
+      router.replace({
+        pathname: '/chat',
+        params: { id, peerUid: peer.userId, peerName: peer.name || vaultId },
+      } as any);
+    } catch (e: any) {
+      setError(e?.message ?? 'Could not open this contact.');
+    } finally { setBusy(false); }
+  };
 
   return (
     <View style={[S.screen, S.center]}>
       <AuroraBackground />
-      {error ? (
+      {!error && peer ? (
+        <>
+          <Text style={S.icon}>👤</Text>
+          <Text style={S.title}>Start a chat with {peer.name || `@${vaultId}`}?</Text>
+          <Text style={S.sub}>@{vaultId}</Text>
+          <TouchableOpacity style={S.btn} onPress={startChat} disabled={busy} activeOpacity={0.85}>
+            {busy ? <ActivityIndicator color="#fff" /> : <Text style={S.btnTxt}>Start chat</Text>}
+          </TouchableOpacity>
+          <TouchableOpacity onPress={() => router.replace('/(tabs)/chats')} disabled={busy} style={{ paddingVertical: 10 }}>
+            <Text style={S.sub}>Not now</Text>
+          </TouchableOpacity>
+        </>
+      ) : error ? (
         <>
           <Text style={S.icon}>🔗</Text>
           <Text style={S.title}>Couldn’t add contact</Text>
@@ -78,7 +109,7 @@ export default function AddByVaultIdScreen() {
       ) : (
         <>
           <ActivityIndicator color={colors.primary} size="large" />
-          <Text style={S.sub}>Adding {nameHint || `@${vaultId}`}…</Text>
+          <Text style={S.sub}>Looking up {nameHint || `@${vaultId}`}…</Text>
         </>
       )}
     </View>

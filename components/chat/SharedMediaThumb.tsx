@@ -16,6 +16,7 @@ import { type Palette } from '../../constants/theme';
 import { useTheme } from '../../lib/theme';
 import { attachmentUrl, decryptFromChat, type Message } from '../../lib/chatService';
 import { getDecryptedAttachmentUri, parseMediaContent } from '../../lib/mediaAttachments';
+import { thumbDataUri } from '../../lib/thumbnails';
 
 export default function SharedMediaThumb({ m, chatId, authHeader, size, onPress }: {
   m: Message;
@@ -34,6 +35,13 @@ export default function SharedMediaThumb({ m, chatId, authHeader, size, onPress 
     (async () => {
       const aid = m.meta?.attachmentId;
       if (!aid) return;
+      // A video tile is its embedded preview, or the icon. It used to download
+      // (and decrypt) the whole video, which an <Image> cannot draw anyway.
+      if (m.type === 'video') {
+        const t = m.meta?.thumb;
+        setSrc(typeof t === 'string' && t ? { uri: thumbDataUri(t) } : null);
+        return;
+      }
       if (m.meta?.encrypted) {
         try {
           const plain = await decryptFromChat(String(chatId || ''), m.senderId, m.content, m.id);

@@ -8,6 +8,7 @@
 
 import * as Location from 'expo-location';
 import { useSyncExternalStore } from 'react';
+import { getPosition } from '../currentPosition';
 import { haversine, bearing, type LatLng } from './geo';
 import { triggerDistances, type RoadClass, type NotifTiming } from './adaptiveDistance';
 import { newTimeline, advanceTimeline, type TimelineState } from './notificationTimeline';
@@ -80,6 +81,7 @@ export interface StartNavOpts {
   profile: NavProfile; mode?: DisplayMode; custom?: Partial<Record<HapticEvent, HapticPattern>>;
   timing?: NotifTiming;
   routeOpts?: RouteOpts;      // fastest/shortest + toll/highway avoidance (v2)
+  route?: Route;              // the alternative picked in the preview; absent = plan one
 }
 
 // ── active session ──
@@ -91,6 +93,10 @@ let dest: LatLng | null = null;
 let opts: StartNavOpts | null = null;
 let last: { pos: LatLng; t: number } | null = null;
 let rerouting = false;
+// Bumped by every start and stop. Work that was awaiting something when the
+// session changed under it must back out, not install its route or its GPS
+// watcher into a session that is no longer its own.
+let session = 0;
 
 const roadClassFor = (speed: number): RoadClass => (speed > 22 ? 'highway' : speed > 11 ? 'primary' : 'city');
 
@@ -129,16 +135,19 @@ function setRouteGeometry(r: Route | null): void {
 
 async function reroute() {
   if (!dest || !opts || !last || rerouting) return;
+  const mine = session;
   rerouting = true; setBanner({ rerouting: true });
   playHaptic('reroute', opts.profile, { mode: opts.mode, custom: opts.custom });
   try {
-    route = await fetchRoute(last.pos, dest, opts.costing ?? 'auto', opts.routeOpts);
+    const r = await fetchRoute(last.pos, dest, opts.costing ?? 'auto', opts.routeOpts);
+    if (mine !== session) return;   // navigation ended (or restarted) meanwhile
+    route = r;
     setRouteGeometry(route);   // new shape -> new prefix table, and reseed the window
     maneuverIdx = 0; timeline = null;
     setGeo({ shape: route.shape });
     setBanner({ totalM: route.lengthM });
   } catch { /* keep the old route; next fix retries via missed-turn */ }
-  finally { rerouting = false; setBanner({ rerouting: false }); }
+  finally { if (mine === session) { rerouting = false; setBanner({ rerouting: false }); } }
 }
 
 /** Manual "Re-route now" (v2), and the hook for live route-option changes:
@@ -248,7 +257,8 @@ function onFix(loc: Location.LocationObject) {
 
   // Banner state.
   const etaMs = now + (route.timeS ? (remaining / Math.max(1, route.lengthM)) * route.timeS * 1000 : 0);
-  const legStart = maneuverIdx > 0 ? route.maneuvers[maneuverIdx].lengthM : m.lengthM;
+  // maneuverIdx may have just moved past the last maneuver.
+  const legStart = (route.maneuvers[maneuverIdx] ?? m).lengthM;
   const progress = legStart > 0 ? Math.max(0, Math.min(1, 1 - distToManeuver / legStart)) : 0;
   setBanner({
     active: true, event: m.event, instruction: m.instruction, roadName: m.roadName,
@@ -262,27 +272,47 @@ function onFix(loc: Location.LocationObject) {
  *  first route, and watches GPS until stopNavigation(). */
 export async function startNavigation(o: StartNavOpts): Promise<void> {
   await stopNavigation();
+  const mine = session;
   const perm = await Location.requestForegroundPermissionsAsync();
   if (perm.status !== 'granted') throw new Error('Location permission is required for navigation.');
 
-  opts = o; dest = o.to;
-  const from = o.from ?? (await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High })).coords;
-  const fromLL: LatLng = 'lat' in (from as any) ? (from as LatLng) : { lat: (from as any).latitude, lng: (from as any).longitude };
-  route = await fetchRoute(fromLL, o.to, o.costing ?? 'auto', o.routeOpts);
+  // Bounded: indoors a GPS fix can take forever. The last known position will do
+  // as a starting point (the first live fix re-plans if you are not on the
+  // route), but not one from long ago.
+  let fromLL = o.from;
+  if (!fromLL) {
+    const fix = await getPosition({ accuracy: Location.Accuracy.High, maxAgeMs: 10 * 60_000 });
+    if (!fix) throw new Error("Couldn't get your location. Check that GPS is enabled, then try again.");
+    fromLL = { lat: fix.location.coords.latitude, lng: fix.location.coords.longitude };
+  }
+  const first = o.route ?? await fetchRoute(fromLL, o.to, o.costing ?? 'auto', o.routeOpts);
+  if (mine !== session) return;     // overtaken by another start, or stopped
+  opts = o; dest = o.to; route = first;
   setRouteGeometry(route);
   maneuverIdx = 0; timeline = null; last = null;
   startVoiceGuide(o.mode ?? 'vibrationOnly');
   setBanner({ ...IDLE, active: true, totalM: route.lengthM });
   setGeo({ shape: route.shape, dest: o.to, pos: fromLL, heading: 0 });
 
-  watcher = await Location.watchPositionAsync(
-    { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 4 },
-    onFix,
-  );
+  let sub: Location.LocationSubscription;
+  try {
+    sub = await Location.watchPositionAsync(
+      { accuracy: Location.Accuracy.BestForNavigation, timeInterval: 1000, distanceInterval: 4 },
+      onFix,
+    );
+  } catch (e) {
+    // No GPS means no guidance: do not leave the banner saying "navigating".
+    if (mine === session) await stopNavigation();
+    throw e;
+  }
+  // A watcher nobody holds would keep GPS on, and keep buzzing, with no way to end it.
+  if (mine !== session) { sub.remove(); return; }
+  watcher = sub;
 }
 
 /** End the session — stop GPS, stop any looping buzz, clear the banner. */
 export async function stopNavigation(): Promise<void> {
+  session++;
   try { watcher?.remove(); } catch {}
   watcher = null; route = null; timeline = null; dest = null; opts = null; last = null; rerouting = false;
   setRouteGeometry(null);   // do not keep a journey's geometry after it ends

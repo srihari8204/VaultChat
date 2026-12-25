@@ -6,7 +6,7 @@
 // in both light and dark. Consumed by app/chat.tsx via getWallpaper().
 
 import { HEADER_TOP } from '../constants/layout';
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View, Text, TouchableOpacity, StyleSheet, Image,
   ScrollView, Dimensions, Alert, useWindowDimensions } from 'react-native';
@@ -14,6 +14,7 @@ import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as ImagePicker from 'expo-image-picker';
+import * as FileSystem from 'expo-file-system/legacy';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
@@ -47,13 +48,42 @@ export interface WallpaperConfig {
   colors?: string[];     // gradient colors
 }
 
+// A chosen photo is copied into this folder of the app's documents. The picker
+// hands back a file in the cache folder, which the system, "Clear cache" and a
+// sign-out all empty: the wallpaper then silently went blank. It is saved as a
+// path relative to the documents folder, whose absolute path changes when iOS
+// updates the app.
+const WALLPAPER_DIR = 'wallpapers/';
+const docDir = () => FileSystem.documentDirectory ?? '';
+const isStored = (value: string) => value.startsWith(WALLPAPER_DIR);
+const uriOf = (cfg: WallpaperConfig) => (isStored(cfg.value) ? docDir() + cfg.value : cfg.value);
+
+async function keepPhoto(cfg: WallpaperConfig): Promise<WallpaperConfig> {
+  await FileSystem.makeDirectoryAsync(docDir() + WALLPAPER_DIR, { intermediates: true }).catch(() => {});
+  const ext = cfg.value.split('?')[0].match(/\.(\w{3,4})$/)?.[1] ?? 'jpg';
+  const name = `${WALLPAPER_DIR}${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  await FileSystem.copyAsync({ from: cfg.value, to: docDir() + name });
+  return { type: 'image', value: name };
+}
+
 // Read the saved wallpaper for a chat (falls back to the global default).
 // Returns null = "default", so app/chat.tsx paints the theme's chat background.
 export async function getWallpaper(chatId: string): Promise<WallpaperConfig | null> {
   try {
-    const raw = (await AsyncStorage.getItem(`vc_wallpaper_${chatId}`))
-      || (await AsyncStorage.getItem('vc_wallpaper_default'));
-    return raw ? JSON.parse(raw) as WallpaperConfig : null;
+    let key = `vc_wallpaper_${chatId}`;
+    let raw = await AsyncStorage.getItem(key);
+    if (!raw) { key = 'vc_wallpaper_default'; raw = await AsyncStorage.getItem(key); }
+    if (!raw) return null;
+    let cfg = JSON.parse(raw) as WallpaperConfig;
+    if (cfg.type !== 'image') return cfg;
+    // A photo that is gone (cleared before it was kept here, or a backup restored
+    // on another phone) falls back to the theme background, not to nothing.
+    if (!(await FileSystem.getInfoAsync(uriOf(cfg))).exists) return null;
+    if (!isStored(cfg.value)) {
+      // Chosen before photos were kept: move it out of the cache folder now.
+      try { cfg = await keepPhoto(cfg); await AsyncStorage.setItem(key, JSON.stringify(cfg)); } catch {}
+    }
+    return { ...cfg, value: uriOf(cfg) };
   } catch { return null; }
 }
 
@@ -86,12 +116,23 @@ export default function ChatWallpaperScreen() {
     })();
   }, [storageKey]);
 
+  const saving = useRef(false);
   const save = async () => {
+    if (saving.current) return;
+    saving.current = true;
     try {
-      if (selected) await AsyncStorage.setItem(storageKey, JSON.stringify(selected));
+      let previous: WallpaperConfig | null = null;
+      try { const raw = await AsyncStorage.getItem(storageKey); previous = raw ? JSON.parse(raw) : null; } catch {}
+      const next = selected?.type === 'image' && !isStored(selected.value) ? await keepPhoto(selected) : selected;
+      if (next) await AsyncStorage.setItem(storageKey, JSON.stringify(next));
       else await AsyncStorage.removeItem(storageKey);
+      // The photo this one replaces is not shown anywhere any more.
+      if (previous?.type === 'image' && isStored(previous.value) && previous.value !== next?.value) {
+        FileSystem.deleteAsync(uriOf(previous), { idempotent: true }).catch(() => {});
+      }
       router.back();
     } catch { Alert.alert('Error', 'Failed to save wallpaper.'); }
+    finally { saving.current = false; }
   };
 
   const reset = () => setSelected(null);
@@ -117,7 +158,7 @@ export default function ChatWallpaperScreen() {
     if (selected?.type === 'image') {
       return (
         <View style={s.previewBox}>
-          <Image source={{ uri: selected.value }} style={StyleSheet.absoluteFillObject} resizeMode="cover" />
+          <Image source={{ uri: uriOf(selected) }} style={StyleSheet.absoluteFillObject} resizeMode="cover" />
           {children}
         </View>
       );
@@ -220,7 +261,7 @@ export default function ChatWallpaperScreen() {
             </TouchableOpacity>
             {selected?.type === 'image' && (
               <View style={{ marginTop: 12 }}>
-                <Image source={{ uri: selected.value }} style={s.customImage} resizeMode="cover" />
+                <Image source={{ uri: uriOf(selected) }} style={s.customImage} resizeMode="cover" />
                 <View style={s.customCheckRow}>
                   <Ionicons name="checkmark-circle" size={18} color={colors.success} />
                   <Text style={[s.customCheckText, { color: colors.success }]}>Photo selected</Text>

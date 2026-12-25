@@ -20,18 +20,21 @@ import { Stack, useLocalSearchParams } from 'expo-router';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import { getMedia } from '../lib/mediaStore';
+import { friendlyError } from '../lib/friendlyError';
 import { verifyMedia, formatReport, type VaultCheckReport } from '../lib/vaultcheck';
 
-const VERDICT_STYLE: Record<string, { icon: any; color: string; label: string }> = {
-  'likely-authentic': { icon: 'shield-checkmark', color: '#00D4AA', label: 'LIKELY AUTHENTIC' },
-  'unknown':          { icon: 'help-circle',      color: '#FFC53D', label: 'NOT VERIFIED' },
-  'likely-fake':      { icon: 'alert-circle',     color: '#FF3C6E', label: 'ALTERED' },
+// onLight: the bright tones are for the dark ground. On the light theme the
+// amber NOT VERIFIED, the most common verdict, could not be read.
+const VERDICT_STYLE: Record<string, { icon: any; color: string; onLight: string; label: string }> = {
+  'likely-authentic': { icon: 'shield-checkmark', color: '#00D4AA', onLight: '#047857', label: 'LIKELY AUTHENTIC' },
+  'unknown':          { icon: 'help-circle',      color: '#FFC53D', onLight: '#B45309', label: 'NOT VERIFIED' },
+  'likely-fake':      { icon: 'alert-circle',     color: '#FF3C6E', onLight: '#BE123C', label: 'ALTERED' },
 };
 
 export default function VaultCheckScreen() {
-  const { colors } = useTheme();
+  const { colors, scheme } = useTheme();
   const S = useMemo(() => makeStyles(colors), [colors]);
-  const { attachmentId, uri, msgType, mime, filename, isMine } = useLocalSearchParams();
+  const { attachmentId, uri, msgType, mime, filename, isMine, encrypted } = useLocalSearchParams();
 
   const kind: 'image' | 'video' = msgType === 'video' ? 'video' : 'image';
   const [report, setReport] = useState<VaultCheckReport | null>(null);
@@ -50,17 +53,24 @@ export default function VaultCheckScreen() {
             isMine: isMine === '1',
             mime: mime ? String(mime) : undefined,
             filename: filename ? String(filename) : undefined,
+            // Without this a missing key meant the ciphertext was saved as the
+            // photo, and that file was what got "verified".
+            encrypted: encrypted === '1',
           });
         }
         if (!local) throw new Error('Could not locate the media on this device');
         const r = await verifyMedia(local, kind);
         if (!cancelled) setReport(r);
       } catch (e: any) {
-        if (!cancelled) setError(e?.message || 'Verification failed');
+        if (!cancelled) {
+          setError(e?.code === 'MEDIA_KEY_MISSING'
+            ? "This file can't be decrypted on this device, so it can't be checked."
+            : friendlyError(e, 'Verification failed'));
+        }
       }
     })();
     return () => { cancelled = true; };
-  }, [attachmentId, uri, kind, mime, filename, isMine]);
+  }, [attachmentId, uri, kind, mime, filename, isMine, encrypted]);
 
   const onShare = useCallback(async () => {
     if (!report) return;
@@ -69,6 +79,7 @@ export default function VaultCheckScreen() {
   }, [report]);
 
   const v = report ? VERDICT_STYLE[report.verdict] : null;
+  const tone = v ? (scheme === 'light' ? v.onLight : v.color) : undefined;
 
   return (
     <>
@@ -97,9 +108,9 @@ export default function VaultCheckScreen() {
 
         {report && v && (
           <>
-            <View style={[S.verdict, { borderColor: v.color }]}>
-              <Ionicons name={v.icon} size={40} color={v.color} />
-              <Text style={[S.verdictLabel, { color: v.color }]}>{v.label}</Text>
+            <View style={[S.verdict, { borderColor: tone }]}>
+              <Ionicons name={v.icon} size={40} color={tone} />
+              <Text style={[S.verdictLabel, { color: tone }]}>{v.label}</Text>
               <Text style={S.verdictHeadline}>{report.headline}</Text>
               <Text style={S.verdictDetail}>{report.detail}</Text>
             </View>

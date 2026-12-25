@@ -88,6 +88,9 @@ async function ensureTables(): Promise<void> {
         );
       `);
     })();
+    // A failure (the database could not be opened) must not stay cached: "Pull
+    // down to try again" on the Alerts tab would only get the same error back.
+    _ensured.catch(() => { _ensured = null; });
   }
   return _ensured;
 }
@@ -227,9 +230,14 @@ export async function markAllSeen(): Promise<void> {
 
 /** Wipe the audit log (e.g. on logout / account switch). */
 export async function clearAuditChain(): Promise<void> {
-  await ensureTables();
-  const db = await getLocalDb();
-  await db.execAsync(`DELETE FROM security_events; DELETE FROM audit_meta;`);
+  // Queued behind any append in flight: one that had already read the old head
+  // would land after the wipe and start the next log on a link that fails
+  // verification, which the Alerts tab reports as "the log was altered".
+  return serialize(async () => {
+    await ensureTables();
+    const db = await getLocalDb();
+    await db.execAsync(`DELETE FROM security_events; DELETE FROM audit_meta;`);
+  });
 }
 
 // ─── Typed convenience recorders for the real event sources ──────────────────

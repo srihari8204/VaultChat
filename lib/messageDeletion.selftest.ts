@@ -19,7 +19,7 @@ async function main() {
   const exports: { unionWithLocalHistory?: (chatId: string, rows: any[]) => Promise<any[]> } = {};
   runInNewContext(compiled, {
     exports,
-    require: () => ({ getCachedMessages: async () => local }),
+    require: () => ({ getCachedMessages: async () => local, looksLikeEnvelope: (t: any) => String(t ?? '').startsWith('GSK1:') }),
     Map,
   });
 
@@ -34,6 +34,14 @@ async function main() {
     ...local[0], content: null, deletedAt: null,
   }]);
   assert.equal(reclaimed.content, 'original', 'ordinary body reclamation must keep the device copy');
+
+  // The server's body is ciphertext: ours is the only one a screen can show.
+  const server = { ...local[0], content: 'GSK1:xx', meta: { attachmentId: 'a' }, deletedAt: null };
+  const [readable] = await exports.unionWithLocalHistory!('chat', [server]);
+  assert.equal(readable.content, 'original', 'ciphertext must not replace the text this device holds');
+  assert.equal(readable.meta.attachmentId, 'a');
+  const [edited] = await exports.unionWithLocalHistory!('chat', [{ ...server, editedAt: '2026-09-15T00:09:00Z' }]);
+  assert.equal(edited.content, 'GSK1:xx', 'a newer edit still wins over our older text');
 
   const localDb = readFileSync(new URL('./localDb.ts', import.meta.url), 'utf8');
   assert.match(localDb, /export async function cacheRemoteDeletion/);

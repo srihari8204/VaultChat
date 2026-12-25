@@ -67,16 +67,19 @@ export interface I18n<L extends string> {
  *
  * Reads the native settings directly rather than pulling in expo-localization:
  * this is the one fact needed, it is two property reads, and it already worked
- * in Shop Book. Falls back to the reference language on anything unexpected —
- * a device whose locale cannot be read must still get a working app.
+ * in Shop Book. With the new architecture those properties are not there, so the
+ * JS engine's own locale is asked next. Falls back to the reference language on
+ * anything unexpected — a device whose locale cannot be read must still get a
+ * working app.
  */
 function deviceLang<L extends string>(known: Record<string, Catalog>, fallback: L): L {
   try {
     const tag: string =
-      Platform.OS === 'ios'
+      (Platform.OS === 'ios'
         ? NativeModules.SettingsManager?.settings?.AppleLocale ??
-          NativeModules.SettingsManager?.settings?.AppleLanguages?.[0] ?? fallback
-        : NativeModules.I18nManager?.localeIdentifier ?? fallback;
+          NativeModules.SettingsManager?.settings?.AppleLanguages?.[0]
+        : NativeModules.I18nManager?.localeIdentifier)
+      ?? Intl.DateTimeFormat().resolvedOptions().locale;
     const code = String(tag).slice(0, 2).toLowerCase();
     return known[code] ? (code as L) : fallback;
   } catch {

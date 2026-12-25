@@ -16,11 +16,12 @@
 import { brandAlpha, type Palette } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
-import React, { useCallback, useEffect, useState , useMemo} from 'react';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator, Alert, ScrollView, Switch,
   StyleSheet, Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
+import { E2EE_ENABLED, GROUP_E2EE } from '../constants/flags';
 import { useTheme } from '../lib/theme';
 import { getCurrentUserAsync } from './(constants)/authService';
 import {
@@ -31,8 +32,14 @@ import {
 import { AuroraBackground } from '../components/ui';
 import { HEADER_TOP } from '../constants/layout';
 import { initialOf } from '../lib/format';
+import { LoadError } from '../components/ui/LoadError';
 
 type Policy = 'everyone' | 'admins';
+
+// "Block links from new members" is a server-side check of the message text.
+// With group encryption on the server only ever sees ciphertext, so the check
+// can never match and the switch would protect nothing.
+const LINK_FILTER_WORKS = !(E2EE_ENABLED && GROUP_E2EE);
 
 // Was: `const TOP = Platform.OS === 'android' ? (StatusBar.currentHeight ?? 0) : 44`.
 // currentHeight ignores the display cutout on some OEM skins, the `?? 0` drew
@@ -70,6 +77,8 @@ export default function GroupAdminScreen() {
   const [savedName, setSavedName] = useState(initialName || 'Group');
   const [members, setMembers] = useState<ChatMember[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   const [savingName, setSavingName] = useState(false);
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [roleMenuUid, setRoleMenuUid] = useState<string | null>(null);
@@ -80,14 +89,28 @@ export default function GroupAdminScreen() {
   const [antiSpam, setAntiSpam] = useState(false);
   const [approve, setApprove] = useState(false);
   const [joinReqs, setJoinReqs] = useState<JoinRequest[]>([]);
+  const [joinReqsError, setJoinReqsError] = useState<unknown>(null);
 
+  // One timer: an earlier banner's timeout used to clear the next banner early.
+  const bannerTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => { if (bannerTimer.current) clearTimeout(bannerTimer.current); }, []);
   const flash = useCallback((kind: 'ok' | 'err', text: string) => {
+    if (bannerTimer.current) clearTimeout(bannerTimer.current);
     setBanner({ kind, text });
-    setTimeout(() => setBanner(null), 2600);
+    bannerTimer.current = setTimeout(() => setBanner(null), 2600);
   }, []);
 
+  // A failed fetch must not read as "No pending requests".
+  const loadJoinReqs = useCallback(() => {
+    if (!chatId) return;
+    listJoinRequests(chatId)
+      .then(list => { setJoinReqs(list); setJoinReqsError(null); })
+      .catch(e => setJoinReqsError(e));
+  }, [chatId]);
+
   const load = useCallback(async () => {
-    if (!chatId) { setLoading(false); return; }
+    // Opened without a group: say so rather than drawing an empty, memberless one.
+    if (!chatId) { setLoadError("This group couldn't be opened."); setLoading(false); return; }
     try {
       const [chat, me] = await Promise.all([getChat(chatId), getCurrentUserAsync()]);
       const active = chat.members.filter(m => !m.leftAt);
@@ -100,16 +123,18 @@ export default function GroupAdminScreen() {
       setAddPolicy((chat.addMembersPolicy as Policy) ?? 'admins');
       setAntiSpam(!!chat.antiSpamLinks);
       setApprove(!!chat.approveMembers);
-      if (chat.approveMembers) listJoinRequests(chatId).then(setJoinReqs).catch(() => {});
+      if (chat.approveMembers) loadJoinReqs();
       if (chat.name) { setGroupName(chat.name); setSavedName(chat.name); }
-    } catch (e: any) {
-      flash('err', e?.message ?? 'Failed to load group');
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
-  }, [chatId, flash]);
+  }, [chatId, loadJoinReqs]);
 
   useEffect(() => { load(); }, [load]);
+  const retry = async () => { setRetrying(true); await load(); setRetrying(false); };
 
   const isAdmin = myRole === 'admin' || myRole === 'owner';
 
@@ -166,20 +191,20 @@ export default function GroupAdminScreen() {
     try {
       await updateChat(chatId!, { approveMembers: v });
       flash('ok', v ? 'New members need approval' : 'Open joining');
-      if (v) listJoinRequests(chatId!).then(setJoinReqs).catch(() => {}); else setJoinReqs([]);
+      if (v) loadJoinReqs(); else { setJoinReqs([]); setJoinReqsError(null); }
     } catch (e: any) { setApprove(prev); flash('err', e?.message ?? 'Failed'); }
   };
 
   const approveReq = async (uid: string) => {
     setJoinReqs(list => list.filter(r => r.userId !== uid));
     try { await approveJoinRequest(chatId!, uid); flash('ok', 'Approved'); load(); }
-    catch (e: any) { flash('err', e?.message ?? 'Failed'); listJoinRequests(chatId!).then(setJoinReqs).catch(() => {}); }
+    catch (e: any) { flash('err', e?.message ?? 'Failed'); loadJoinReqs(); }
   };
 
   const rejectReq = async (uid: string) => {
     setJoinReqs(list => list.filter(r => r.userId !== uid));
     try { await rejectJoinRequest(chatId!, uid); }
-    catch (e: any) { flash('err', e?.message ?? 'Failed'); listJoinRequests(chatId!).then(setJoinReqs).catch(() => {}); }
+    catch (e: any) { flash('err', e?.message ?? 'Failed'); loadJoinReqs(); }
   };
 
   const PolicyToggle = ({ value, onChange }: { value: Policy; onChange: (p: Policy) => void }) => (
@@ -256,7 +281,15 @@ export default function GroupAdminScreen() {
         </View>
       )}
 
-      <ScrollView contentContainerStyle={{ paddingBottom: 60 }} showsVerticalScrollIndicator={false}>
+      {loadError != null && members.length > 0 && (
+        <LoadError compact error={loadError} fallback="Couldn't refresh this group." onRetry={retry} retrying={retrying} />
+      )}
+
+      {/* Nothing loaded at all: say so instead of drawing an empty, read-only group. */}
+      {loadError != null && members.length === 0 ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load this group." onRetry={retry} retrying={retrying} />
+      ) : (
+      <ScrollView contentContainerStyle={{ paddingBottom: 60 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
         {/* Group Info */}
         <View style={s.section}>
           <Text style={s.sectionTitle}>Group Info</Text>
@@ -327,6 +360,7 @@ export default function GroupAdminScreen() {
                 trackColor={{ false: colors.surface, true: brandAlpha(0.5) }} thumbColor={approve ? colors.primary : '#888'} />
             </View>
 
+            {LINK_FILTER_WORKS && (
             <View style={s.switchRow}>
               <View style={{ flex: 1 }}>
                 <Text style={s.switchLabel}>Block links from new members</Text>
@@ -335,6 +369,7 @@ export default function GroupAdminScreen() {
               <Switch value={antiSpam} onValueChange={toggleAntiSpam}
                 trackColor={{ false: colors.surface, true: brandAlpha(0.5) }} thumbColor={antiSpam ? colors.primary : '#888'} />
             </View>
+            )}
 
             <Text style={s.hint}>Admins are exempt from these limits.</Text>
           </View>
@@ -343,9 +378,12 @@ export default function GroupAdminScreen() {
         {/* Pending join requests (admin, approve-members on) */}
         {isAdmin && approve && (
           <View style={s.section}>
-            <Text style={s.sectionTitle}>Join Requests ({joinReqs.length})</Text>
+            <Text style={s.sectionTitle}>Join Requests{joinReqsError == null ? ` (${joinReqs.length})` : ''}</Text>
+            {joinReqsError != null && (
+              <LoadError compact error={joinReqsError} fallback="Couldn't load join requests." onRetry={loadJoinReqs} style={{ paddingHorizontal: 0 }} />
+            )}
             {joinReqs.length === 0 ? (
-              <Text style={s.hint}>No pending requests.</Text>
+              joinReqsError == null && <Text style={s.hint}>No pending requests.</Text>
             ) : joinReqs.map(r => (
               <View key={r.userId} style={s.memberRow}>
                 <View style={s.avatar}><Text style={s.avatarText}>{initialOf(r.name)}</Text></View>
@@ -414,6 +452,7 @@ export default function GroupAdminScreen() {
           )}
         </View>
       </ScrollView>
+      )}
     </View>
   );
 }

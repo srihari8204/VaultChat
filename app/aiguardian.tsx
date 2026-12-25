@@ -30,6 +30,16 @@ const STATUS_ICON: Record<string, keyof typeof Ionicons.glyphMap> = {
   pending: 'help-circle', not_applicable: 'remove-circle',
 };
 
+// How much of the scan ran. A check the collectors could not run adds nothing to
+// the score, so with none of them evaluated the hero still read "0/100, Low
+// risk, no security indicators were found on this device".
+function coverage(vm: DashboardVM) {
+  const skipped = vm.factors.filter(f => f.status === 'pending').length;
+  const evaluated = vm.factors.filter(f => f.status === 'clear' || f.status === 'warning' || f.status === 'critical').length;
+  return { evaluated, skipped, none: vm.hasScanned && evaluated === 0 };
+}
+const NOT_EVALUATED = '#9CA3AF';
+
 function useS() {
   const { colors } = useTheme();
   return useMemo(() => makeStyles(colors), [colors]);
@@ -42,9 +52,14 @@ export default function SecurityHubScreen() {
   const [vm, setVm] = useState<DashboardVM>(() => buildDashboardViewModel(null, Date.now()));
   const [scanning, setScanning] = useState(false);
 
+  const cov = coverage(vm);
+  const bandColor = cov.none ? NOT_EVALUATED : vm.bandColor;
+
   const load = useCallback(async () => {
-    const snap = await getCurrentSnapshot();
-    setVm(buildDashboardViewModel(snap, Date.now()));
+    try {
+      const snap = await getCurrentSnapshot();
+      setVm(buildDashboardViewModel(snap, Date.now()));
+    } catch { /* keep what is on screen */ }
   }, []);
 
   useFocusEffect(useCallback(() => { load(); }, [load]));
@@ -59,11 +74,17 @@ export default function SecurityHubScreen() {
       const snapshot = outcome?.snapshot ?? (await getCurrentSnapshot());
       const view = buildDashboardViewModel(snapshot, Date.now());
       setVm(view);
+      const c = coverage(view);
+      if (c.none) {
+        Alert.alert('Scan finished', 'None of the checks could be run on this device, so there is no result to show.');
+        return;
+      }
+      const skipped = c.skipped ? `\n\n${c.skipped} of ${c.evaluated + c.skipped} checks could not be run, so this covers only the rest.` : '';
       Alert.alert(
         `Scan complete — ${view.bandLabel}`,
         view.actions.length
-          ? view.actions.map((a) => `• ${a.text}`).join('\n')
-          : 'No security indicators were found.\n\nNote: a sandboxed app cannot detect kernel-level implants, so clean does not guarantee safety.',
+          ? view.actions.map((a) => `• ${a.text}`).join('\n') + skipped
+          : `No security indicators were found.${skipped}\n\nNote: a sandboxed app cannot detect kernel-level implants, so clean does not guarantee safety.`,
       );
     } catch {
       Alert.alert('Scan failed', 'The device scan could not complete. Please try again.');
@@ -89,12 +110,18 @@ export default function SecurityHubScreen() {
       <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={{ paddingBottom: 40 }}>
         {/* Score hero — risk 0–100 (lower is safer). */}
         <View style={S.hero}>
-          <View style={[S.ring, { borderColor: vm.bandColor }]}>
-            <Text style={[S.scoreNum, { color: vm.bandColor }]}>{vm.score ?? '—'}</Text>
-            {vm.score != null && <Text style={S.scoreMax}>/100</Text>}
+          <View style={[S.ring, { borderColor: bandColor }]}>
+            <Text style={[S.scoreNum, { color: bandColor }]}>{cov.none ? '—' : vm.score ?? '—'}</Text>
+            {vm.score != null && !cov.none && <Text style={S.scoreMax}>/100</Text>}
           </View>
-          <Text style={[S.bandLabel, { color: vm.bandColor }]}>{vm.bandLabel}</Text>
-          <Text style={S.heroSub}>{vm.hasScanned ? vm.bandBlurb : 'Run a device scan to evaluate this device.'}</Text>
+          <Text style={[S.bandLabel, { color: bandColor }]}>{cov.none ? 'Not evaluated' : vm.bandLabel}</Text>
+          <Text style={S.heroSub}>
+            {cov.none ? 'None of the checks could be run on this device, so there is no result to show.'
+              : vm.hasScanned ? vm.bandBlurb : 'Run a device scan to evaluate this device.'}
+          </Text>
+          {!cov.none && cov.skipped > 0 && (
+            <Text style={S.heroSub}>{cov.skipped} of {cov.evaluated + cov.skipped} checks could not be run. This result covers only the rest.</Text>
+          )}
           {vm.hasScanned && <Text style={S.lastScan}>Last scan {vm.lastScanText} · lower risk is safer</Text>}
         </View>
 

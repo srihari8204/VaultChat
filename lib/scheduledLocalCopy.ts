@@ -18,14 +18,22 @@ async function write(m: Copies): Promise<void> {
   try { await AsyncStorage.setItem(KEY, JSON.stringify(m)); } catch {}
 }
 
+// One change at a time: each is read → edit → write of the whole map, so two that
+// overlapped lost one — a message then shown as unreadable in the tray, or the text
+// of a cancelled one kept.
+let tail: Promise<void> = Promise.resolve();
+const change = (fn: (m: Copies) => void): Promise<void> =>
+  (tail = tail.then(async () => { const m = await read(); fn(m); await write(m); }));
+
 export async function putScheduledCopy(id: string, plaintext: string): Promise<void> {
-  const m = await read(); m[id] = plaintext; await write(m);
+  await change((m) => { m[id] = plaintext; });
 }
 export async function getScheduledCopy(id: string): Promise<string | null> {
+  await tail;
   const m = await read(); return m[id] ?? null;
 }
 export async function deleteScheduledCopy(id: string): Promise<void> {
-  const m = await read(); if (m[id] !== undefined) { delete m[id]; await write(m); }
+  await change((m) => { delete m[id]; });
 }
 
 export default { putScheduledCopy, getScheduledCopy, deleteScheduledCopy };

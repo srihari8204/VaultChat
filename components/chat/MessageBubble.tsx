@@ -42,7 +42,7 @@ import { forwardLabel, isForwarded, isForwardedManyTimes } from '../../lib/forwa
 import { Swipeable } from 'react-native-gesture-handler';
 import * as Haptics from 'expo-haptics';
 import LinkPreview, { extractUrl } from '../../components/LinkPreview';
-import { isViewedOnce, isViewedOnceSync, markViewedOnce } from '../../lib/viewOnceStore';
+import { isViewedOnce, isViewedOnceSync, onViewedOnce } from '../../lib/viewOnceStore';
 import { exportToGalleryInBackground } from '../../lib/galleryExport';
 import { isRevokedSync } from '../../lib/protectedMedia';
 
@@ -54,10 +54,10 @@ import { putLiveKey } from '../../lib/liveLocationCrypto';
 import { navigateTo, navigateFromUrl } from '../../lib/nav/openNavigation';
 import { type PollVoteSummary, unvotePoll, voteOnPoll, decryptFromChat, looksEncrypted, type ScreenshotMode, type ChatMember, type ReactionSummary, groupRefOf, type GroupRef } from '../../lib/chatService';
 import VaultBeamBubble from '../../components/VaultBeamBubble';
-import { getDecryptedAttachmentUri, parseMediaContent } from '../../lib/mediaAttachments';
+import { getDecryptedAttachmentUri, parseMediaContent, storedAttachmentUri } from '../../lib/mediaAttachments';
 import { shouldAutoDownloadNow } from '../../lib/mediaPrefs';
 import { ProgressRing } from '../../components/ProgressRing';
-import { getMedia, copyToCache } from '../../lib/mediaStore';
+import { getMedia, copyToCache, purgeLocalCopies } from '../../lib/mediaStore';
 import { thumbDataUri } from '../../lib/thumbnails';
 import { useConnectionState } from '../../lib/socket';
 
@@ -69,6 +69,7 @@ import { useConnectionState } from '../../lib/socket';
 
 
 import { useS, idealText, HL, type DisplayMessage } from './chatStyles';
+import { friendlyError } from '../../lib/friendlyError';
 import { BRAND_ACCENT } from '../../constants/theme';
 import { couldBeLongRead, readStats } from '../../lib/reader';
 // Vector, so the mark stays crisp and cannot be mis-scaled by a style box whose
@@ -76,6 +77,9 @@ import { couldBeLongRead, readStats } from '../../lib/reader';
 import KlipyWatermark from '../../assets/klipy/watermark-klipy-light.svg';
 import { gameInviteOf, gameName, type GameInvite } from '../../lib/games/inviteLink';
 import { groupTypeInfo } from '../../lib/groups/catalog';
+
+/** What decryptFromChat returns when a message cannot be opened here. */
+const UNDECRYPTED = '🔒 unable to decrypt';
 
 function colorMentions(body: string): any {
   if (!body || body.indexOf('@') === -1) return body;
@@ -230,6 +234,9 @@ export function bumpPollVote(
   fromMe: boolean,
 ): Record<number, PollVoteSummary> {
   const cur = prev[messageId] ?? { counts: {}, mine: [], total: 0 };
+  // The caller's own vote arrives twice: on the tap, and as the server's echo to
+  // every member, this device included. Counted once.
+  if (fromMe && cur.mine.includes(optionIndex) === (delta > 0)) return prev;
   const key = String(optionIndex);
   const oldCount = cur.counts[key] || 0;
   const newCount = Math.max(0, oldCount + delta);
@@ -311,7 +318,7 @@ function PollBubble({
   return (
     <View style={S.pollWrap}>
       <Text style={[S.pollQuestion, isMine && S.pollQuestionMine]} numberOfLines={3}>
-        {msg.content}
+        {looksEncrypted(msg.content) ? UNDECRYPTED : msg.content}
       </Text>
       {options.map((label, idx) => {
         const c       = counts[String(idx)] || 0;
@@ -325,7 +332,7 @@ function PollBubble({
             activeOpacity={0.7}
             disabled={pending != null}
           >
-            <Text style={[S.pollOptionMark, checked && S.pollOptionMarkOn]}>
+            <Text style={[S.pollOptionMark, isMine && S.pollOptionMarkMine, checked && (isMine ? S.pollOptionMarkOnMine : S.pollOptionMarkOn)]}>
               {checked ? (allowMultiple ? '☑' : '◉') : (allowMultiple ? '☐' : '○')}
             </Text>
             <View style={{ flex: 1 }}>
@@ -580,7 +587,8 @@ export function FileBubble({
         await Sharing.shareAsync(openUri, { mimeType: mime, dialogTitle: filename });
       }
     } catch (e: any) {
-      Alert.alert('Could not open file', e?.message ?? 'Try again');
+      Alert.alert('Could not open file', e?.code === 'MEDIA_KEY_MISSING'
+        ? "It can't be decrypted on this device." : friendlyError(e, 'Try again'));
     } finally {
       setBusy(false);
     }
@@ -647,10 +655,14 @@ function AudioBubble({
   const [playing,  setPlaying]  = useState(false);
   const [position, setPosition] = useState(0);
   const soundRef = useRef<Audio.Sound | null>(null);
+  const loadingRef = useRef(false);   // the first tap is still fetching / loading
+  const goneRef = useRef(false);
 
   // Stop+unload when the bubble unmounts
   useEffect(() => {
+    goneRef.current = false;
     return () => {
+      goneRef.current = true;
       const s = soundRef.current;
       soundRef.current = null;
       if (s) { s.stopAsync().catch(() => {}); s.unloadAsync().catch(() => {}); }
@@ -665,11 +677,16 @@ function AudioBubble({
         return;
       }
       if (!soundRef.current) {
+        // A second tap while the first was still downloading started a second
+        // player: both played, and only one of them could ever be stopped.
+        if (loadingRef.current) return;
+        loadingRef.current = true;
         // Play from the PERSISTENT local copy (download once). Survives "Clear
         // cache" and the server's post-delivery purge. Encrypted notes already
         // arrive as a local decrypted file via resolvedUri.
         let src: { uri: string } | null = resolvedUri ? { uri: resolvedUri.uri } : null;
-        if (!src) { try { src = { uri: await getMedia(attachmentId, { kind: 'voice', isMine, mime, encrypted }) }; } catch { return; } }
+        if (!src) src = { uri: await getMedia(attachmentId, { kind: 'voice', isMine, mime, encrypted }) };
+        if (goneRef.current) { loadingRef.current = false; return; }
         const { sound } = await Audio.Sound.createAsync(
           src,
           { shouldPlay: true, progressUpdateIntervalMillis: 150 },
@@ -679,10 +696,15 @@ function AudioBubble({
             if (status.didJustFinish) {
               setPlaying(false);
               setPosition(0);
-              soundRef.current?.setPositionAsync(0).catch(() => {});
+              // stopAsync rewinds AND clears shouldPlay. Rewinding alone left it
+              // set, so on Android the note started again by itself.
+              soundRef.current?.stopAsync().catch(() => {});
             }
           },
         );
+        loadingRef.current = false;
+        // Scrolled away, or the chat was closed, while it was loading.
+        if (goneRef.current) { sound.unloadAsync().catch(() => {}); return; }
         soundRef.current = sound;
         setPlaying(true);
       } else {
@@ -690,7 +712,10 @@ function AudioBubble({
         setPlaying(true);
       }
     } catch (e: any) {
-      Alert.alert('Playback failed', e?.message ?? 'Try again');
+      loadingRef.current = false;
+      if (goneRef.current) return;
+      Alert.alert('Playback failed', e?.code === 'MEDIA_KEY_MISSING'
+        ? "It can't be decrypted on this device." : friendlyError(e, 'Try again'));
     }
   }, [attachmentId, authHeader, resolvedUri, playing, isMine, mime, encrypted]);
 
@@ -1178,11 +1203,12 @@ function MessageBubble({
     if (!looksEncrypted(msg.content)) { setPlain(msg.content ?? ''); return; }
     let cancel = false;
     (async () => {
-      const text = await decryptFromChat(chatId, msg.senderId, msg.content, msg.id);
-      if (!cancel) setPlain(text);
+      const text = await decryptFromChat(chatId, msg.senderId, msg.content, msg.id, !!msg.editedAt);
+      // An envelope it does not recognise comes straight back: not text to print.
+      if (!cancel) setPlain(looksEncrypted(text) ? UNDECRYPTED : text);
     })();
     return () => { cancel = true; };
-  }, [msg.content, msg.senderId, chatId]);
+  }, [msg.content, msg.senderId, msg.id, msg.editedAt, chatId]);
 
   // A live-location message carries the per-session key (content.lk) E2E. Stash
   // it so the socket relay's opaque blobs from this sender can be decrypted.
@@ -1227,18 +1253,31 @@ function MessageBubble({
   const [mediaSrc, setMediaSrc] = useState<{ uri: string; headers?: Record<string, string> } | null>(null);
   const isEncMedia = !!msg.meta?.encrypted && !!msg.meta?.attachmentId &&
     (msg.type === 'image' || msg.type === 'video' || msg.type === 'audio' || msg.type === 'file');
+  // Someone else's view-once: only the viewer may fetch it, into a file it deletes.
+  // Resolved here like any other, a readable copy was written to the PERMANENT
+  // media folder before the first tap, and nothing ever removed it.
+  const viewOnceForMe = !!msg.meta?.viewOnce && !isMine;
+  const [revokedNow, setRevokedNow] = useState(false);   // the download said so (see downloadRefused)
   useEffect(() => {
     if (!isEncMedia) { setMediaSrc(null); return; }
     let cancel = false;
     (async () => {
+      const id = String(msg.meta.attachmentId);
       try {
-        if (plain) await parseMediaContent(msg.meta.attachmentId, plain); // stash key
-        const r = await getDecryptedAttachmentUri(msg.meta.attachmentId);  // download + decrypt
+        if (plain) await parseMediaContent(id, plain); // stash key
+        if (viewOnceForMe) {
+          // A copy an older build left behind may be the last one (the server
+          // drops its own after delivery): the viewer takes it over and deletes it.
+          const left = await storedAttachmentUri(id);
+          if (!cancel) setMediaSrc(left ? { uri: left } : null);
+          return;
+        }
+        const r = await getDecryptedAttachmentUri(id);  // download + decrypt
         if (!cancel) setMediaSrc(r);
-      } catch { if (!cancel) setMediaSrc(null); }
+      } catch (e: any) { if (!cancel) { setMediaSrc(null); if (e?.revoked) setRevokedNow(true); } }
     })();
     return () => { cancel = true; };
-  }, [isEncMedia, plain, msg.meta?.attachmentId]);
+  }, [isEncMedia, viewOnceForMe, plain, msg.meta?.attachmentId]);
 
   // NOTE: the deleted-message early return lives BELOW all hooks (after
   // handleRevealViewOnce) — an early return up here renders fewer hooks when a
@@ -1266,8 +1305,12 @@ function MessageBubble({
     if (viewOnce) {
       params.viewOnce = '1';        // viewer loads to cache + marks viewed after load
       params.chatId = chatId;       // so the protected viewer can alert the sender on capture
-    }
-    if (msg.meta?.gifUrl) {
+      params.msgId = String(msg.id);                             // what it marks as viewed
+      // By id, so the viewer can tell the server to burn its copy.
+      params.attachmentId = String(msg.meta?.attachmentId ?? '');
+      params.mime = String(msg.meta?.mime || '');
+      if (mediaSrc?.uri) params.mediaUrl = mediaSrc.uri;         // leftover of an older build
+    } else if (msg.meta?.gifUrl) {
       params.mediaUrl = String(msg.meta.gifUrl);                 // external GIF — no auth
     } else if (isEncMedia && mediaSrc?.uri) {
       params.mediaUrl = mediaSrc.uri;                            // encrypted → already-decrypted local file
@@ -1291,8 +1334,8 @@ function MessageBubble({
       params.mime = String(msg.meta?.mime || '');
     } else { openingRef.current = false; return; }
     bubbleRouter.push({ pathname: '/media-viewer' as any, params });
-  }, [msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
-  const isSticker = msg.type === 'sticker' && !!msg.content;
+  }, [msg.id, msg.meta?.attachmentId, msg.meta?.gifUrl, msg.meta?.filename, msg.meta?.mime, msg.meta?.localUri, isEncMedia, mediaSrc?.uri, isMine, bubbleRouter, chatId]);
+  const isSticker = msg.type === 'sticker' && !!plain && plain !== UNDECRYPTED;
   const isPoll  = msg.type === 'poll' && Array.isArray(msg.meta?.options);
   const isLocation = msg.type === 'location';
   // A SHARED GROUP CARD, WHICH NOTHING USED TO DRAW.
@@ -1322,28 +1365,33 @@ function MessageBubble({
     isViewOnceMedia && !isMine && isViewedOnceSync(String(msg.id)),
   );
   useEffect(() => {
-    if (isViewOnceMedia && !isMine) {
-      isViewedOnce(String(msg.id)).then(v => { if (v) setTombstoned(true); });
-    }
+    if (!isViewOnceMedia || isMine) return;
+    const id = String(msg.id);
+    isViewedOnce(id).then(v => { if (v) setTombstoned(true); });
+    return onViewedOnce(seen => { if (seen === id) setTombstoned(true); });
   }, [isViewOnceMedia, isMine, msg.id]);
+  // Viewed with an older build: its readable copy is still in the media folder.
+  useEffect(() => {
+    const id = msg.meta?.attachmentId ? String(msg.meta.attachmentId) : '';
+    if (!tombstoned || !id) return;
+    storedAttachmentUri(id).then(left => (left ? purgeLocalCopies(id) : 0)).catch(() => {});
+  }, [tombstoned, msg.meta?.attachmentId]);
   // ── Revoked gate (VaultView) ─────────────────────────────
   // Independent of view-once and of who sent it: once the sender revokes, the
   // media is gone for BOTH sides. meta.revoked is set by the socket handler
   // (recipient) or optimistically by the Revoke action (sender); the local
   // store is the durable record so it survives a restart with no round-trip.
   const attId = msg.meta?.attachmentId ? String(msg.meta.attachmentId) : '';
-  const isRevokedMedia = !!msg.meta?.revoked || (!!attId && isRevokedSync(attId));
+  const isRevokedMedia = !!msg.meta?.revoked || revokedNow || (!!attId && isRevokedSync(attId));
 
   const handleRevealViewOnce = useCallback(() => {
     if (tombstoned || isRevokedMedia) return;
-    markViewedOnce(String(msg.id));   // persist locally so it never re-appears
-    setTombstoned(true);              // bubble becomes "viewed" immediately
     // Open full-screen as view-once: the viewer downloads to CACHE (never the
-    // browsable folder) and marks the server "viewed" only AFTER the media has
-    // loaded — otherwise the POST /viewed races the GET and the GET 410s
-    // ("Failed to load media").
+    // browsable folder) and marks it "viewed" — here (onViewedOnce above) and on
+    // the server — only AFTER the media has loaded. Marked on the tap, a download
+    // that failed had already used up the one view.
     openFullScreen(isVideo ? 'video' : 'image', true);
-  }, [tombstoned, isRevokedMedia, msg.id, isVideo, openFullScreen]);
+  }, [tombstoned, isRevokedMedia, isVideo, openFullScreen]);
 
   // Deleted tombstone — safe here: every hook above has already run this render.
   if (msg.deletedAt) {
@@ -1387,7 +1435,7 @@ function MessageBubble({
             forwardPolicy so the bubble and the forward sheet can never disagree
             about what counts as "many times". */}
         {forwardLabel(msg.meta) && (
-          <Text style={[S.forwardedTag, isForwardedManyTimes(msg.meta) && S.forwardedTagMany]}>
+          <Text style={[S.forwardedTag, isMine && !(isImage || isVideo || isGif) && S.forwardedTagMine, isForwardedManyTimes(msg.meta) && S.forwardedTagMany]}>
             {forwardLabel(msg.meta)}
           </Text>
         )}
@@ -1401,21 +1449,24 @@ function MessageBubble({
             activeOpacity={0.6}
             onPress={() => { const t = replyTarget?.id ?? msg.replyToId; if (t && t > 0) onJumpTo?.(t); }}
           >
-            <View style={S.replyPreviewLine} />
+            <View style={[S.replyPreviewLine, isMine && S.replyPreviewLineMine]} />
             <View style={{ flex: 1 }}>
-              <Text style={S.replyPreviewWho} numberOfLines={1}>
+              <Text style={[S.replyPreviewWho, isMine && S.replyPreviewWhoMine]} numberOfLines={1}>
                 {replyTarget
                   ? (replyTarget.senderId === meId ? 'You' : (replyTargetMember?.name || replyTargetMember?.email || 'Unknown'))
                   : 'Replied message'}
               </Text>
-              <Text style={S.replyPreviewBody} numberOfLines={1}>
+              <Text style={[S.replyPreviewBody, isMine && S.replyPreviewBodyMine]} numberOfLines={1}>
                 {!replyTarget ? 'Tap to view'
                   : replyTarget.type === 'image' ? '📷 Photo'
                   : replyTarget.type === 'audio' ? '🎙️ Voice message'
                   : replyTarget.type === 'video' ? '🎥 Video'
                   : replyTarget.type === 'file'  ? '📎 File'
                   : replyTarget.type === 'vaultbeam' ? '📦 File'
-                  : (replyPlain || '…')}
+                  : replyTarget.type === 'location' ? '📍 Location'
+                  // Quoting a hidden message must not give away what the tilt covers.
+                  : replyTarget.meta?.invisibleInk && replyTarget.senderId !== meId ? obscureForInk(replyPlain || '…')
+                  : (replyPlain && !looksEncrypted(replyPlain) ? replyPlain : '…')}
               </Text>
             </View>
           </TouchableOpacity>
@@ -1528,6 +1579,22 @@ function MessageBubble({
             pages={Number(msg.meta?.pages) || undefined}
             encrypted={isEncMedia}
           />
+        ) : (msg.type === 'audio' || msg.type === 'file') ? (
+          // No attachment id yet: the sender's own voice note or file is still
+          // uploading. This fell through to the text branch and drew an empty bubble.
+          <View style={S.fileRow}>
+            <View style={[S.fileIcon, isMine ? S.fileIconMine : S.fileIconTheirs]}>
+              <Ionicons name={msg.type === 'audio' ? 'mic' : 'document-text'} size={22} color="#fff" />
+            </View>
+            <View style={S.fileMeta}>
+              <Text style={[S.fileName, isMine && S.fileNameMine]} numberOfLines={1}>
+                {msg.type === 'audio' ? 'Voice message' : String(msg.meta?.filename || 'File')}
+              </Text>
+              <Text style={[S.fileSize, isMine && S.fileSizeMine]}>
+                {!isMine ? 'Unavailable' : msg._state === 'failed' ? 'Not sent' : 'Uploading…'}
+              </Text>
+            </View>
+          </View>
         ) : isVaultbeam ? (
           <VaultBeamBubble msg={msg} isMine={isMine} plain={plain} />
         ) : groupRef ? (
@@ -1535,7 +1602,7 @@ function MessageBubble({
         ) : gameInvite ? (
           <GameInviteBubble inv={gameInvite} isMine={isMine} />
         ) : isSticker ? (
-          <Text style={S.stickerEmoji}>{msg.content}</Text>
+          <Text style={S.stickerEmoji}>{plain}</Text>
         ) : isPoll ? (
           <PollBubble
             chatId={chatId}
@@ -1555,8 +1622,8 @@ function MessageBubble({
               onPress={() => { if (ok) navigateTo(L.lat, L.lng, L.address || 'Shared location'); }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, minWidth: 190 }}>
-                <View style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: 'rgba(157,111,208,0.18)', alignItems: 'center', justifyContent: 'center' }}>
-                  <Ionicons name={L?.live ? 'navigate' : 'location'} size={22} color="#9D6FD0" />
+                <View style={{ width: 40, height: 40, borderRadius: 8, backgroundColor: isMine ? 'rgba(255,255,255,0.22)' : 'rgba(157,111,208,0.18)', alignItems: 'center', justifyContent: 'center' }}>
+                  <Ionicons name={L?.live ? 'navigate' : 'location'} size={22} color={isMine ? colors.bubbleOutText : '#9D6FD0'} />
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={[S.bubbleTxt, isMine && S.bubbleTxtMine, { fontWeight: '700' }]}>
@@ -1567,7 +1634,7 @@ function MessageBubble({
                       {L.address}
                     </Text>
                   )}
-                  {ok && <Text style={{ color: '#9D6FD0', fontSize: 12, fontWeight: '700', marginTop: 2 }}>Open in Maps ›</Text>}
+                  {ok && <Text style={{ color: isMine ? colors.bubbleOutText : '#9D6FD0', fontSize: 12, fontWeight: '700', marginTop: 2 }}>Open in Maps ›</Text>}
                 </View>
               </View>
             </TouchableOpacity>
@@ -1702,16 +1769,22 @@ function MessageBubble({
                 : ` · Uploading ${Math.round(msg._progress * 100)}%`)
             : ''}
           {msg.expiresAt && (
-            <Text style={S.ttlBadge}> · ⏱️ {formatTtlRemaining(msg.expiresAt)}</Text>
+            <Text style={[S.ttlBadge, (!isMine || isImage || isVideo || isGif) && S.badgeOffAccent]}> · ⏱️ {formatTtlRemaining(msg.expiresAt)}</Text>
           )}
           {msg.vanishAfterRead && (
-            <Text style={S.vanishBadge}> · 💨 vanish</Text>
+            <Text style={[S.vanishBadge, (!isMine || isImage || isVideo || isGif) && S.badgeOffAccent]}> · 💨 vanish</Text>
           )}
           {tickState && (
             <Ionicons
               name={tickState === 'pending' ? 'time-outline' : tickState === 'sent' ? 'checkmark' : 'checkmark-done'}
               size={14}
-              color={tickState === 'read' ? '#4A9FFF' : colors.textDim}
+              color={
+                // The sender's text bubble is itself blue: a blue "read" tick on it
+                // (2.3:1), and in the light theme a dark one, could hardly be seen.
+                bubbleBg || isImage || isVideo || isGif
+                  ? (tickState === 'read' ? '#4A9FFF' : colors.textDim)
+                  : (tickState === 'read' ? '#8FF0FF' : colors.bubbleMetaOut)
+              }
               accessibilityLabel={tickState === 'pending' ? 'Sending message' : `Message ${tickState}`}
               testID={`message-status-${msg.id}`}
               style={{ marginLeft: 3 }}

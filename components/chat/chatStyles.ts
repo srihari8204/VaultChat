@@ -11,7 +11,7 @@ import { StyleSheet, useWindowDimensions } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useTheme } from '../../lib/theme';
 import { useVisionComfort } from '../../lib/visionComfort';
-import { type Palette, ELEVATION, brandAlpha, FONT } from '../../constants/theme';
+import { type Palette, AuroraLight, ELEVATION, brandAlpha, FONT } from '../../constants/theme';
 import { type Message } from '../../lib/chatService';
 import { chatCardMax } from '../../constants/layoutMath';
 
@@ -86,11 +86,13 @@ export function idealText(hex: string): string {
   return lum > 0.6 ? '#0e0e14' : '#ffffff';
 }
 
-// Fixed accent styles (theme-agnostic) used by the plain renderWithHighlight helper.
+// Styles for the plain renderWithHighlight helper. Links and mentions take the
+// bubble's own text colour: the fixed pale blue and green were unreadable (under
+// 2:1) on a white incoming bubble.
 export const HL = StyleSheet.create({
   highlight: { backgroundColor: 'rgba(252, 211, 77, 0.45)', color: '#111' },
-  link:      { color: '#7DD3FC', textDecorationLine: 'underline' },
-  mention:   { color: '#34D399', fontFamily: FONT.bodyBold },
+  link:      { fontFamily: FONT.bodySemibold, textDecorationLine: 'underline' },
+  mention:   { fontFamily: FONT.bodyBold },
 });
 
 // `m` is optional so the one other caller (MessageBubble's direct makeStyles
@@ -102,6 +104,10 @@ export const makeStyles = (
   m: ChatMetrics = { topInset: 24, bottomInset: 0, narrow: false, cardMax: 240 },
   v = { textScale: 1, lineScale: 1, spacingScale: 1, controlScale: 1, bold: false },
   highContrast = false,
+  // Pale yellow and lavender notices are unreadable on the light theme's
+  // near-white surfaces (about 1.4:1): the same hue, darker, there.
+  warn = c.bg === AuroraLight.bg ? '#92400E' : '#FCD34D',
+  lav = c.bg === AuroraLight.bg ? '#6D3FA8' : '#C4B5FD',
 ) => StyleSheet.create({
   screen:        { flex: 1, backgroundColor: c.chatBg },
   lockGate:      { ...StyleSheet.absoluteFillObject, backgroundColor: c.bg, alignItems: 'center', justifyContent: 'center', padding: 32, zIndex: 50 },
@@ -185,10 +191,10 @@ export const makeStyles = (
   // from screenshot/error banners (purple) so the user reads it as a
   // "nostalgia" moment rather than an alert.
   memoryBubble:        { backgroundColor: 'rgba(180,160,255,0.10)', borderColor: 'rgba(180,160,255,0.35)', borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 12, borderRadius: 10 },
-  memoryBubbleTitle:   { color: '#C4B5FD', fontSize: 12, fontFamily: FONT.bodyBold },
+  memoryBubbleTitle:   { color: lav, fontSize: 12, fontFamily: FONT.bodyBold },
   memoryBubbleBody:    { color: c.text, fontFamily: FONT.body, fontSize: 13, marginTop: 4, fontStyle: 'italic' },
   memoryBubbleDismiss: { color: c.textDim, fontFamily: FONT.body, fontSize: 10, marginTop: 6 },
-  screenshotBannerTxt: { color: '#FCD34D', fontSize: 12, fontFamily: FONT.bodySemibold },
+  screenshotBannerTxt: { color: warn, fontSize: 12, fontFamily: FONT.bodySemibold },
 
   // Security-code change. Amber, not red: a changed key usually means the peer
   // reinstalled, and colouring an ordinary event as an attack teaches people to
@@ -197,9 +203,9 @@ export const makeStyles = (
     backgroundColor: 'rgba(245,158,11,0.12)', borderColor: 'rgba(245,158,11,0.35)',
     borderWidth: 1, marginHorizontal: 16, marginTop: 8, padding: 12, borderRadius: 10,
   },
-  keyChangeTxt:     { color: '#FCD34D', fontFamily: FONT.body, fontSize: 12, lineHeight: 18 },
+  keyChangeTxt:     { color: warn, fontFamily: FONT.body, fontSize: 12, lineHeight: 18 },
   keyChangeRow:     { flexDirection: 'row', gap: 20, marginTop: 8 },
-  keyChangeVerify:  { color: '#FCD34D', fontSize: 12, fontFamily: FONT.bodyBold },
+  keyChangeVerify:  { color: warn, fontSize: 12, fontFamily: FONT.bodyBold },
   keyChangeDismiss: { color: c.textDim, fontSize: 12, fontFamily: FONT.bodySemibold },
 
   mentionBar:    { backgroundColor: c.surfaceSolid, borderTopWidth: 1, borderTopColor: c.border, maxHeight: 220 },
@@ -255,15 +261,16 @@ export const makeStyles = (
   editBar:       { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(108,99,255,0.12)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: c.border },
   // Vanish-Mode banner above the composer when chat.vanishMode is ON.
   vanishBar:     { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(252,211,77,0.10)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(252,211,77,0.40)' },
-  vanishBarTxt:  { color: '#FCD34D', fontSize: 12, fontFamily: FONT.bodySemibold },
+  vanishBarTxt:  { color: warn, fontSize: 12, fontFamily: FONT.bodySemibold },
   // 💨 badge inside the bubble meta line for messages stamped vanish_after_read.
+  badgeOffAccent:{ color: warn },   // either badge anywhere but on the sender's accent bubble
   vanishBadge:   { color: '#FCD34D', fontSize: 10, fontFamily: FONT.bodyBold },
   // Invisible Ink obscured text: bullets render slightly tighter and a
   // touch dimmer than normal text so the bubble visibly reads as "covered".
   invisibleInk:  { letterSpacing: 1, opacity: 0.75 },
   // Composer banner when Invisible Ink is armed (matches vanishBar shape).
   inkBar:        { paddingHorizontal: 16, paddingVertical: 8, backgroundColor: 'rgba(180,160,255,0.12)', borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: 'rgba(180,160,255,0.45)' },
-  inkBarTxt:     { color: '#C4B5FD', fontSize: 12, fontFamily: FONT.bodySemibold },
+  inkBarTxt:     { color: lav, fontSize: 12, fontFamily: FONT.bodySemibold },
   editTxt:       { color: c.primary, fontSize: 12, fontFamily: FONT.bodySemibold },
   editCancelTxt: { color: c.textDim, fontFamily: FONT.body, fontSize: 12 },
 
@@ -344,6 +351,9 @@ export const makeStyles = (
   pollOptionRow:          { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 4 },
   pollOptionMark:         { color: c.textDim, fontFamily: FONT.body, fontSize: 16, width: 18, textAlign: 'center' },
   pollOptionMarkOn:       { color: c.primary },
+  // The sender's own bubble is the accent colour: an accent mark on it is invisible.
+  pollOptionMarkMine:     { color: c.bubbleMetaOut },
+  pollOptionMarkOnMine:   { color: c.bubbleOutText },
   pollOptionLine:         { flexDirection: 'row', alignItems: 'baseline', gap: 8 },
   pollOptionLabel:        { color: c.text, fontFamily: FONT.body, fontSize: 13, flex: 1 },
   pollOptionLabelMine:    { color: c.bubbleOutText },
@@ -444,12 +454,17 @@ export const makeStyles = (
   replyPreviewLine:    { width: 2, backgroundColor: c.primary, borderRadius: 1 },
   replyPreviewWho:     { color: c.primary, fontSize: 11, fontFamily: FONT.bodyBold },
   replyPreviewBody:    { color: c.bubbleInText, fontFamily: FONT.body, fontSize: 12 },
+  // On the sender's own (accent) bubble the name was invisible and the quote dark on blue.
+  replyPreviewLineMine: { backgroundColor: c.bubbleOutText },
+  replyPreviewWhoMine:  { color: c.bubbleOutText },
+  replyPreviewBodyMine: { color: c.bubbleMetaOut },
 
   // Day 8 — "↪ Forwarded" tag at top of bubble
   forwardedTag:        { color: c.textDim, fontFamily: FONT.body, fontSize: 11, fontStyle: 'italic', marginBottom: 2 },
   // Audit F10, second tier. Weight rather than colour: this is a caution, not
   // an error, and a red label on a friend's message reads as an accusation
   // against the friend rather than information about the message.
+  forwardedTagMine:    { color: c.bubbleMetaOut },
   forwardedTagMany:    { fontStyle: 'italic', fontFamily: FONT.bodyBold },
 
   // Day 8 — reaction chips under a bubble

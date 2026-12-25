@@ -1,6 +1,8 @@
 // app/trusted-contacts.tsx — Trusted (emergency) Contacts (Postgres-backed).
 //
-// Up to 3 contacts alerted on new-device / panic events.
+// Up to 3 contacts alerted by an Emergency SOS (POST /user/sos). That is the ONLY
+// thing they are used for: nothing notifies them about a new-device sign-in, so
+// the copy on this screen must not promise it.
 // Backed by /contacts/trusted (list/add-by-VaultID/remove). No Firestore.
 
 import { HEADER_TOP } from '../constants/layout';
@@ -13,6 +15,8 @@ import { useTheme } from '../lib/theme';
 import { readCache, writeCache } from '../lib/localCache';
 import { listTrustedContacts, addTrustedContact, removeTrustedContact, type TrustedContact } from '../lib/chatService';
 import { AuroraBackground } from '../components/ui';
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { LoadError } from '../components/ui/LoadError';
 import { initialOf } from '../lib/format';
 
 const MAX_TRUSTED = 3;
@@ -29,18 +33,20 @@ export default function TrustedContactsScreen() {
   const router = useRouter();
   const [trusted, setTrusted] = useState<TrustedContact[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [adding, setAdding] = useState(false);
   const [searchId, setSearchId] = useState('');
   const [searching, setSearching] = useState(false);
 
-  const load = useCallback(async (hasCache: boolean) => {
+  const load = useCallback(async () => {
     try {
       const list = await listTrustedContacts();
       setTrusted(list);
+      setLoadError(null);
       writeCache(CACHE_KEY, list);
     }
-    // Keep cached contacts if we have them; only alert on a cold load.
-    catch (e: any) { if (!hasCache) Alert.alert('Error', e?.message ?? 'Failed to load'); }
+    // Keep cached contacts if we have them; the error is shown with them.
+    catch (e) { setLoadError(e ?? true); }
     finally { setLoading(false); }
   }, []);
 
@@ -48,18 +54,24 @@ export default function TrustedContactsScreen() {
     (async () => {
       const cached = await readCache<TrustedContact[]>(CACHE_KEY);
       if (cached) { setTrusted(cached); setLoading(false); }
-      await load(!!cached);
+      await load();
     })();
   }, [load]);
 
+  // Could not be loaded and nothing cached to show: NOT the same as "none".
+  const loadFailed = loadError != null && trusted.length === 0;
+
   const addByVaultId = async () => {
     const id = searchId.trim().toLowerCase().replace('@', '');
-    if (!id) return;
+    if (!id || searching) return;
     if (trusted.length >= MAX_TRUSTED) { Alert.alert('Maximum reached', `You can have up to ${MAX_TRUSTED} trusted contacts.`); return; }
     setSearching(true);
     try {
       const added = await addTrustedContact(id);
-      setTrusted(prev => [...prev, added]);
+      // The saved copy too: an offline reopen showed the list from before this change.
+      const next = [...trusted.filter(t => t.userId !== added.userId), added];
+      setTrusted(next);
+      writeCache(CACHE_KEY, next);
       setSearchId(''); setAdding(false);
       Alert.alert('Added', `${added.name || id} is now a trusted contact.`);
     } catch (e: any) {
@@ -74,15 +86,16 @@ export default function TrustedContactsScreen() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Remove', style: 'destructive', onPress: async () => {
         const prev = trusted;
-        setTrusted(list => list.filter(t => t.userId !== c.userId));
-        try { await removeTrustedContact(c.userId); }
+        const next = prev.filter(t => t.userId !== c.userId);
+        setTrusted(next);
+        try { await removeTrustedContact(c.userId); writeCache(CACHE_KEY, next); }
         catch (e: any) { setTrusted(prev); Alert.alert('Error', e?.message ?? 'Failed'); }
       } },
     ]);
   };
 
   return (
-    <View style={s.container}>
+    <KeyboardSafe style={s.container}>
       <AuroraBackground />
       <Stack.Screen options={{ headerShown: false }} />
 
@@ -99,13 +112,19 @@ export default function TrustedContactsScreen() {
           <Ionicons name="shield-checkmark" size={26} color={colors.primary} />
           <Text style={s.infoTitle}>Emergency Contacts</Text>
           <Text style={s.infoDesc}>
-            These contacts are silently notified with your location if you trigger the panic button, and when your account is accessed from a new device.
+            These contacts are notified that you need help, with your location when it is available, if you trigger the panic button or send an SOS.
           </Text>
-          <Text style={s.infoStat}>{trusted.length}/{MAX_TRUSTED} contacts set</Text>
+          {!loadFailed && <Text style={s.infoStat}>{trusted.length}/{MAX_TRUSTED} contacts set</Text>}
         </View>
+
+        {loadError != null && !loadFailed && (
+          <LoadError compact error={loadError} fallback="Couldn't refresh your trusted contacts." onRetry={load} />
+        )}
 
         {loading ? (
           <ActivityIndicator color={colors.primary} style={{ marginTop: 30 }} />
+        ) : loadFailed ? (
+          <LoadError error={loadError} fallback="Couldn't load your trusted contacts." onRetry={load} />
         ) : (
           <FlatList
             data={trusted}
@@ -167,11 +186,10 @@ export default function TrustedContactsScreen() {
 
         <View style={s.alertInfo}>
           <Text style={s.alertTitle}>What trusted contacts receive:</Text>
-          <Text style={s.alertItem}>📱 New device login — device info + location</Text>
-          <Text style={s.alertItem}>🆘 Panic button — instant location share</Text>
+          <Text style={s.alertItem}>🆘 Panic button or SOS — a notification with a map link to your location when it is available</Text>
         </View>
       </View>
-    </View>
+    </KeyboardSafe>
   );
 }
 

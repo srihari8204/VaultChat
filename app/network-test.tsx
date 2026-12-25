@@ -31,7 +31,24 @@ type TestResult = {
   timestamp: number;
 };
 
-type TestPhase = 'idle' | 'ping' | 'download' | 'upload' | 'done';
+type TestPhase = 'idle' | 'ping' | 'download' | 'upload' | 'done' | 'failed';
+
+// One test request. It rejects when the server can't be reached, answers with an
+// error, or takes longer than `ms`: fetch never times out by itself here, so a
+// dead connection left the test running for ever. A failed request ends the
+// test; it used to be turned into a number (offline read as a very fast line).
+// Resolves with the bytes received.
+async function testFetch(url: string, init: RequestInit, ms: number): Promise<number> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    const resp = await fetch(url, { ...init, signal: ctrl.signal });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.blob()).size;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function useS() {
   // Reactive size. The module-level Dimensions.get above is captured ONCE at
@@ -62,6 +79,8 @@ export default function NetworkTestScreen() {
   const [connectionDetails, setConnectionDetails] = useState('');
   const [history, setHistory] = useState<TestResult[]>([]);
   const [serverOnline, setServerOnline] = useState<boolean | null>(null);
+  const [failText, setFailText] = useState('');
+  const running = phase === 'ping' || phase === 'download' || phase === 'upload';
 
   useEffect(() => {
     loadHistory();
@@ -126,9 +145,7 @@ export default function NetworkTestScreen() {
     const pings: number[] = [];
     for (let i = 0; i < 5; i++) {
       const start = Date.now();
-      try {
-        await fetch('https://speed.cloudflare.com/__down?bytes=1', { cache: 'no-store' });
-      } catch {}
+      await testFetch('https://speed.cloudflare.com/__down?bytes=1', { cache: 'no-store' }, 10000);
       pings.push(Date.now() - start);
       setProgress((i + 1) / 5 * 100);
     }
@@ -147,13 +164,7 @@ export default function NetworkTestScreen() {
     for (let i = 0; i < sizes.length; i++) {
       const url = `https://speed.cloudflare.com/__down?bytes=${sizes[i]}`;
       const start = Date.now();
-      try {
-        const resp = await fetch(url, { cache: 'no-store' });
-        const blob = await resp.blob();
-        totalBytes += blob.size;
-      } catch {
-        totalBytes += sizes[i] * 0.8; // estimate
-      }
+      totalBytes += await testFetch(url, { cache: 'no-store' }, 60000);
       totalTime += Date.now() - start;
       const speed = (totalBytes * 8) / (totalTime / 1000) / 1000000; // Mbps
       setDownload(parseFloat(speed.toFixed(2)));
@@ -173,13 +184,11 @@ export default function NetworkTestScreen() {
     for (let i = 0; i < sizes.length; i++) {
       const data = new Uint8Array(sizes[i]);
       const start = Date.now();
-      try {
-        await fetch(UPLOAD_URL, {
-          method: 'POST',
-          body: data,
-          headers: { 'Content-Type': 'application/octet-stream' },
-        });
-      } catch {}
+      await testFetch(UPLOAD_URL, {
+        method: 'POST',
+        body: data,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      }, 60000);
       totalBytes += sizes[i];
       totalTime += Date.now() - start;
       const speed = (totalBytes * 8) / (totalTime / 1000) / 1000000;
@@ -199,40 +208,58 @@ export default function NetworkTestScreen() {
     setPing(0);
     setJitter(0);
     setProgress(0);
+    setFailText('');
 
-    await checkConnection();
+    try {
+      await checkConnection();
+      if ((await NetInfo.fetch()).isConnected === false) {
+        throw Object.assign(new Error('offline'), { offline: true });
+      }
 
-    // Ping
-    const { avgPing, jitter: j } = await testPing();
-    setPing(avgPing);
-    setJitter(j);
+      // Ping
+      const { avgPing, jitter: j } = await testPing();
+      setPing(avgPing);
+      setJitter(j);
 
-    // Download
-    setPhase('download');
-    setProgress(0);
-    const dl = await testDownload();
-    setDownload(dl);
+      // Download
+      setPhase('download');
+      setProgress(0);
+      const dl = await testDownload();
+      setDownload(dl);
 
-    // Upload
-    setPhase('upload');
-    setProgress(0);
-    const ul = await testUpload();
-    setUpload(ul);
+      // Upload
+      setPhase('upload');
+      setProgress(0);
+      const ul = await testUpload();
+      setUpload(ul);
 
-    // Done
-    setPhase('done');
-    setProgress(100);
+      // Done
+      setPhase('done');
+      setProgress(100);
 
-    const result: TestResult = {
-      id: Date.now().toString(),
-      download: dl,
-      upload: ul,
-      ping: avgPing,
-      jitter: j,
-      connectionType: connectionDetails,
-      timestamp: Date.now(),
-    };
-    saveHistory(result);
+      const result: TestResult = {
+        id: Date.now().toString(),
+        download: dl,
+        upload: ul,
+        ping: avgPing,
+        jitter: j,
+        connectionType: connectionDetails,
+        timestamp: Date.now(),
+      };
+      saveHistory(result);
+    } catch (e: any) {
+      // The test did not run to the end, so there is nothing to show or to keep
+      // in the history.
+      setDownload(0);
+      setUpload(0);
+      setPing(0);
+      setJitter(0);
+      setFailText(e?.offline
+        ? 'You are offline. Connect to Wi-Fi or mobile data and try again.'
+        : 'The test did not finish, so there are no results. Check your connection and try again.');
+      setPhase('failed');
+      checkServerStatus();
+    }
   };
 
   // ── Gauge rendering ──
@@ -274,9 +301,9 @@ export default function NetworkTestScreen() {
           <View style={styles.gaugeCenterDot} />
         </View>
         {/* Speed display */}
-        <Text style={styles.gaugeSpeed}>{speed.toFixed(1)}</Text>
+        <Text style={styles.gaugeSpeed}>{speed > 0 ? speed.toFixed(1) : '\u2014'}</Text>
         <Text style={styles.gaugeUnit}>Mbps</Text>
-        {phase !== 'idle' && phase !== 'done' && (
+        {running && (
           <Text style={styles.gaugePhase}>
             {phase === 'ping' ? 'Testing Ping...' : phase === 'download' ? 'Download Test...' : 'Upload Test...'}
           </Text>
@@ -338,7 +365,7 @@ export default function NetworkTestScreen() {
         {renderGauge()}
 
         {/* Progress bar */}
-        {phase !== 'idle' && phase !== 'done' && (
+        {running && (
           <View style={styles.progressBar}>
             <View style={[styles.progressFill, { width: `${progress}%` }]} />
           </View>
@@ -347,20 +374,24 @@ export default function NetworkTestScreen() {
         {/* Test Button */}
         <TouchableOpacity
           onPress={runTest}
-          disabled={phase !== 'idle' && phase !== 'done'}
-          style={[styles.testButton, (phase !== 'idle' && phase !== 'done') && styles.testButtonDisabled]}
+          disabled={running}
+          style={[styles.testButton, running && styles.testButtonDisabled]}
         >
           <LinearGradient
-            colors={(phase !== 'idle' && phase !== 'done') ? ['#D1D5DB', '#E5E7EB'] : [colors.accent, '#2D7AE0']}
+            colors={running ? ['#D1D5DB', '#E5E7EB'] : [colors.accent, '#2D7AE0']}
             style={styles.testButtonGradient}
           >
-            {(phase !== 'idle' && phase !== 'done') ? (
+            {running ? (
               <ActivityIndicator color="#FFF" />
             ) : (
-              <Text style={styles.testButtonText}>{phase === 'done' ? 'Test Again' : 'Start Test'}</Text>
+              <Text style={styles.testButtonText}>{phase === 'idle' ? 'Start Test' : 'Test Again'}</Text>
             )}
           </LinearGradient>
         </TouchableOpacity>
+
+        {phase === 'failed' && (
+          <Text style={[styles.noHistory, { color: colors.danger, marginBottom: 12 }]}>{failText}</Text>
+        )}
 
         {/* Results */}
         {phase === 'done' && (

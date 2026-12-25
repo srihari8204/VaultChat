@@ -19,6 +19,7 @@ import { HEADER_TOP } from '../constants/layout';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Alert, BackHandler, StatusBar, StyleSheet, Text, TouchableOpacity, View, ScrollView } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { mediaDevices, RTCIceCandidate, RTCPeerConnection, RTCSessionDescription, RTCView } from '@livekit/react-native-webrtc';
 import InCallManager from 'react-native-incall-manager';
@@ -46,6 +47,7 @@ import {
 } from '../hooks/useCall';
 import { setRingingPeer, setRingScreenPeer } from '../lib/ringTracker';
 import { endMessage } from '../lib/call/endMessage';
+import { useLeaveCallScreen } from '../lib/call/useLeaveCallScreen';
 import { getSnapshot } from '../lib/call/store';
 
 // How many people the Add sheet offers at once. 12 was the old value and it is
@@ -112,6 +114,7 @@ const ParticipantTile = memo(function ParticipantTile(
 // waiting, a duration timer, a speaker toggle and flip camera.
 function GroupCallEngine() {
   const { colors } = useTheme();
+  const insets = useSafeAreaInsets();
   const S = useMemo(() => makeStyles(colors), [colors]);
   const router = useRouter();
   const { chatId, video, name, members } = useLocalSearchParams<{
@@ -279,9 +282,8 @@ function GroupCallEngine() {
     const snap = getSnapshot();
     const why = endMessage(snap.endReason, snap.error);
     if (why) Alert.alert('Call ended', why);
-    const t = setTimeout(() => router.back(), 200);
-    return () => clearTimeout(t);
-  }, [status, router]);
+  }, [status]);
+  useLeaveCallScreen(status === 'ended');
 
   // ── which faces are on screen, and which tracks that costs ──────────
   //
@@ -453,7 +455,8 @@ function GroupCallEngine() {
       {status === 'connected' && <CallExtras bottom={controlsH + 12} />}
 
       <View
-        style={S.controls}
+        // Clear of the navigation bar: "End call" is in the last row, under it.
+        style={[S.controls, { paddingBottom: Math.max(36, insets.bottom + 16) }]}
         onLayout={(e) => {
           const h = Math.round(e.nativeEvent.layout.height);
           if (h && h !== controlsH) setControlsH(h);

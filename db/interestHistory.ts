@@ -23,8 +23,9 @@ let _db: SQLite.SQLiteDatabase | null = null;
 
 async function db(): Promise<SQLite.SQLiteDatabase> {
   if (_db) return _db;
-  _db = await SQLite.openDatabaseAsync('interest.db');
-  await _db.execAsync(`
+  // Kept only once the table exists: a failed first open must be retried in full.
+  const d = await SQLite.openDatabaseAsync('interest.db');
+  await d.execAsync(`
     CREATE TABLE IF NOT EXISTS interest_history (
       id            TEXT PRIMARY KEY,
       user_id       TEXT NOT NULL,
@@ -40,7 +41,8 @@ async function db(): Promise<SQLite.SQLiteDatabase> {
     );
     CREATE INDEX IF NOT EXISTS idx_interest_user ON interest_history(user_id, created_at DESC);
   `);
-  return _db;
+  _db = d;
+  return d;
 }
 
 function uuid(): string {

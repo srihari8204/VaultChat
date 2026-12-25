@@ -16,8 +16,8 @@
 import { useAuthHeader } from '../hooks/useAuthHeader';
 import { HEADER_TOP } from '../constants/layout';
 import { Ionicons } from '@expo/vector-icons';
-import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useEffect, useState , useMemo} from 'react';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
+import { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -43,6 +43,7 @@ import {
   type GhostMode,
 } from '../lib/chatService';
 import { AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 
 function useS() {
   const { colors } = useTheme();
@@ -66,29 +67,30 @@ function ListView() {
   const router = useRouter();
   const [rows,    setRows]    = useState<GhostMode[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [retrying, setRetrying] = useState(false);
   const authHeader = useAuthHeader();
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      // Local-first: paint last-known overrides instantly, then refresh.
-      const cached = await readCache<GhostMode[]>('ghost-mode');
-      if (!cancel && cached) { setRows(cached); setLoading(false); }
-      try {
-        const list = await listGhostMode();
-        if (!cancel) {
-          setRows(list);
-        }
-        writeCache('ghost-mode', list);
-      } catch (e: any) {
-        // Keep painted cache for offline read; only surface error when nothing shown.
-        if (!cancel && !cached) Alert.alert('Could not load', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
-      }
-    })();
-    return () => { cancel = true; };
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    // Local-first: paint last-known overrides instantly, then refresh.
+    const cached = await readCache<GhostMode[]>('ghost-mode');
+    if (alive.current && cached) { setRows(cached); setLoading(false); }
+    try {
+      const list = await listGhostMode();
+      if (alive.current) { setRows(list); setLoadErr(null); }
+      writeCache('ghost-mode', list);
+    } catch (e) {
+      // Keep painted cache for offline read; only surface error when nothing shown.
+      if (alive.current && !cached) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, []);
+  // On focus, not just on mount: the per-contact editor is opened on top of
+  // this list, and coming back must show what was changed or cleared there.
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
   if (loading) {
     return <View style={[S.screen, S.center]}>
@@ -111,7 +113,15 @@ function ListView() {
         </Text>
       </View>
 
-      {rows.length === 0 ? (
+      {loadErr ? (
+        <LoadError
+          style={{ flex: 1 }}
+          error={loadErr}
+          fallback="Couldn't load your Ghost Mode contacts."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      ) : rows.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No overrides set</Text>
           <Text style={S.emptySub}>
@@ -172,40 +182,48 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
   const [state,   setState]   = useState<GhostMode | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving,  setSaving]  = useState<null | keyof GhostMode>(null);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
+  const savingRef = useRef(false);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      // Local-first: paint this contact's last-known overrides, then refresh.
-      const cached = await readCache<GhostMode>('ghost-mode:' + targetId);
-      if (!cancel && cached) { setState(cached); setLoading(false); }
-      try {
-        const g = await getGhostMode(targetId);
-        if (!cancel) setState(g);
-        writeCache('ghost-mode:' + targetId, g);
-      } catch (e: any) {
-        if (!cancel && !cached) Alert.alert('Could not load', e?.message ?? 'Try again');
-      } finally {
-        if (!cancel) setLoading(false);
-      }
-    })();
-    return () => { cancel = true; };
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const load = useCallback(async () => {
+    // Local-first: paint this contact's last-known overrides, then refresh.
+    const cached = await readCache<GhostMode>('ghost-mode:' + targetId);
+    if (alive.current && cached) { setState(cached); setLoading(false); }
+    try {
+      const g = await getGhostMode(targetId);
+      if (alive.current) { setState(g); setLoadErr(null); }
+      writeCache('ghost-mode:' + targetId, g);
+    } catch (e) {
+      if (alive.current && !cached) setLoadErr(e ?? true);
+    } finally {
+      if (alive.current) { setLoading(false); setRetrying(false); }
+    }
   }, [targetId]);
+  useEffect(() => { load(); }, [load]);
 
   const toggle = useCallback(async (key: keyof Pick<GhostMode, 'hideOnline' | 'hideTyping' | 'hideRead' | 'hideLastSeen'>) => {
-    if (!state || saving) return;
+    // A ref: two taps in the same frame both see the old `saving` state.
+    if (!state || savingRef.current) return;
+    savingRef.current = true;
     const next = { ...state, [key]: !state[key] };
     setState(next);
     setSaving(key);
     try {
       await setGhostMode(targetId, { [key]: next[key] });
+      // Keep the copy painted on the next open in step with what was saved;
+      // offline, that copy is all the screen has to show.
+      writeCache('ghost-mode:' + targetId, next);
     } catch (e: any) {
       setState(state); // rollback
       Alert.alert('Save failed', e?.message ?? 'Try again');
     } finally {
+      savingRef.current = false;
       setSaving(null);
     }
-  }, [state, saving, targetId]);
+  }, [state, targetId]);
 
   const onClearAll = useCallback(() => {
     Alert.alert(
@@ -216,6 +234,7 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
         { text: 'Clear', style: 'destructive', onPress: async () => {
             try {
               await clearGhostMode(targetId);
+              if (state) writeCache('ghost-mode:' + targetId, { ...state, hideOnline: false, hideTyping: false, hideRead: false, hideLastSeen: false });
               router.back();
             } catch (e: any) {
               Alert.alert('Failed', e?.message ?? 'Try again');
@@ -224,10 +243,31 @@ function PerTargetEditor({ targetId, targetName }: { targetId: string; targetNam
         },
       ],
     );
-  }, [targetId, router]);
+  }, [targetId, router, state]);
 
-  if (loading || !state) {
+  if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
+  }
+
+  if (!state) {
+    // The load failed and nothing is cached — say so instead of spinning forever.
+    return (
+      <View style={S.screen}>
+        <View style={S.header}>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back" onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={S.title}>Ghost Mode</Text>
+        </View>
+        <LoadError
+          style={{ flex: 1 }}
+          error={loadErr}
+          fallback="Couldn't load Ghost Mode for this contact."
+          onRetry={() => { setRetrying(true); load(); }}
+          retrying={retrying}
+        />
+      </View>
+    );
   }
 
   const anySet = state.hideOnline || state.hideTyping || state.hideRead || state.hideLastSeen;

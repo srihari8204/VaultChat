@@ -31,6 +31,11 @@ import {
 } from '../lib/lock/lockService';
 import { listCircles, getPlaces } from '../lib/family/store';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { getPosition } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
+import { permissionDenied } from '../lib/permissionDenied';
+import { SCREEN_BOTTOM } from '../constants/layout';
 
 const RADII = [10, 20, 30, 50, 100, 200, 500, 1000];
 const MODES: { key: LockMode; label: string; icon: any }[] = [
@@ -66,6 +71,7 @@ export default function LocationLockScreen() {
   const [accuracy, setAccuracy] = useState<number | null>(null);
   const [myPos, setMyPos] = useState<LatLng | null>(null);
   const [arming, setArming] = useState(false);
+  const [locating, setLocating] = useState(false);
   const [saved, setSaved] = useState<{ name: string; coords: LatLng; radiusM: number }[]>([]);
   const [, tick] = useState(0);
 
@@ -90,9 +96,11 @@ export default function LocationLockScreen() {
       try {
         const p = await Location.requestForegroundPermissionsAsync();
         if (p.status !== 'granted') return;
-        const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
-        setMyPos({ lat: cur.coords.latitude, lng: cur.coords.longitude });
-        setAccuracy(cur.coords.accuracy ?? null);
+        // Only a current fix: the dot on the map reads as "you are here".
+        const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 15_000 });
+        if (!fix || fix.stale) return;
+        setMyPos({ lat: fix.location.coords.latitude, lng: fix.location.coords.longitude });
+        setAccuracy(fix.location.coords.accuracy ?? null);
       } catch {}
     })();
   }, []);
@@ -105,8 +113,21 @@ export default function LocationLockScreen() {
   }, [lock.active]);
 
   const useCurrent = async () => {
+    if (locating) return;
+    setLocating(true);
     try {
-      const cur = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      const perm = await Location.requestForegroundPermissionsAsync();
+      if (perm.status !== 'granted') {
+        permissionDenied('Location is off', 'Allow location access to use your current position.', perm.canAskAgain);
+        return;
+      }
+      // Bounded, and never an old position: that lock would guard the wrong place.
+      const fix = await getPosition({ accuracy: Location.Accuracy.High, timeoutMs: 15_000, maxAgeMs: 60_000 });
+      if (!fix) {
+        Alert.alert('No fix', 'Could not read where you are right now. Check that GPS is enabled and that you have a clear view of the sky, then try again.');
+        return;
+      }
+      const cur = fix.location;
       const c = { lat: cur.coords.latitude, lng: cur.coords.longitude };
       setMyPos(c);
       setAccuracy(cur.coords.accuracy ?? null);
@@ -114,13 +135,18 @@ export default function LocationLockScreen() {
       setPinMode(false);
     } catch {
       Alert.alert('No fix', 'Could not read your position. Check location permission and GPS.');
-    }
+    } finally { setLocating(false); }
   };
 
   const search = async () => {
     const q = query.trim();
     if (!q) return;
-    const m = q.match(/(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)/);
+    // The whole entry, not any address that happens to contain "12, 4".
+    const m = q.match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+    if (m && (Math.abs(+m[1]) > 90 || Math.abs(+m[2]) > 180)) {
+      Alert.alert('Not a valid position', 'Latitude is between -90 and 90, longitude between -180 and 180.');
+      return;
+    }
     if (m) { setPoint({ name: q, coords: { lat: +m[1], lng: +m[2] } }); setPinMode(false); return; }
     setSearching(true);
     try {
@@ -136,7 +162,7 @@ export default function LocationLockScreen() {
   };
 
   const arm = async () => {
-    if (!point) return;
+    if (!point || arming) return;
     setArming(true);
     try {
       const r = await armLock(point.coords, clampRadius(radius));
@@ -146,7 +172,7 @@ export default function LocationLockScreen() {
         Alert.alert(
           'Background protection off',
           'The lock works while the app is open. Allow location "all the time" to keep protecting after the app is closed.',
-          [{ text: 'Not now' }, { text: 'Allow', onPress: () => { enableKillSafe(); } }],
+          [{ text: 'Not now' }, { text: 'Allow', onPress: () => { upgradeKillSafe(); } }],
         );
       } else if (Platform.OS === 'android') {
         // OEM battery killers are the #1 cause of silently dropped geofences
@@ -161,7 +187,15 @@ export default function LocationLockScreen() {
           }
         } catch {}
       }
+    } catch (e) {
+      Alert.alert('Could not lock', friendlyError(e, 'The lock could not be started. Check that GPS is enabled and try again.'));
     } finally { setArming(false); }
+  };
+
+  /** Ask for "all the time" location, and say so if the lock stays foreground-only. */
+  const upgradeKillSafe = async () => {
+    if (await enableKillSafe().catch(() => false)) return;
+    permissionDenied('Background protection is still off', 'The lock only works while the app is open. To keep it working after the app is closed, set location access to "Allow all the time".');
   };
 
   const unlock = () => {
@@ -171,7 +205,12 @@ export default function LocationLockScreen() {
     ]);
   };
 
-  const navBack = (costing: Costing) => { navigateBackToLock(costing).catch(() => {}); router.push('/navigate'); };
+  // The locked point goes along as the destination, so if the route could not
+  // be started the Navigate screen still knows where "back" is.
+  const navBack = (costing: Costing) => {
+    navigateBackToLock(costing).catch((e) => Alert.alert('Could not start navigation', friendlyError(e, "Couldn't plan the way back. Check your connection, then tap Start navigation.")));
+    if (lock.center) router.push({ pathname: '/navigate', params: { lat: String(lock.center.lat), lng: String(lock.center.lng), name: 'Locked location' } });
+  };
 
   const accWarn = accuracy != null && radius < 2 * accuracy;
   const previewLock = useMemo(
@@ -194,7 +233,7 @@ export default function LocationLockScreen() {
       <View style={st.screen}>
         <AuroraBackground />
         <Stack.Screen options={{
-        headerShown: true, /* the root Stack sets headerShown:false app-wide, so the options below were inert and this screen had no back control at all */  title: 'Location Locked', headerTitleAlign: 'center' }} />
+        headerShown: true, /* the root Stack sets headerShown:false app-wide, so the options below were inert and this screen had no back control at all */  headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Location Locked', headerTitleAlign: 'center' }} />
 
         {(alarming || lock.alarmPhase === 'grace') && (
           <TouchableOpacity
@@ -226,7 +265,7 @@ export default function LocationLockScreen() {
         )}
 
         <NavMap
-          data={{ shape: [], pos: myPos, dest: null, heading: lock.heading }}
+          data={{ shape: [], pos: lock.pos ?? myPos, dest: null, heading: lock.heading }}
           follow={false}
           lock={{ center: lock.center, radius: lock.radius, color: zc }}
           accuracyM={lock.accuracy}
@@ -237,7 +276,7 @@ export default function LocationLockScreen() {
           style={{ flex: 1 }}
         />
 
-        <View style={[st.card, { backgroundColor: colors.glass, borderColor: zc }]}>
+        <View style={[st.card, { backgroundColor: colors.glass, borderColor: zc, paddingBottom: 22 + SCREEN_BOTTOM }]}>
           <View style={st.row}>
             <View style={[st.stateDot, { backgroundColor: zc }]} />
             <Text style={[st.stateTxt, { color: zc }]}>{STATE_LABEL[lock.state ?? 'safe']}</Text>
@@ -260,7 +299,7 @@ export default function LocationLockScreen() {
           </Text>
 
           {!lock.killSafe && (
-            <TouchableOpacity onPress={() => enableKillSafe()} style={[st.bgBanner, { borderColor: colors.glassStroke }]}>
+            <TouchableOpacity onPress={upgradeKillSafe} style={[st.bgBanner, { borderColor: colors.glassStroke }]}>
               <Ionicons name="shield-half" size={15} color={colors.primary} />
               <Text style={{ color: colors.text, fontSize: 12.5, flex: 1 }}>
                 Enable background protection (location “all the time”)
@@ -305,15 +344,15 @@ export default function LocationLockScreen() {
 
   // ═══ SETUP ═══
   return (
-    <View style={st.screen}>
+    <KeyboardSafe style={st.screen}>
       <AuroraBackground />
-      <Stack.Screen options={{ title: 'Location Lock', headerTitleAlign: 'center' }} />
+      <Stack.Screen options={{ headerShown: true, headerStyle: { backgroundColor: colors.bg }, headerTintColor: colors.text, headerShadowVisible: false, title: 'Location Lock', headerTitleAlign: 'center' }} />
       <ScrollView contentContainerStyle={st.setup} keyboardShouldPersistTaps="handled">
         <Text style={[st.h, { color: colors.text }]}>Lock point</Text>
         <View style={[st.row, { gap: 8 }]}>
-          <TouchableOpacity onPress={useCurrent} style={[st.srcBtn, { borderColor: colors.glassStroke }]}>
-            <Ionicons name="locate" size={16} color={colors.primary} />
-            <Text style={{ color: colors.text, fontSize: 13 }}>Current location</Text>
+          <TouchableOpacity onPress={useCurrent} disabled={locating} style={[st.srcBtn, { borderColor: colors.glassStroke }]}>
+            {locating ? <ActivityIndicator size="small" color={colors.primary} /> : <Ionicons name="locate" size={16} color={colors.primary} />}
+            <Text style={{ color: colors.text, fontSize: 13 }}>{locating ? 'Locating…' : 'Current location'}</Text>
           </TouchableOpacity>
           <TouchableOpacity onPress={() => setPinMode((v) => !v)}
             style={[st.srcBtn, { borderColor: pinMode ? colors.primary : colors.border, backgroundColor: pinMode ? colors.primary + '14' : 'transparent' }]}>
@@ -450,7 +489,7 @@ export default function LocationLockScreen() {
           <Text style={{ color: colors.primary, fontWeight: '600', fontSize: 13.5 }}>History & statistics</Text>
         </TouchableOpacity>
       </ScrollView>
-    </View>
+    </KeyboardSafe>
   );
 }
 

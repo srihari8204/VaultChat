@@ -14,7 +14,7 @@
 import { useAuthHeader } from '../hooks/useAuthHeader';
 import { HEADER_TOP } from '../constants/layout';
 import * as ImagePicker from 'expo-image-picker';
-import { useLocalSearchParams, useRouter } from 'expo-router';
+import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { useCallback, useEffect, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
@@ -52,6 +52,10 @@ import { unionWithLocalHistory } from '../lib/messageHistory';
 import SharedMediaThumb from '../components/chat/SharedMediaThumb';
 import { AuroraBackground } from '../components/ui';
 import { permissionDenied } from '../lib/permissionDenied';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
+import { getCachedChat } from '../lib/localDb';
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { LoadError } from '../components/ui/LoadError';
 
 function useS() {
   const { colors } = useTheme();
@@ -74,6 +78,9 @@ export default function GroupInfoScreen() {
   const authHeader = useAuthHeader();
 
   const [loading,   setLoading]   = useState(true);
+  const [loadErr,   setLoadErr]   = useState<unknown>(null);   // set only when there is nothing (not even cache) to show
+  const [staleErr,  setStaleErr]  = useState<unknown>(null);   // the refresh failed; what is shown is the saved copy
+  const [refreshing, setRefreshing] = useState(false);
   const [renaming,  setRenaming]  = useState(false);
   const [nameDraft, setNameDraft] = useState('');
   const [photoBusy, setPhotoBusy] = useState(false);
@@ -113,22 +120,33 @@ export default function GroupInfoScreen() {
         setLoading(true);
       }
 
-      const [c, me] = await Promise.all([
-        getChat(chatId), getCurrentUserAsync(),
-      ]);
+      // Who "me" is does not need the network. Without it a saved copy showed no
+      // admin controls and "Leave group" did nothing.
+      getCurrentUserAsync().then(me => { if (me?.id) setMeId(me.id); }).catch(() => {});
+
+      const c = await getChat(chatId);
       setChat(c);
-      setMeId(me?.id ?? null);
       setNameDraft(c.name ?? '');
+      setLoadErr(null);
+      setStaleErr(null);
       if (chatId) writeCache<ChatDetail>(cacheKey, c);
     } catch (e: any) {
-      // Keep painted cache on error; only surface failure when nothing is shown.
-      if (!painted) Alert.alert('Could not load group', e?.message ?? 'Try again');
+      // Keep the painted copy on error, but say that it is not current.
+      if (painted) setStaleErr(e ?? true);
+      else setLoadErr(e ?? true);
     } finally {
       if (!painted) setLoading(false);
     }
   }, [chatId]);
 
-  useEffect(() => { load(); }, [load]);
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try { await load(); } finally { setRefreshing(false); }
+  }, [load]);
+
+  // On focus, not only on mount: coming back from Group settings (rename, roles,
+  // removed members) used to show the details from before the change.
+  useFocusEffect(useCallback(() => { load(); }, [load]));
 
   // Shared-media strip. Unioned with the device's own history because
   // delete-on-delivery nulls a delivered body server-side, so the server list
@@ -138,10 +156,18 @@ export default function GroupInfoScreen() {
     if (!chatId) return;
     let active = true;
     (async () => {
+      // This screen opens from the chat list and from a contact's shared groups
+      // too, without the chat's lock. No cached row = possibly a hidden chat.
+      if (await chatNeedsUnlock(chatId).catch(() => true)) return;
+      if (!(await getCachedChat(chatId).catch(() => null))) return;
       const server = await getMessages(chatId, { limit: 200 }).catch(() => [] as Message[]);
       const all = await unionWithLocalHistory(chatId, server, 400).catch(() => [] as Message[]);
       if (active) {
-        setMedia(all.filter(m => !m.deletedAt && (m.type === 'image' || m.type === 'video')).slice(0, 9));
+        // Never view-once media (only the chat bubble's protected viewer may open
+        // it), nor a disappearing one whose time is up.
+        setMedia(all.filter(m => !m.deletedAt && !m.meta?.viewOnce
+          && !(m.expiresAt && Date.parse(m.expiresAt) <= Date.now())
+          && (m.type === 'image' || m.type === 'video')).slice(0, 9));
       }
     })();
     return () => { active = false; };
@@ -288,8 +314,23 @@ export default function GroupInfoScreen() {
     );
   }
 
-  if (loading || !chat) {
+  if (loading) {
     return <View style={[S.screen, S.center]}><ActivityIndicator color={colors.primary} size="large" /></View>;
+  }
+  if (!chat) {
+    // The load failed and nothing is cached — say so instead of spinning forever.
+    return (
+      <View style={S.screen}>
+        <AuroraBackground />
+        <View style={S.header}>
+          <TouchableOpacity accessibilityLabel="Go back" onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
+            <Ionicons name="arrow-back" size={24} color={colors.text} />
+          </TouchableOpacity>
+          <Text style={S.titleBar}>Group info</Text>
+        </View>
+        <LoadError style={{ flex: 1 }} error={loadErr} fallback="Couldn't load this group." onRetry={load} />
+      </View>
+    );
   }
 
   const activeMembers = chat.members.filter(m => !m.leftAt);
@@ -299,13 +340,18 @@ export default function GroupInfoScreen() {
     : activeMembers;
 
   return (
-    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 }}>
+    <KeyboardSafe keyboardOnly>
+    <ScrollView style={S.screen} contentContainerStyle={{ paddingBottom: 64 }} keyboardShouldPersistTaps="handled">
       <View style={S.header}>
         <TouchableOpacity accessibilityLabel="Go back" onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
           <Ionicons name="arrow-back" size={24} color={colors.text} />
         </TouchableOpacity>
         <Text style={S.titleBar}>Group info</Text>
       </View>
+
+      {staleErr != null && (
+        <LoadError compact error={staleErr} fallback="Couldn't refresh this group. Showing the last saved details." onRetry={refresh} retrying={refreshing} />
+      )}
 
       <View style={S.heroWrap}>
         <TouchableOpacity onPress={onChangePhoto} disabled={!isAdmin || photoBusy} activeOpacity={0.85}>
@@ -519,6 +565,7 @@ export default function GroupInfoScreen() {
         <Text style={S.leaveTxt}>Leave group</Text>
       </TouchableOpacity>
     </ScrollView>
+    </KeyboardSafe>
   );
 }
 

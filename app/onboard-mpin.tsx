@@ -12,6 +12,7 @@ import { useMemo, useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Animated, BackHandler, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { MpinInput } from '../components/auth/MpinInput';
 import { initProfile, onboarding, saveSecurityQuestions, setMpinRemote, onboardingError } from '../lib/onboarding';
+import { resetTo } from '../lib/authNav';
 import { AuthSky, BrandMark, KeyboardSafe, StepRail } from '../components/ui';
 import { type AuthPalette } from '../constants/authTheme';
 import { useAuthTheme } from '../lib/useAuthTheme';
@@ -20,7 +21,7 @@ function isWeak(m: string, dobYear?: string): boolean {
   if (!/^\d{6}$/.test(m)) return true;
   if (/^(\d)\1{5}$/.test(m)) return true;
   if ('0123456789'.includes(m) || '9876543210'.includes(m)) return true;
-  if (['123456', '654321', '000000', '121212', '112233'].includes(m)) return true;
+  if (['123456', '654321', '000000', '121212', '112233', '123123', '098765'].includes(m)) return true;
   if (dobYear && m.includes(dobYear)) return true;          // year-of-birth pattern
   return false;
 }
@@ -102,6 +103,13 @@ export default function OnboardMpin() {
     } catch (e: any) {
       setBusy(false);
       setPhase('set'); setFirst(''); setConfirm('');
+      if (e?.status === 401) {
+        // The proof that this number is theirs lasts 15 minutes, and every retry
+        // with the old one was refused again. What they typed is still kept.
+        Alert.alert('Could not finish setup', 'This took a little too long. Verify your mobile number again to continue.',
+          [{ text: 'OK', onPress: () => resetTo('/onboard') }], { cancelable: false });
+        return;
+      }
       Alert.alert('Could not finish setup', onboardingError(e, 'Please try again'));
     }
   };

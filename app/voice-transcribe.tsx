@@ -1,7 +1,9 @@
-// app/voice-transcribe.tsx — Voice → Text (real on-device dictation).
+// app/voice-transcribe.tsx — Voice → Text (live dictation).
 //
-// Uses @react-native-voice/voice for real on-device speech recognition (the OS
-// recognizer — Android SpeechRecognizer / iOS Speech). Speak and get live text
+// Uses @react-native-voice/voice, i.e. the OS recognizer (Android
+// SpeechRecognizer / iOS Speech). That recognizer may send the audio to Google
+// or Apple (nothing here forces offline recognition), so the screen must not
+// call it "on-device". Speak and get live text
 // you can edit and send to the chat. Requires a dev/native build (not Expo Go)
 // — the native module is autolinked on prebuild.
 //
@@ -19,6 +21,8 @@ import Voice, { type SpeechResultsEvent, type SpeechErrorEvent } from '@react-na
 import { useTheme } from '../lib/theme';
 import { sendMessage } from '../lib/chatService';
 import { AuroraBackground } from '../components/ui';
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
+import { friendlyError } from '../lib/friendlyError';
 
 function useS() {
   const { colors } = useTheme();
@@ -35,6 +39,7 @@ export default function VoiceTranscribeScreen() {
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
   const baseRef = useRef('');
+  const sendingRef = useRef(false);
 
   useEffect(() => {
     Voice.onSpeechStart = () => setListening(true);
@@ -47,8 +52,8 @@ export default function VoiceTranscribeScreen() {
     Voice.onSpeechPartialResults = (e: SpeechResultsEvent) => setPartial(e.value?.[0] ?? '');
     Voice.onSpeechError = (e: SpeechErrorEvent) => {
       setListening(false);
-      const msg = e.error?.message || 'Speech recognition error';
-      if (!/No speech|1110|recognizer is busy/i.test(msg)) Alert.alert('Voice', msg);
+      const raw = e.error?.message || '';
+      if (!/No speech|1110|recognizer is busy/i.test(raw)) Alert.alert('Voice', friendlyError(e.error, 'Speech recognition error'));
     };
     return () => { Voice.destroy().then(() => Voice.removeAllListeners()).catch(() => {}); };
   }, []);
@@ -59,7 +64,7 @@ export default function VoiceTranscribeScreen() {
       setPartial('');
       await Voice.start('en-US');
     } catch (e: any) {
-      Alert.alert('Cannot start', e?.message ?? 'Speech recognition unavailable on this device/build.');
+      Alert.alert('Cannot start', friendlyError(e, 'Speech recognition is unavailable on this device.'));
     }
   }, [text]);
 
@@ -71,19 +76,22 @@ export default function VoiceTranscribeScreen() {
   const send = async () => {
     const body = text.trim();
     if (!body || !chatId) { if (!chatId) Alert.alert('No chat', 'Open from a chat to send.'); return; }
+    if (sendingRef.current) return;   // a second tap before the re-render sent it twice
+    sendingRef.current = true;
     setSending(true);
     try {
       await sendMessage(chatId, body, 'text');
       router.back();
     } catch (e: any) {
-      Alert.alert('Error', e?.message ?? 'Could not send');
+      Alert.alert('Error', friendlyError(e, 'Could not send'));
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
 
   return (
-    <View style={s.container}>
+    <KeyboardSafe style={s.container}>
       <AuroraBackground />
       <Stack.Screen options={{ headerShown: false }} />
       <View style={s.header}>
@@ -97,7 +105,7 @@ export default function VoiceTranscribeScreen() {
       <View style={s.body}>
         <View style={s.infoCard}>
           <Text style={{ fontSize: 22 }}>🎙️</Text>
-          <Text style={s.infoTxt}>Tap the mic and speak. Words are transcribed on-device; edit and send to the chat.</Text>
+          <Text style={s.infoTxt}>Tap the mic and speak. Your phone&apos;s speech service turns it into text and may send the audio to Apple or Google. Edit it, then send it to the chat.</Text>
         </View>
 
         <ScrollView style={s.textArea} contentContainerStyle={{ padding: 14 }}>
@@ -132,7 +140,7 @@ export default function VoiceTranscribeScreen() {
           </TouchableOpacity>
         </View>
       </View>
-    </View>
+    </KeyboardSafe>
   );
 }
 

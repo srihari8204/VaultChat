@@ -23,7 +23,7 @@
 // refresh — correct for server-authoritative lists (communities, contacts),
 // wrong for anything retention touches.
 
-import { getCachedMessages } from './localDb';
+import { getCachedMessages, looksLikeEnvelope } from './localDb';
 import type { Message } from './chatService';
 
 /**
@@ -33,6 +33,10 @@ import type { Message } from './chatService';
  * has been reclaimed (content NULL) and ours has not. Without that carve-out
  * the union would faithfully overwrite the only surviving copy of a message
  * with the tombstone the server kept.
+ *
+ * The same goes for a body the server only holds as ciphertext: ours is the text,
+ * and our meta has the encrypted half (file name, thumbnail) the server never
+ * sees. The one exception is a message edited since we stored it.
  *
  * `localLimit` bounds the local read; pass something generous for exports and
  * something modest for a preview strip.
@@ -49,7 +53,12 @@ export async function unionWithLocalHistory(
   for (const m of local) byId.set(m.id, m);
   for (const m of serverMsgs) {
     const mine = byId.get(m.id);
-    byId.set(m.id, (mine && mine.content && !m.content && !m.deletedAt) ? mine : m);
+    if (mine && mine.content && !m.content && !m.deletedAt) continue;   // reclaimed → ours stays
+    const readable = mine && mine.content && !m.deletedAt && looksLikeEnvelope(m.content)
+      && !looksLikeEnvelope(mine.content) && (mine.editedAt ?? null) === (m.editedAt ?? null);
+    byId.set(m.id, readable
+      ? { ...m, content: mine.content, meta: { ...(mine.meta ?? {}), ...(m.meta ?? {}) } }
+      : m);
   }
   // Newest first — the order every list surface in the app renders in.
   return [...byId.values()].sort((a, b) => b.id - a.id);

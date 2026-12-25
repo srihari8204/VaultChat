@@ -30,6 +30,7 @@ import { deleteAccount } from '../lib/chatService';
 import { unregisterPushToken } from '../lib/push';
 import { disconnect as disconnectSocket } from '../lib/socket';
 import { resetTo } from '../lib/authNav';
+import { eraseDeviceOnlyData } from '../lib/accountData';
 import { logoutUser } from './(constants)/authService';
 import { AuroraBackground, KeyboardSafe } from '../components/ui';
 
@@ -40,7 +41,7 @@ const CONSEQUENCES = [
   'Erase your profile, PIN and recovery answers',
   'Remove you from all of your groups',
   'Delete your encryption keys and server backup',
-  'Erase chats and media on this phone',
+  'Erase chats, media, notes and vault files on this phone',
 ];
 
 const REASONS = [
@@ -98,7 +99,10 @@ export default function DeleteAccountScreen() {
       // an account that no longer exists.
       try { await unregisterPushToken(); } catch {}
       try { disconnectSocket(); } catch {}
-      await logoutUser();          // wipes local chats, media and backups
+      try { await logoutUser(); } catch {}   // wipes local chats, media and backups
+      // And what an ordinary sign-out keeps for its owner: nobody can sign in to
+      // this account again to get the notes and vault files back.
+      await eraseDeviceOnlyData();
       // resetTo, not replace: Settings (and everything else the user walked
       // through to get here) must not survive the deletion — replace swaps only
       // the top entry, so BACK led straight back into an account that is gone.
@@ -113,7 +117,7 @@ export default function DeleteAccountScreen() {
     if (!armed || busy) return;
     Alert.alert(
       'Delete account?',
-      'This cannot be undone. Your account is erased now, and every device signed into it is signed out for good.',
+      'This cannot be undone. Your account is erased now, with the notes and vault files on this phone, and every device signed into it is signed out for good.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Delete', style: 'destructive', onPress: run },

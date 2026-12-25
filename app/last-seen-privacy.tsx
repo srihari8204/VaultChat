@@ -1,12 +1,13 @@
 // app/last-seen-privacy.tsx — Last Seen & Privacy.
 //
 // Wired to the REAL backend settings (/user/settings) that the server actually
-// enforces: discoverable, last-seen visibility, read receipts, profile-photo
-// visibility. Each toggle saves immediately and takes effect server-side. The
-// earlier version stored richer-looking 3-way "everyone/contacts/nobody" radios
-// in AsyncStorage that nothing read or enforced — those are gone.
+// enforces: discoverable, last-seen visibility, read receipts. Each toggle
+// saves immediately and takes effect server-side. The earlier version stored
+// richer-looking 3-way "everyone/contacts/nobody" radios in AsyncStorage that
+// nothing read or enforced — those are gone. So is "Profile Photo": the server
+// stores profilePhotoVisible but nothing reads it when photos are served.
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { View, TouchableOpacity, StyleSheet, ScrollView, Alert, Switch, ActivityIndicator } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
@@ -15,6 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { getSettings, updateSettings, type UserSettings } from '../lib/chatService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
 import { HEADER_TOP } from '../constants/layout';
+import { LoadError } from '../components/ui/LoadError';
 
 // Was: StatusBar.currentHeight on Android, a hardcoded 44 elsewhere, read
 // ONCE at module scope. currentHeight ignores display cutouts, the 44 is a
@@ -28,9 +30,10 @@ function useS() {
 }
 
 const ROWS: { key: keyof UserSettings; icon: any; title: string; info: string }[] = [
-  { key: 'lastSeenVisible',     icon: 'time-outline',           title: 'Last Seen & Online', info: 'Let others see when you were last active and whether you are online.' },
+  // Only the last-seen time is hidden by this one; "online" is still shown
+  // while the app is open (per-contact Ghost Mode is what hides that).
+  { key: 'lastSeenVisible',     icon: 'time-outline',           title: 'Last Seen',          info: 'Let others see when you were last active. While you are using the app you still show as online; to hide that from someone, use Ghost Mode.' },
   { key: 'readReceipts',        icon: 'checkmark-done-outline', title: 'Read Receipts',      info: 'Send read receipts. If off, you also stop seeing others’ read receipts.' },
-  { key: 'profilePhotoVisible', icon: 'person-circle-outline',  title: 'Profile Photo',      info: 'Allow other people to see your profile photo.' },
   { key: 'discoverable',        icon: 'search-outline',         title: 'Discoverable',       info: 'Allow people to find you by your phone number, or by email if you added one.' },
 ];
 
@@ -41,15 +44,17 @@ export default function LastSeenPrivacyScreen() {
   const [settings, setSettings] = useState<UserSettings | null>(null);
   const [busy, setBusy] = useState<keyof UserSettings | null>(null);
 
-  useEffect(() => {
-    (async () => {
-      try { setSettings(await getSettings()); }
-      catch { Alert.alert('Could not load', 'Failed to load privacy settings.'); }
-    })();
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+
+  const load = useCallback(async () => {
+    setLoadErr(null);
+    try { setSettings(await getSettings()); }
+    catch (e) { setLoadErr(e ?? true); }
   }, []);
+  useEffect(() => { load(); }, [load]);
 
   const toggle = async (key: keyof UserSettings, value: boolean) => {
-    if (!settings) return;
+    if (!settings || busy) return;
     const prev = settings;
     setSettings({ ...settings, [key]: value });   // optimistic
     setBusy(key);
@@ -78,7 +83,9 @@ export default function LastSeenPrivacyScreen() {
         </View>
       </View>
 
-      {!settings ? (
+      {!settings && loadErr ? (
+        <LoadError style={{ flex: 1 }} error={loadErr} fallback="Couldn't load your privacy settings." onRetry={load} />
+      ) : !settings ? (
         <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
           <ActivityIndicator color={colors.primary} size="large" />
         </View>
@@ -102,7 +109,7 @@ export default function LastSeenPrivacyScreen() {
                 <Switch
                   value={!!settings[row.key]}
                   onValueChange={(v) => toggle(row.key, v)}
-                  disabled={busy === row.key}
+                  disabled={busy !== null}
                   trackColor={{ false: colors.border, true: colors.primary }}
                   thumbColor={colors.card}
                 />

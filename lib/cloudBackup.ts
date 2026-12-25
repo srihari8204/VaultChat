@@ -59,6 +59,9 @@ import { exportAll, importAll } from './localDb';
 // lib no longer reaches up into app (2026-09-17).
 import { api, getCachedUser } from './api';
 import { BACKUP_ROOT, ensureDir } from './storageRoots';
+import {
+  foreignBackupSince, linkBackup, HOLD_MS, BACKUP_LINKED_KEY, BACKUP_FOREIGN_SINCE_KEY,
+} from './backupHold';
 import { e2eeGetCached, e2eeCachePlaintext } from '../services/crypto/e2eeSession.rn';
 import { buildBackup as buildFinanceBackup, restoreBackup as restoreFinanceBackup } from '../db/financeBackup';
 
@@ -91,6 +94,26 @@ export interface BackupMeta {
    */
   unavailable?: true;
 }
+
+// AsyncStorage keys that describe THIS INSTALL rather than the user. They are
+// left out of a backup AND ignored when one is restored (bundles written before
+// a key was listed here still carry it). Restoring them onto another device
+// makes it lie about its own state — e.g. carrying the media-migration flag
+// across would convince a device that still has a legacy external tree that it
+// had already been drained, stranding those files outside the sandbox
+// permanently.
+// The send queues are here too: they are read straight from storage, so a
+// restore replaced whatever was waiting to go out with the queue as it stood
+// when the backup was made — dropping unsent messages and sending old ones again.
+const DEVICE_LOCAL_KEYS = new Set([
+  'vc_media_migrated_v1', 'vc_restore_prompted', VISION_COMFORT_STORAGE_KEY,
+  'vc_netstate_v1', 'vc_call_reliability_done',
+  'vc_msg_queue_v1', 'vc_media_outbox_v1', 'vc_mp_sessions_v1', 'vc_vaultbeam_sends',
+  BACKUP_LINKED_KEY, BACKUP_FOREIGN_SINCE_KEY,
+]);
+
+// Encrypted Notes and the wrapped key that opens them (lib/notesVault).
+const NOTES_KEYS = ['vc_encrypted_notes', 'vc_notes_keywrap_v1'];
 
 // Account-managed backup key: fetched once from the server (which generates and
 // stores it), cached on-device. No user passphrase needed — and, as set out
@@ -149,6 +172,9 @@ export async function enableE2EEBackup(
     const problem = passwordProblem(userSecret);
     if (problem) throw new Error(problem);
   }
+  if (await hasUnrestoredBackup()) {
+    throw new Error('Your account already has a backup that is not on this phone, and turning this on would replace it. In Chat backup, restore it or tap BACK UP first.');
+  }
   const secret = backupSecret(header, userSecret);
   await SecureStore.setItemAsync(E2EE_SECRET_STORE, secret);
   await SecureStore.setItemAsync(E2EE_HEADER_STORE, JSON.stringify(header));
@@ -167,9 +193,20 @@ export async function enableE2EEBackup(
 
 /** Revert to the account-managed key and re-upload so the server copy matches. */
 export async function disableE2EEBackup(): Promise<void> {
+  const was = await storedE2EE();
   await SecureStore.deleteItemAsync(E2EE_SECRET_STORE).catch(() => {});
   await SecureStore.deleteItemAsync(E2EE_HEADER_STORE).catch(() => {});
-  await uploadCloudBackup();
+  try {
+    await uploadCloudBackup();
+  } catch (e) {
+    // The copy in the account is still the encrypted one, and still needs the
+    // password or key. Do not show "Off" while that is so.
+    if (was) {
+      await SecureStore.setItemAsync(E2EE_SECRET_STORE, was.secret).catch(() => {});
+      await SecureStore.setItemAsync(E2EE_HEADER_STORE, JSON.stringify(was.header)).catch(() => {});
+    }
+    throw e;
+  }
 }
 
 /** Thrown by a restore that needs a secret this device does not hold. */
@@ -214,12 +251,7 @@ export async function getBackupKey(): Promise<string> {
 
 /** Gather everything + encrypt under the CURRENT key. Returns the opaque blob. */
 async function buildEncryptedBackup(): Promise<{ blob: string; messageCount: number; sizeBytes: number }> {
-  // 1. AsyncStorage prefs, minus keys that describe THIS INSTALL rather than the
-  //    user. Restoring those onto another device makes it lie about its own
-  //    state — e.g. carrying the media-migration flag across would convince a
-  //    device that still has a legacy external tree that it had already been
-  //    drained, stranding those files outside the sandbox permanently.
-  const DEVICE_LOCAL_KEYS = new Set(['vc_media_migrated_v1', 'vc_restore_prompted', VISION_COMFORT_STORAGE_KEY]);
+  // 1. AsyncStorage prefs, minus DEVICE_LOCAL_KEYS.
   // ── Key material must not ride along in the blanket sweep ──────────────
   //
   // The exclusion documented above removed the e2eeKeys FIELD, and the identity
@@ -303,8 +335,12 @@ async function applyEncryptedBackup(secret: string, blob: string): Promise<numbe
     // active attack surface: a bundle that pre-acknowledges a key change
     // silences the "safety number changed" warning for that peer, so a MITM
     // lands with the user never told.
+    // Notes already on this phone stay: the bundle's copy is older, and may be
+    // sealed with a key this phone no longer has. Notes have their own restore.
+    const haveNotes = !!(await AsyncStorage.getItem(NOTES_KEYS[0]));
     const entries = Object.entries(data.asyncStorage)
-      .filter(([k, v]) => v != null && k !== VISION_COMFORT_STORAGE_KEY && !isSecretBackupKey(k)) as [string, string][];
+      .filter(([k, v]) => v != null && !DEVICE_LOCAL_KEYS.has(k) && !isSecretBackupKey(k)
+        && !(haveNotes && NOTES_KEYS.includes(k))) as [string, string][];
     if (entries.length) await AsyncStorage.multiSet(entries);
   }
   const n = await importAll({ messages: data.messages, chats: data.chats });
@@ -386,7 +422,33 @@ export async function cloudBackupMeta(): Promise<BackupMeta> {
   catch { return { exists: false, unavailable: true }; }
 }
 
-export async function uploadCloudBackup(): Promise<{ messageCount: number; sizeBytes: number }> {
+/**
+ * Does the account hold a backup that this install neither wrote nor restored?
+ * Uploading would replace it for good. See lib/backupHold.
+ */
+export async function hasUnrestoredBackup(): Promise<boolean> {
+  return (await foreignBackupSince(AsyncStorage, savedCopies)) > 0;
+}
+
+/** Older versions wrote Google Drive but not the account, so look at both. */
+async function savedCopies(): Promise<{ exists: boolean; unavailable?: true }> {
+  const account = await cloudBackupMeta();
+  return account.exists || account.unavailable ? account : driveBackupMeta();
+}
+
+/**
+ * `auto`: nobody asked for this run, so it must not replace a backup the user
+ * may still want to restore. Throws `code: 'BACKUP_HELD'` instead.
+ */
+export async function uploadCloudBackup(opts: { auto?: boolean } = {}): Promise<{ messageCount: number; sizeBytes: number }> {
+  if (opts.auto) {
+    const since = await foreignBackupSince(AsyncStorage, savedCopies);
+    if (since > 0 && Date.now() - since < HOLD_MS) {
+      const held: any = new Error('The account already has a backup that has not been restored here.');
+      held.code = 'BACKUP_HELD';
+      throw held;
+    }
+  }
   const { blob, messageCount, sizeBytes } = await buildEncryptedBackup();
   // Prefer direct-to-object-storage (presigned PUT) so the blob never passes
   // through the API/DB — no size cap, no server memory spike. Inline fallback
@@ -395,29 +457,47 @@ export async function uploadCloudBackup(): Promise<{ messageCount: number; sizeB
     '/user/backup/presign', { method: 'POST', json: { sizeBytes, messageCount } },
   );
   if (presign.mode === 'object' && presign.uploadUrl && presign.key) {
-    const put = await fetch(presign.uploadUrl, {
+    await fetchWithin(TRANSFER_TIMEOUT_MS, presign.uploadUrl, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/octet-stream' },
       body: blob,
-    });
-    if (!put.ok) throw new Error(`backup upload failed (${put.status})`);
+    }, async (put) => { if (!put.ok) throw new Error(`backup upload failed (${put.status})`); });
     await api('/user/backup/commit', { method: 'POST', json: { key: presign.key, sizeBytes, messageCount } });
   } else {
-    await api('/user/backup', { method: 'PUT', json: { blob, sizeBytes, messageCount } });
+    await withinTransferTime((signal) => api('/user/backup', { method: 'PUT', json: { blob, sizeBytes, messageCount }, signal }));
   }
+  await linkBackup(AsyncStorage).catch(() => {});
   return { messageCount, sizeBytes };
 }
 
+/** api() gives up after 30 s, which a whole backup in one request can exceed. */
+async function withinTransferTime<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), TRANSFER_TIMEOUT_MS);
+  try { return await run(ctl.signal); } finally { clearTimeout(timer); }
+}
+
 export async function restoreCloudBackup(userSecret?: string): Promise<number> {
-  const r = await api<{ mode?: string; downloadUrl?: string; blob?: string }>('/user/backup');
+  let r: { mode?: string; downloadUrl?: string; blob?: string } | undefined;
+  try {
+    r = await withinTransferTime((signal) => api('/user/backup', { signal }));
+  } catch (e: any) {
+    // 404 is the server saying the account has none. Callers tell that apart
+    // from a restore that failed by this exact message.
+    if (e?.status === 404) throw new Error('No backup found');
+    throw e;
+  }
   let blob = r?.blob;
   if (r?.mode === 'object' && r.downloadUrl) {
-    const resp = await fetch(r.downloadUrl);
-    if (!resp.ok) throw new Error(`backup download failed (${resp.status})`);
-    blob = await resp.text();
+    blob = await fetchWithin(TRANSFER_TIMEOUT_MS, r.downloadUrl, {}, async (resp) => {
+      if (!resp.ok) throw new Error(`backup download failed (${resp.status})`);
+      return resp.text();
+    });
   }
   if (!blob) throw new Error('No backup found');
-  return applyEncryptedBackup(await readSecret(blob, userSecret), blob);
+  const n = await applyEncryptedBackup(await readSecret(blob, userSecret), blob);
+  await linkBackup(AsyncStorage).catch(() => {});
+  return n;
 }
 
 export async function deleteCloudBackup(): Promise<void> {
@@ -425,7 +505,7 @@ export async function deleteCloudBackup(): Promise<void> {
 }
 
 // ── Google Drive (the user's own Drive — WhatsApp model) ─────────────────
-import { driveUpload, driveDownload } from './googleDrive';
+import { driveUpload, driveDownload, driveBackupMeta, fetchWithin, TRANSFER_TIMEOUT_MS } from './googleDrive';
 
 export async function backupToGoogleDrive(interactive = true): Promise<{ messageCount: number; sizeBytes: number }> {
   const { blob, messageCount, sizeBytes } = await buildEncryptedBackup();

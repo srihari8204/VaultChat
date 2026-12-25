@@ -25,8 +25,10 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -144,11 +146,12 @@ func sbOrderStockLines(ctx context.Context, tx pgx.Tx, orderID string) ([]struct
 	Qty100                int64
 }, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT i.product_id::text, MIN(p.name), MIN(i.unit), `+sbCents("SUM(i.qty)")+`
+		SELECT i.product_id::text, MIN(p.name), MIN(i.unit), `+sbCents("SUM(COALESCE(i.fulfilled_qty, i.qty))")+`
 		  FROM shopbook_order_item i
 		  JOIN shopbook_product p ON p.id = i.product_id
-		 WHERE i.order_id = $1 AND i.availability <> 'unavailable' AND p.track_stock
+		 WHERE i.order_id = $1 AND i.availability <> 'unavailable' AND NOT i.removed AND p.track_stock
 		 GROUP BY i.product_id
+		HAVING SUM(COALESCE(i.fulfilled_qty, i.qty)) > 0
 		 ORDER BY i.product_id`, orderID)
 	if err != nil {
 		return nil, err
@@ -210,31 +213,51 @@ func sbReserveOrder(ctx context.Context, tx pgx.Tx, shopID, orderID, actor strin
 // sbReleaseOrder gives reserved stock back — rejection, cancellation, or an
 // order nobody collected. Goods that were never handed over are still ours.
 func sbReleaseOrder(ctx context.Context, tx pgx.Tx, shopID, orderID, actor, reason string) error {
-	lines, err := sbOrderStockLines(ctx, tx, orderID)
+	held, err := sbOrderHeld(ctx, tx, orderID)
 	if err != nil {
 		return err
 	}
-	for _, l := range lines {
-		var held bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM shopbook_stock_movement
-			 WHERE ref_entity='order' AND ref_id=$1 AND product_id=$2 AND kind='reservation')`,
-			orderID, l.ProductID).Scan(&held); err != nil {
-			return err
+	return sbReleaseHeld(ctx, tx, shopID, orderID, actor, reason, held)
+}
+
+// sbOrderHeld is what this order still has reserved, per product, read from the
+// movements themselves. The order's lines cannot say: an item marked
+// unavailable, swapped, removed or weighed after acceptance no longer matches
+// what was reserved for it.
+func sbOrderHeld(ctx context.Context, tx pgx.Tx, orderID string) (map[string]int64, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT product_id::text, `+sbCents("SUM(reserved_delta)")+`
+		  FROM shopbook_stock_movement
+		 WHERE ref_entity='order' AND ref_id=$1
+		 GROUP BY product_id HAVING SUM(reserved_delta) > 0`, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	held := map[string]int64{}
+	for rows.Next() {
+		var id string
+		var qty int64
+		if err := rows.Scan(&id, &qty); err != nil {
+			return nil, err
 		}
-		if !held {
-			continue // never reserved (rejected before acceptance) — nothing to give back
-		}
+		held[id] = qty
+	}
+	return held, rows.Err()
+}
+
+func sbReleaseHeld(ctx context.Context, tx pgx.Tx, shopID, orderID, actor, reason string, held map[string]int64) error {
+	for _, id := range slices.Sorted(maps.Keys(held)) { // one lock order for everybody
 		ok, err := sbApplyMove(ctx, tx, sbMove{
-			ShopID: shopID, ProductID: l.ProductID, Kind: "reservation_release",
-			Reserved: -l.Qty100, Unit: l.Unit, Actor: actor,
+			ShopID: shopID, ProductID: id, Kind: "reservation_release",
+			Reserved: -held[id], Actor: actor,
 			RefEntity: "order", RefID: orderID, Reason: reason,
 		})
 		if err != nil {
 			return err
 		}
 		if !ok {
-			return fmt.Errorf("stock release refused for product %s on order %s", l.ProductID, orderID)
+			return fmt.Errorf("stock release refused for product %s on order %s", id, orderID)
 		}
 	}
 	return nil
@@ -247,20 +270,15 @@ func sbConsumeOrder(ctx context.Context, tx pgx.Tx, shopID, orderID, actor strin
 	if err != nil {
 		return err
 	}
+	held, err := sbOrderHeld(ctx, tx, orderID)
+	if err != nil {
+		return err
+	}
 	for _, l := range lines {
-		var held bool
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS(SELECT 1 FROM shopbook_stock_movement
-			 WHERE ref_entity='order' AND ref_id=$1 AND product_id=$2 AND kind='reservation')`,
-			orderID, l.ProductID).Scan(&held); err != nil {
-			return err
-		}
 		// A sale with no prior reservation still has to move the shelf — an
 		// order accepted before tracking was switched on reaches here.
-		reserved := int64(0)
-		if held {
-			reserved = -l.Qty100
-		}
+		reserved := -held[l.ProductID]
+		delete(held, l.ProductID)
 		ok, err := sbApplyMove(ctx, tx, sbMove{
 			ShopID: shopID, ProductID: l.ProductID, Kind: "sale",
 			OnHand: -l.Qty100, Reserved: reserved, Unit: l.Unit, Actor: actor,
@@ -272,6 +290,10 @@ func sbConsumeOrder(ctx context.Context, tx pgx.Tx, shopID, orderID, actor strin
 		if !ok {
 			return fmt.Errorf("stock consume refused for product %s on order %s", l.ProductID, orderID)
 		}
+	}
+	// Whatever was held but not sold goes back on the shelf.
+	if err := sbReleaseHeld(ctx, tx, shopID, orderID, actor, "not sold", held); err != nil {
+		return err
 	}
 	// Freeze what these goods cost, now, on the lines that sold them. Profit
 	// reported for today must not move when tomorrow's delivery arrives at a

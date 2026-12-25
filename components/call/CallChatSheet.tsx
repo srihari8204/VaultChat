@@ -19,6 +19,7 @@ import {
   FlatList, Keyboard, Modal, Platform, Pressable, StyleSheet,
   Text, TextInput, TouchableOpacity, View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import type { CallChatMessage } from '../../lib/call/types';
 
@@ -39,6 +40,7 @@ const Line = memo(function Line({ m }: { m: CallChatMessage }) {
 });
 
 function CallChatSheetImpl({ visible, onClose, messages, onSend }: CallChatSheetProps) {
+  const insets = useSafeAreaInsets();
   const [draft, setDraft] = useState('');
 
   // LIFT THE SHEET BY THE MEASURED KEYBOARD HEIGHT.
@@ -106,7 +108,8 @@ function CallChatSheetImpl({ visible, onClose, messages, onSend }: CallChatSheet
           }
         />
 
-        <View style={S.composer}>
+        {/* Clear of the navigation bar, which this window draws under. */}
+        <View style={[S.composer, { paddingBottom: kb > 0 ? 10 : Math.max(26, insets.bottom + 10) }]}>
           <TextInput
             style={S.input}
             value={draft}

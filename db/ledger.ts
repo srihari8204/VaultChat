@@ -4,9 +4,9 @@
 // last-updated stamp, with a companion ledger_updates log for manual updates.
 // On-device only, tagged with the current user_id.
 
-import { financeDb, uuid, now } from './financeDb';
+import { financeDb, financeTx, uuid, now } from './financeDb';
 import { addTimeline } from './financeTimeline';
-import { toPaise, fromPaise } from '../utils/money';
+import { toPaise, fromPaise, sumRupees } from '../utils/money';
 import type { LedgerStatus } from '../constants/financeTheme';
 import type { LedgerPeriod } from '../utils/finance';
 
@@ -39,8 +39,8 @@ export interface LedgerUpdate {
   updated_at: number;
 }
 
-type NewLedger = Omit<LedgerEntry, 'id' | 'created_at' | 'last_updated' | 'remaining' | 'status'> &
-  Partial<Pick<LedgerEntry, 'remaining' | 'status'>>;
+export type NewLedger = Omit<LedgerEntry, 'id' | 'created_at' | 'last_updated' | 'remaining' | 'status'> &
+  Partial<Pick<LedgerEntry, 'remaining' | 'status' | 'created_at' | 'last_updated'>>;
 
 export async function insertLedger(row: NewLedger): Promise<LedgerEntry> {
   const d = await financeDb();
@@ -54,8 +54,9 @@ export async function insertLedger(row: NewLedger): Promise<LedgerEntry> {
     principal,
     remaining: fromPaise(toPaise(row.remaining ?? principal)),
     status: row.status ?? 'running',
-    created_at: t,
-    last_updated: t,
+    // an imported ledger keeps its original dates
+    created_at: row.created_at ?? t,
+    last_updated: row.last_updated ?? t,
   };
   await d.runAsync(
     `INSERT INTO ledger_entries
@@ -91,35 +92,51 @@ export async function deleteLedger(id: string): Promise<void> {
   await d.runAsync(`DELETE FROM finance_timeline WHERE ref_type = 'ledger' AND ref_id = ?`, [id]);
 }
 
-/** Re-insert a full row verbatim — used to restore an undo-deleted ledger. */
-export async function restoreLedger(e: LedgerEntry): Promise<void> {
-  const d = await financeDb();
-  await d.runAsync(
-    `INSERT OR REPLACE INTO ledger_entries
-       (id,user_id,direction,name,mobile,interest_type,principal,rate,rate_mode,period,start_date,end_date,remaining,status,notes,created_at,last_updated)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    [e.id, e.user_id, e.direction, e.name, e.mobile, e.interest_type, e.principal, e.rate, e.rate_mode,
-     e.period, e.start_date, e.end_date, e.remaining, e.status, e.notes, e.created_at, e.last_updated],
-  );
+/** Record a manual amount update: log it, set remaining + status, timeline it.
+ *  All or nothing: a payment logged without its new balance would be recorded a
+ *  second time when the user tries again. */
+export function addLedgerUpdate(ledgerId: string, rawReceived: number, rawRemaining: number, note: string | null): Promise<void> {
+  return financeTx(async (d) => {
+    const cur = await d.getFirstAsync<{ id: string }>(`SELECT id FROM ledger_entries WHERE id = ?`, [ledgerId]);
+    if (!cur) throw new Error('This ledger no longer exists.');
+    const t = now();
+    // Repayments are where drift would compound fastest — every update rewrites
+    // `remaining`, so an unrounded value would carry forward into the next one.
+    const received = fromPaise(toPaise(rawReceived));
+    const remaining = fromPaise(toPaise(rawRemaining));
+    const status: LedgerStatus = remaining <= 0 ? 'completed' : 'running';
+    await d.runAsync(
+      `INSERT INTO ledger_updates (id,ledger_id,received,remaining,note,updated_at) VALUES (?,?,?,?,?,?)`,
+      [uuid(), ledgerId, received, remaining, note, t],
+    );
+    await d.runAsync(`UPDATE ledger_entries SET remaining = ?, status = ?, last_updated = ? WHERE id = ?`,
+      [remaining, status, t, ledgerId]);
+    await addTimeline('ledger', ledgerId, 'update',
+      `Received ₹${received.toLocaleString('en-IN')} · remaining ₹${remaining.toLocaleString('en-IN')}${note ? ` — ${note}` : ''}`);
+  });
 }
 
-/** Record a manual amount update: log it, set remaining + status, timeline it. */
-export async function addLedgerUpdate(ledgerId: string, rawReceived: number, rawRemaining: number, note: string | null): Promise<void> {
-  const d = await financeDb();
-  const t = now();
-  // Repayments are where drift would compound fastest — every update rewrites
-  // `remaining`, so an unrounded value would carry forward into the next one.
-  const received = fromPaise(toPaise(rawReceived));
-  const remaining = fromPaise(toPaise(rawRemaining));
-  const status: LedgerStatus = remaining <= 0 ? 'completed' : 'running';
-  await d.runAsync(
-    `INSERT INTO ledger_updates (id,ledger_id,received,remaining,note,updated_at) VALUES (?,?,?,?,?,?)`,
-    [uuid(), ledgerId, received, remaining, note, t],
-  );
-  await d.runAsync(`UPDATE ledger_entries SET remaining = ?, status = ?, last_updated = ? WHERE id = ?`,
-    [remaining, status, t, ledgerId]);
-  await addTimeline('ledger', ledgerId, 'update',
-    `Received ₹${received.toLocaleString('en-IN')} · remaining ₹${remaining.toLocaleString('en-IN')}${note ? ` — ${note}` : ''}`);
+/**
+ * Insert ledgers read from a file, each with its payment rows, as one
+ * transaction: a file that fails part-way leaves nothing behind, so importing
+ * it again cannot end up with half of a ledger's payments. A payment keeps the
+ * date it was made and leaves the ledger's own balance alone.
+ */
+export function importLedgers(items: { ledger: NewLedger; payments: { received: number; at: number }[] }[]): Promise<void> {
+  return financeTx(async (d) => {
+    for (const it of items) {
+      const l = await insertLedger(it.ledger);
+      let left = l.principal;
+      for (const p of it.payments) {
+        const received = fromPaise(toPaise(p.received));
+        left = Math.max(0, sumRupees([left, -received]));
+        await d.runAsync(
+          `INSERT INTO ledger_updates (id,ledger_id,received,remaining,note,updated_at) VALUES (?,?,?,?,?,?)`,
+          [uuid(), l.id, received, left, null, p.at],
+        );
+      }
+    }
+  });
 }
 
 export async function listLedgerUpdates(ledgerId: string): Promise<LedgerUpdate[]> {
@@ -127,22 +144,35 @@ export async function listLedgerUpdates(ledgerId: string): Promise<LedgerUpdate[
   return d.getAllAsync<LedgerUpdate>(`SELECT * FROM ledger_updates WHERE ledger_id = ? ORDER BY updated_at DESC`, [ledgerId]);
 }
 
+/** Every payment recorded on any of a user's ledgers (reports total them by date). */
+export async function listLedgerUpdatesForUser(userId: string): Promise<LedgerUpdate[]> {
+  const d = await financeDb();
+  return d.getAllAsync<LedgerUpdate>(
+    `SELECT u.* FROM ledger_updates u JOIN ledger_entries l ON l.id = u.ledger_id WHERE l.user_id = ? ORDER BY u.updated_at DESC`, [userId]);
+}
+
 type EditableFields = Pick<LedgerEntry,
   'name' | 'mobile' | 'interest_type' | 'principal' | 'rate' | 'rate_mode' | 'period' | 'start_date' | 'end_date' | 'notes'>;
 
-/** Edit a ledger's terms (not the balance). If principal grows and nothing has
- *  been repaid yet, remaining tracks the new principal. Appends a timeline note. */
-export async function updateLedgerDetails(id: string, f: EditableFields): Promise<void> {
-  const d = await financeDb();
-  const cur = await d.getFirstAsync<LedgerEntry>(`SELECT * FROM ledger_entries WHERE id = ?`, [id]);
-  if (!cur) return;
-  const principal = fromPaise(toPaise(f.principal));
-  const remaining = fromPaise(toPaise(cur.remaining === cur.principal ? principal : cur.remaining));
-  await d.runAsync(
-    `UPDATE ledger_entries SET name=?, mobile=?, interest_type=?, principal=?, rate=?, rate_mode=?, period=?, start_date=?, end_date=?, notes=?, remaining=?, last_updated=? WHERE id=?`,
-    [f.name, f.mobile, f.interest_type, principal, f.rate, f.rate_mode, f.period, f.start_date, f.end_date, f.notes, remaining, now(), id],
-  );
-  await addTimeline('ledger', id, 'edit', `Terms edited · ${f.name} · ₹${f.principal.toLocaleString('en-IN')} @ ${f.rate}${f.rate_mode === 'rupees' ? '₹' : '%'} ${f.period}`);
+/** Edit a ledger's terms. The balance moves by as much as the principal does,
+ *  so what has been repaid stays repaid (lent 10,000, 2,000 back, principal
+ *  corrected to 15,000 → 13,000 left, not 8,000). Appends a timeline note. */
+export function updateLedgerDetails(id: string, f: EditableFields): Promise<void> {
+  return financeTx(async (d) => {
+    const cur = await d.getFirstAsync<LedgerEntry>(`SELECT * FROM ledger_entries WHERE id = ?`, [id]);
+    if (!cur) throw new Error('This ledger no longer exists.');
+    const principal = fromPaise(toPaise(f.principal));
+    const settled = cur.status === 'completed';
+    const remaining = settled ? cur.remaining : Math.max(0, sumRupees([cur.remaining, principal, -cur.principal]));
+    const status: LedgerStatus = settled || remaining <= 0 ? 'completed' : 'running';
+    // A settled ledger keeps the day it was settled: its interest stops there.
+    const stamp = settled ? cur.last_updated : now();
+    await d.runAsync(
+      `UPDATE ledger_entries SET name=?, mobile=?, interest_type=?, principal=?, rate=?, rate_mode=?, period=?, start_date=?, end_date=?, notes=?, remaining=?, status=?, last_updated=? WHERE id=?`,
+      [f.name, f.mobile, f.interest_type, principal, f.rate, f.rate_mode, f.period, f.start_date, f.end_date, f.notes, remaining, status, stamp, id],
+    );
+    await addTimeline('ledger', id, 'edit', `Terms edited · ${f.name} · ₹${f.principal.toLocaleString('en-IN')} @ ${f.rate}${f.rate_mode === 'rupees' ? '₹' : '%'} ${f.period}`);
+  });
 }
 
 export async function setLedgerStatus(id: string, status: LedgerStatus): Promise<void> {
@@ -150,4 +180,4 @@ export async function setLedgerStatus(id: string, status: LedgerStatus): Promise
   await d.runAsync(`UPDATE ledger_entries SET status = ?, last_updated = ? WHERE id = ?`, [status, now(), id]);
 }
 
-export default { insertLedger, listLedger, getLedger, deleteLedger, restoreLedger, addLedgerUpdate, listLedgerUpdates, updateLedgerDetails, setLedgerStatus };
+export default { insertLedger, listLedger, getLedger, deleteLedger, addLedgerUpdate, importLedgers, listLedgerUpdates, listLedgerUpdatesForUser, updateLedgerDetails, setLedgerStatus };

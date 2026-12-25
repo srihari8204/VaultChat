@@ -1,13 +1,16 @@
 // app/chat-backup.tsx — Chat backup (WhatsApp-style, single simple screen).
 //
 // One BACK UP button (no passphrase — the key is account-managed), Last Backup
-// times, and a few settings: frequency, network, include videos. Restore happens
-// automatically on reinstall (prompted at sign-in) but is also available here.
+// times, and a few settings: frequency, network. Restore is offered after a
+// reinstall (prompted at sign-in) but is also available here.
+//
+// There is deliberately no "Include videos" switch: a backup holds messages and
+// settings only, and nothing ever read the value the switch stored.
 
 import { HEADER_TOP } from '../constants/layout';
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  View, Text, TouchableOpacity, StyleSheet, ScrollView, Alert, ActivityIndicator, Switch,
+  View, Text, TouchableOpacity, StyleSheet, ScrollView, Alert, ActivityIndicator,
   Modal, TextInput, Platform,
 } from 'react-native';
 import { Stack, useRouter } from 'expo-router';
@@ -18,12 +21,13 @@ import {
   backupToGoogleDrive, restoreFromGoogleDrive,
   writeLocalBackup, restoreLocalBackup, listLocalBackups, type LocalBackup,
   uploadCloudBackup, restoreCloudBackup, cloudBackupMeta, type BackupMeta,
-  getBackupMode, isSecretRequired,
+  getBackupMode, isSecretRequired, hasUnrestoredBackup,
 } from '../lib/cloudBackup';
 import { driveBackupMeta, getDriveEmail, getDriveToken } from '../lib/googleDrive';
 import {
   getBackupSettings, saveBackupSettings, markBackupDone, type BackupSettings,
 } from '../lib/backupScheduler';
+import { friendlyError, MSG_OFFLINE, MSG_TIMEOUT } from '../lib/friendlyError';
 import { AuroraBackground } from '../components/ui';
 import { KeyboardSafe } from '../components/ui/KeyboardSafe';
 
@@ -45,16 +49,25 @@ function fmt(ms: number | undefined | null): string {
     d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+/** A copy that could not be looked up is not "Never". */
+function whenOf(copy: { unavailable?: true } | null, iso?: string): string {
+  if (!copy) return '…';
+  if (copy.unavailable) return "Couldn't check";
+  return iso ? fmt(new Date(iso).getTime()) : 'Never';
+}
+
 export default function ChatBackupScreen() {
   const router = useRouter();
   const { colors } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
 
   const [settings, setSettings] = useState<BackupSettings | null>(null);
-  const [drive, setDrive] = useState<{ exists: boolean; modifiedTime?: string }>({ exists: false });
+  const [drive, setDrive] = useState<{ exists: boolean; modifiedTime?: string; unavailable?: true } | null>(null);
   const [gEmail, setGEmail] = useState<string | null>(null);
   const [local, setLocal] = useState<LocalBackup[]>([]);
-  const [cloud, setCloud] = useState<BackupMeta>({ exists: false });
+  const [cloud, setCloud] = useState<BackupMeta | null>(null);
+  // The account holds a backup this phone has not restored: see lib/backupHold.
+  const [unrestored, setUnrestored] = useState(false);
   const [mode, setMode] = useState<'account' | 'password' | 'key'>('account');
   // Set when a restore hits a blob this device holds no key for — the secret
   // lives only with the user, so the only way forward is to ask.
@@ -69,6 +82,7 @@ export default function ChatBackupScreen() {
     listLocalBackups().then(setLocal).catch(() => {});
     cloudBackupMeta().then(setCloud).catch(() => {});
     getBackupMode().then(setMode).catch(() => {});
+    hasUnrestoredBackup().then(setUnrestored).catch(() => {});
   };
 
   const connectGoogle = async () => {
@@ -78,7 +92,7 @@ export default function ChatBackupScreen() {
       setGEmail(await getDriveEmail());
       setDrive(await driveBackupMeta());
     } catch (e: any) {
-      Alert.alert('Google sign-in failed', e?.message ?? 'Please try again.');
+      Alert.alert('Google sign-in failed', friendlyError(e, 'Please try again.'));
     } finally { setBusy(null); }
   };
   useEffect(() => { refresh(); }, []);
@@ -90,6 +104,27 @@ export default function ChatBackupScreen() {
   };
 
   const onBackUp = async () => {
+    setBusy('backup');
+    // An unknown answer goes ahead: without the server the upload fails anyway.
+    const wouldReplace = await hasUnrestoredBackup().catch(() => false);
+    setBusy(null);
+    if (!wouldReplace) { doBackUp(); return; }
+    Alert.alert(
+      'Replace your saved backup?',
+      `${cloud?.updatedAt ? `Your account has a backup from ${fmt(new Date(cloud.updatedAt).getTime())}` : 'There is already a backup'} that has not been restored on this phone. Backing up now replaces it, and the messages in it cannot be brought back.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Restore it', onPress: () => { doRestore(); } },
+        { text: 'Replace', style: 'destructive', onPress: () => { doBackUp(); } },
+      ],
+    );
+  };
+
+  const doBackUp = async () => {
+    // Signing in to Google here on a phone that has never backed up would
+    // replace whatever Drive holds from the last phone, unseen. Connecting below
+    // shows it first.
+    const askGoogle = !!settings?.lastBackupAt;
     setBusy('backup');
     try {
       // The account copy FIRST, and it is the one whose failure is reported.
@@ -106,7 +141,7 @@ export default function ChatBackupScreen() {
       catch (e) { console.warn('[backup] cloud upload failed:', (e as any)?.message); }
       await writeLocalBackup(new Date()).catch(() => {});
       let driveOk = false;
-      try { await backupToGoogleDrive(true); driveOk = true; } catch { /* not signed in / cancelled */ }
+      try { await backupToGoogleDrive(askGoogle); driveOk = true; } catch { /* not signed in / cancelled */ }
       // Only a real backup resets the due-timer, and only a real backup is
       // reported as one — telling someone they are covered when they are not is
       // worse than telling them nothing, because this is the copy they will
@@ -125,7 +160,7 @@ export default function ChatBackupScreen() {
           'Saved to this device only — that copy is deleted if you uninstall the app. Tap Back Up again when you have a stable connection.');
       }
     } catch (e: any) {
-      Alert.alert('Backup failed', e?.message ?? 'Please try again.');
+      Alert.alert('Backup failed', friendlyError(e, 'Please try again.'));
     } finally { setBusy(null); }
   };
 
@@ -145,12 +180,23 @@ export default function ChatBackupScreen() {
       // backup that is sitting right there, intact.
       let n = 0;
       try { n = await restoreCloudBackup(userSecret); }
-      catch (e) {
+      catch (e: any) {
         if (isSecretRequired(e)) throw e;
         try { n = await restoreFromGoogleDrive(userSecret); }
-        catch (e2) {
+        catch (e2: any) {
           if (isSecretRequired(e2)) throw e2;
-          n = await restoreLocalBackup(undefined, userSecret);
+          try { n = await restoreLocalBackup(undefined, userSecret); }
+          catch (e3: any) {
+            if (isSecretRequired(e3)) throw e3;
+            // Say why it really failed. "No backup found" is only true when every
+            // place answered that: a dead connection used to be reported as "no
+            // backup for this account", with the backup sitting there intact.
+            const none = (x: any) => x?.message === 'No backup found' || x?.message === 'No local backup found';
+            if (!none(e)) throw e;
+            if (!none(e3)) throw e3;
+            if (!none(e2)) throw new Error('Your account has no backup, and Google Drive could not be checked. If you backed up to Drive, connect that Google account below and try again.');
+            throw e;
+          }
         }
       }
       setAskSecret(null); setSecretInput('');
@@ -161,21 +207,22 @@ export default function ChatBackupScreen() {
       // cause here, and AES-GCM's failure surfaces as an opaque decrypt error.
       // Saying "wrong password" is both the truthful reading and the only one
       // the user can act on.
-      if (userSecret) {
+      const why = friendlyError(e, "Couldn't restore the backup. It is still saved — check your connection and try again.");
+      const noAnswer = why === MSG_OFFLINE || why === MSG_TIMEOUT || !!e?.status;
+      if (userSecret && !noAnswer) {
         Alert.alert('Could not unlock the backup',
           askSecret === 'key' ? 'That key did not work. Check it and try again.'
                               : 'That password did not work. Check it and try again.');
         return;
       }
-      Alert.alert('Restore failed', e?.message === 'No backup found' || e?.message === 'No local backup found'
-        ? 'No backup found for this account yet.' : (e?.message ?? 'Please try again.'));
-    } finally { setBusy(null); }
+      Alert.alert('Restore failed', e?.message === 'No backup found' ? 'No backup found for this account yet.' : why);
+    } finally { setBusy(null); refresh(); }
   };
 
   const onRestore = () => {
     Alert.alert(
       'Restore chats?',
-      'Restore your messages from the latest backup. Restart the app afterwards.',
+      'Restore your messages from the latest backup. App settings saved in the backup replace the current ones. Restart the app afterwards.',
       [
         { text: 'Cancel', style: 'cancel' },
         { text: 'Restore', onPress: () => { doRestore(); } },
@@ -210,7 +257,7 @@ export default function ChatBackupScreen() {
               app. Listing it first was quietly the most misleading thing here. */}
           <View style={s.timesRow}>
             <Text style={s.timeLabel}>Your account</Text>
-            <Text style={s.timeVal}>{cloud.updatedAt ? fmt(new Date(cloud.updatedAt).getTime()) : 'Never'}</Text>
+            <Text style={s.timeVal}>{whenOf(cloud, cloud?.updatedAt)}</Text>
           </View>
           <View style={s.timesRow}>
             <Text style={s.timeLabel}>On device only</Text>
@@ -218,8 +265,15 @@ export default function ChatBackupScreen() {
           </View>
           <View style={s.timesRow}>
             <Text style={s.timeLabel}>Google Drive</Text>
-            <Text style={s.timeVal}>{drive.modifiedTime ? fmt(new Date(drive.modifiedTime).getTime()) : 'Never'}</Text>
+            <Text style={s.timeVal}>{whenOf(drive, drive?.modifiedTime)}</Text>
           </View>
+
+          {unrestored && (
+            <Text style={[s.topDesc, { marginTop: 14, color: colors.text }]}>
+              Your saved backup has not been restored on this phone. Automatic backup is waiting so
+              it is not replaced. Tap Restore to bring your messages back.
+            </Text>
+          )}
 
           <TouchableOpacity style={[s.backupBtn, busy && s.btnOff]} onPress={onBackUp} disabled={!!busy} activeOpacity={0.85}>
             {busy === 'backup'
@@ -279,22 +333,11 @@ export default function ChatBackupScreen() {
           </TouchableOpacity>
         ))}
 
-        <View style={s.divider} />
-        <View style={[s.optRow, { paddingRight: 18 }]}>
-          <Ionicons name="videocam-outline" size={22} color={colors.text} />
-          <Text style={[s.optLabel, { flex: 1 }]}>Include videos</Text>
-          <Switch
-            value={settings.includeVideos}
-            onValueChange={(v) => patch({ includeVideos: v })}
-            trackColor={{ true: colors.primary, false: colors.border }}
-            thumbColor="#fff"
-          />
-        </View>
-
         <Text style={s.note}>
+          Backups hold your messages and settings, not photos, videos or files.{' '}
           {mode === 'account'
-            ? 'Backups are encrypted and restore automatically when you reinstall and sign in.'
-            : 'Backups are end-to-end encrypted. You will need your ' +
+            ? 'They are encrypted, and restoring is offered when you reinstall and sign in.'
+            : 'They are end-to-end encrypted. You will need your ' +
               (mode === 'key' ? '64-digit key' : 'password') + ' to restore them.'}
         </Text>
       </ScrollView>

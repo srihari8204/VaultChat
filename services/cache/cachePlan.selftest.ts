@@ -9,7 +9,7 @@
  */
 import {
   CACHE_CATEGORIES, allCleanableIds, smartSelection, planCleanup,
-  summarizeSizes, dueForAutoClean, formatBytes,
+  summarizeSizes, dueForAutoClean, formatBytes, classifyCacheEntry, categoryForFile,
 } from './cachePlan';
 
 let failures = 0;
@@ -74,6 +74,30 @@ function check(name: string, cond: boolean): void {
   check('days=0 → automatic cleanup off', dueForAutoClean(null, NOW, 0) === false);
   check('clock moved back → due', dueForAutoClean(NOW + 86_400_000, NOW, 30) === true);
   check('30-day window respected', dueForAutoClean(NOW - 20 * 86_400_000, NOW, 30) === false && dueForAutoClean(NOW - 31 * 86_400_000, NOW, 30) === true);
+
+  // ── What on disk may be touched ──────────────────────────────────
+  console.log('Cache directory entries:');
+  check('loose top-level files are ours', ['dec_1234', 'enc_17_photo.jpg', 'mp_3_clip.mp4', 'ct_9_1700', 'vv_prev_17', 'ledger-export.csv']
+    .every((n) => classifyCacheEntry(n, false) === 'file'));
+  check('library output folders are cleanable', ['ImagePicker', 'Camera', 'DocumentPicker', 'ImageManipulator', 'Print', 'AV', 'VideoThumbnails', 'vision-camera-tmp', 'dc_812', 'dc_pdfpages', 'archive', 'vault_open']
+    .every((n) => classifyCacheEntry(n, true) === 'outputDir'));
+  check('image library cache is measure-only', classifyCacheEntry('image_manager_disk_cache', true) === 'imageCacheDir'
+    && classifyCacheEntry('com.hackemist.SDImageCache', true) === 'imageCacheDir');
+  check('other libraries\' folders are never touched', ['http-cache', 'WebView', 'sentry', 'org.chromium.android_webview', 'com.vaultchat.app', 'dec_folder', 'VaultChat', 'Databases', 'SQLite']
+    .every((n) => classifyCacheEntry(n, true) === 'foreign'));
+  check('a name cannot climb out of the cache directory', ['..', '.', '', '../files', 'a/b', 'a\\b', '../../databases/vaultchat.db']
+    .every((n) => classifyCacheEntry(n, true) === 'foreign' && classifyCacheEntry(n, false) === 'foreign'));
+  check('garbage input is refused, not thrown', classifyCacheEntry(undefined as any, false) === 'foreign' && classifyCacheEntry(null as any, true) === 'foreign');
+
+  console.log('File categories:');
+  check('no extension → temporary files', categoryForFile('dec_1234') === 'temp' && categoryForFile('ct_9_1700') === 'temp');
+  check('by extension, any case', categoryForFile('a.JPG') === 'image' && categoryForFile('clip.mp4') === 'video'
+    && categoryForFile('voice.m4a') === 'audio' && categoryForFile('ledger.PDF') === 'document');
+  check('last extension wins', categoryForFile('photo.jpg.enc') === 'temp' && categoryForFile('archive.tar.zip') === 'document');
+  check('dot-file / unknown / garbage → temporary files', categoryForFile('.nomedia') === 'temp' && categoryForFile('x.xyz') === 'temp'
+    && categoryForFile('') === 'temp' && categoryForFile(undefined as any) === 'temp');
+  check('every file category is a real cache category', ['a.jpg', 'a.mp4', 'a.mp3', 'a.pdf', 'a']
+    .every((n) => allCleanableIds().includes(categoryForFile(n))));
 
   // ── formatBytes ──────────────────────────────────────────────────
   console.log('formatBytes:');

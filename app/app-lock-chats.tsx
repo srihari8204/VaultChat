@@ -21,10 +21,13 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { listChats } from '../lib/chatService';
 import {
-  getAllLocks, setChatLock, removeChatLock, verifyBiometric, verifyPin, hasBiometric,
+  getAllLocks, getLock, setChatLock, removeChatLock, verifyBiometric, verifyPin, chatPinWaitText, hasBiometric,
   type LockedChat, type LockMethod, type AutoLockTimer,
 } from '../lib/chatLock';
+import { friendlyError } from '../lib/friendlyError';
+import { useKeyboardInset } from '../lib/useKeyboardInset';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 import { HEADER_TOP } from '../constants/layout';
 import { initialOf } from '../lib/format';
 
@@ -76,27 +79,41 @@ export default function AppLockChatsScreen() {
   // chose a PIN (2026-09-17).
   const [unlockPrompt, setUnlockPrompt] = useState<LockedChat | null>(null);
   const [unlockPin, setUnlockPin] = useState('');
-  const [unlockErr, setUnlockErr] = useState(false);
+  const [unlockErr, setUnlockErr] = useState<string | null>(null);
   const unlockResolve = useRef<((ok: boolean) => void) | null>(null);
   const askUnlockPin = (lock: LockedChat) => new Promise<boolean>((resolve) => {
     unlockResolve.current = resolve;
-    setUnlockPin(''); setUnlockErr(false); setUnlockPrompt(lock);
+    setUnlockPin(''); setUnlockErr(null); setUnlockPrompt(lock);
   });
   const closeUnlock = (ok: boolean) => {
-    setUnlockPrompt(null); setUnlockPin(''); setUnlockErr(false);
+    setUnlockPrompt(null); setUnlockPin(''); setUnlockErr(null);
     unlockResolve.current?.(ok); unlockResolve.current = null;
   };
   const submitUnlockPin = () => {
-    if (unlockPrompt && verifyPin(unlockPrompt, unlockPin)) closeUnlock(true);
-    else setUnlockErr(true);
+    if (!unlockPrompt) return;
+    if (verifyPin(unlockPrompt, unlockPin)) closeUnlock(true);
+    // Too many wrong tries: say how long to wait, or the right PIN reads as wrong.
+    else { setUnlockPin(''); setUnlockErr(chatPinWaitText(unlockPrompt.chatId) || 'Incorrect PIN.'); }
   };
   const [configChat, setConfigChat] = useState<string | null>(null);
   const [pinInput, setPinInput] = useState('');
   const [bioAvailable, setBioAvailable] = useState(false);
   const [configMethod, setConfigMethod] = useState<LockMethod>('biometric');
   const [configTimer, setConfigTimer] = useState<AutoLockTimer>(0);
+  const [saving, setSaving] = useState(false);
+  // The chat LIST failed to load - distinct from "no chats yet".
+  const [listErr, setListErr] = useState<unknown>(null);
+  const kb = useKeyboardInset();   // the PIN pad covered both PIN panels' buttons
 
   const fadeIn = useRef(new Animated.Value(0)).current;
+
+  const loadChats = async () => {
+    try {
+      const list = await listChats();
+      setChats(list.map(c => ({ id: c.id, name: c.name || c.peerName || 'Chat' })));
+      setListErr(null);
+    } catch (e) { setListErr(e || 'Could not load your chats.'); }
+  };
 
   useEffect(() => {
     Animated.timing(fadeIn, { toValue: 1, duration: 400, useNativeDriver: true }).start();
@@ -107,10 +124,7 @@ export default function AppLockChatsScreen() {
       // believe their locks had vanished. Surface the failure instead.
       try { setLockedChats(await getAllLocks()); setLoadErr(false); }
       catch { setLoadErr(true); }
-      try {
-        const list = await listChats();
-        setChats(list.map(c => ({ id: c.id, name: c.name || c.peerName || 'Chat' })));
-      } catch {}
+      await loadChats();
     })();
   }, [fadeIn]);
 
@@ -164,11 +178,24 @@ export default function AppLockChatsScreen() {
       Alert.alert('Invalid PIN', 'PIN must be at least 4 digits.');
       return;
     }
-    const chat = chats.find(c => c.id === chatId);
-    await setChatLock(chatId, chat?.name || 'Chat', method, timer, pin);
-    await reloadLocks();
-    setConfigChat(null);
-    setPinInput('');
+    if (saving) return;
+    setSaving(true);
+    try {
+      // Ask the lock table itself, not this screen's copy: when the table could
+      // not be read, every chat is drawn as unlocked, and "locking" one here wrote
+      // a new PIN over the real lock with no proof of the old one.
+      if ((await getLock(chatId))?.locked) {
+        Alert.alert('Already locked', 'This chat already has a lock. Turn that one off first.');
+      } else {
+        const chat = chats.find(c => c.id === chatId);
+        await setChatLock(chatId, chat?.name || 'Chat', method, timer, pin);
+      }
+      await reloadLocks();
+      setConfigChat(null);
+      setPinInput('');
+    } catch (e) {
+      Alert.alert('Could not lock this chat', friendlyError(e, 'Please try again.'));
+    } finally { setSaving(false); }
   };
 
   // ── Config modal for a chat ──
@@ -181,7 +208,7 @@ export default function AppLockChatsScreen() {
     const setTimer = setConfigTimer;
 
     return (
-      <View style={s.overlay}>
+      <View style={[s.overlay, { paddingBottom: kb }]}>
         <View style={s.configPanel}>
           <Text style={s.configTitle}>Lock &quot;{chat?.name}&quot;</Text>
 
@@ -213,7 +240,7 @@ export default function AppLockChatsScreen() {
               <TextInput
                 style={s.pinInput}
                 value={pinInput}
-                onChangeText={setPinInput}
+                onChangeText={(t) => setPinInput(t.replace(/\D/g, ''))}
                 keyboardType="number-pad"
                 secureTextEntry
                 maxLength={8}
@@ -246,6 +273,7 @@ export default function AppLockChatsScreen() {
             <TouchableOpacity
               style={s.confirmBtn}
               onPress={() => confirmLockSetup(configChat, method, timer, pinInput)}
+              disabled={saving}
             >
               <LinearGradient
                 colors={[colors.accent, '#2B7FE0']}
@@ -352,7 +380,9 @@ export default function AppLockChatsScreen() {
           renderItem={renderChatItem}
           contentContainerStyle={{ paddingHorizontal: 16, paddingBottom: 40 }}
           ItemSeparatorComponent={() => <View style={{ height: 2 }} />}
-          ListEmptyComponent={<Text style={{ color: colors.textDim, textAlign: 'center', marginTop: 40 }}>No chats yet</Text>}
+          ListEmptyComponent={listErr
+            ? <LoadError error={listErr} fallback="Could not load your chats." onRetry={loadChats} />
+            : <Text style={{ color: colors.textDim, textAlign: 'center', marginTop: 40 }}>No chats yet</Text>}
         />
       </Animated.View>
 
@@ -361,7 +391,7 @@ export default function AppLockChatsScreen() {
           config panel styles, so it inherits the same responsive behaviour and
           theme tokens rather than introducing a second dialog design. */}
       {unlockPrompt && (
-        <View style={s.overlay}>
+        <View style={[s.overlay, { paddingBottom: kb }]}>
           <View style={s.configPanel}>
             <Text style={s.configTitle}>Enter this chat&apos;s PIN</Text>
             <Text style={s.configLabel}>
@@ -372,7 +402,7 @@ export default function AppLockChatsScreen() {
             <TextInput
               style={s.pinInput}
               value={unlockPin}
-              onChangeText={(t) => { setUnlockPin(t); setUnlockErr(false); }}
+              onChangeText={(t) => { setUnlockPin(t.replace(/\D/g, '')); setUnlockErr(null); }}
               keyboardType="number-pad"
               secureTextEntry
               maxLength={8}
@@ -381,7 +411,7 @@ export default function AppLockChatsScreen() {
               placeholderTextColor={colors.textFaint}
               onSubmitEditing={submitUnlockPin}
             />
-            {unlockErr && <Text style={[s.configLabel, { color: colors.danger }]}>Incorrect PIN.</Text>}
+            {!!unlockErr && <Text style={[s.configLabel, { color: colors.danger }]}>{unlockErr}</Text>}
             <View style={s.chipRow}>
               <TouchableOpacity style={s.cancelBtn} onPress={() => closeUnlock(false)} accessibilityRole="button" accessibilityLabel="Cancel">
                 <Text style={s.cancelBtnText}>Cancel</Text>

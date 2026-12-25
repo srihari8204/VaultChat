@@ -17,6 +17,7 @@ import { type Palette } from '../constants/theme';
 import KlipyBlack from '../assets/klipy/powered-by-klipy-black.svg';
 import KlipyWhite from '../assets/klipy/powered-by-klipy-white.svg';
 import { SCREEN_BOTTOM } from '../constants/layout';
+import { useKeyboardInset } from '../lib/useKeyboardInset';
 
 /** Powered by KLIPY, themed. viewBox 640x107.3 = 5.97, so sizes keep that ratio. */
 function KlipyMark({ scheme, width }: { scheme: string; width: number }) {
@@ -66,6 +67,7 @@ interface Props {
 export default function GifPicker({ visible, onClose, onSelect, initialTab = 'gifs' }: Props) {
   const { colors, scheme } = useTheme();
   const s = useMemo(() => makeStyles(colors), [colors]);
+  const kb = useKeyboardInset();
   const [tab,     setTab]     = useState<TabType>(initialTab);
   const [query,   setQuery]   = useState('');
   const [results, setResults] = useState<GifResult[]>([]);
@@ -127,7 +129,8 @@ export default function GifPicker({ visible, onClose, onSelect, initialTab = 'gi
   if (!visible) return null;
 
   return (
-    <Pressable style={s.overlay} onPress={onClose}>
+    // The keyboard covered a short sheet entirely, search field included.
+    <Pressable style={[s.overlay, { paddingBottom: kb }]} onPress={onClose}>
       <Pressable style={s.sheet} onPress={() => {}}>
         <View style={s.handle} />
 

@@ -20,6 +20,7 @@ import { AppState, Platform } from 'react-native';
 import { api } from './api';
 import { setPushAvailable } from './messageNotifications';
 import { startBackgroundConnection, stopBackgroundConnection } from './backgroundConnection';
+import { unregisterForCalls } from './CallService';
 
 const EAS_PROJECT_ID = '144570a3-de88-48f0-b7e1-ecda63618199';
 
@@ -193,6 +194,10 @@ export async function registerPushToken(): Promise<void> {
  * getting push for the new account's messages.
  */
 export async function unregisterPushToken(): Promise<void> {
+  // The FCM registration too — on Android it is the one that rings and shows
+  // messages. Left behind, a signed-out phone went on ringing for the old
+  // account and naming its chats in notifications.
+  await unregisterForCalls();
   const token = cachedToken;
   if (!token) return;
   try {
@@ -211,6 +216,7 @@ export function attachTapHandler(
   onCall?: (data: any, action: string) => void,
   onMembership?: (event: string, chatId: string) => void,
   onGame?: (game: string, room: string) => void,
+  onScreen?: (href: string) => void,
 ): () => void {
   const sub = Notifications.addNotificationResponseReceivedListener((response) => {
     const data: any = response.notification.request.content.data;
@@ -221,23 +227,26 @@ export function attachTapHandler(
     // (enqueue, mark read) is durable on its own.
     void handleMessageAction(response).then((handled) => {
       if (handled) return;
-      routeNotificationTap(response, data, onOpenChat, onCall, onMembership, onGame);
+      routeNotificationTap(data, response.actionIdentifier, onOpenChat, onCall, onMembership, onGame, onScreen);
     });
   });
   return () => sub.remove();
 }
 
-/** Tap routing, unchanged — split out so an action can short-circuit it. */
-function routeNotificationTap(
-  response: Notifications.NotificationResponse,
+/** Tap routing — split out so an action can short-circuit it, and exported for
+ *  the notifications the native service draws from the same pushes (their taps
+ *  arrive as a launch intent, see getInitialCallIntent 'open_push'). */
+export function routeNotificationTap(
   data: any,
+  action: string,
   onOpenChat: (chatId: string) => void,
   onCall?: (data: any, action: string) => void,
   onMembership?: (event: string, chatId: string) => void,
   onGame?: (game: string, room: string) => void,
+  onScreen?: (href: string) => void,
 ): void {
   {
-    if (data?.type === 'call') { onCall?.(data, response.actionIdentifier); return; }
+    if (data?.type === 'call') { onCall?.(data, action); return; }
     // A membership push ("Group invitation", "You are in") must NOT fall into
     // the chat fallback below: the invitee is not a member yet, so /chat?id=
     // opens a group they cannot read. Route it to the invitations flow.
@@ -254,6 +263,13 @@ function routeNotificationTap(
       onGame?.(String(data.game ?? ''), String(data.room ?? ''));
       return;
     }
+    // These carry no chatId, so a tap opened the app and nothing else.
+    if (data?.type === 'family-emergency') {
+      onScreen?.(data.circleId ? `/family?groupId=${encodeURIComponent(String(data.circleId))}` : '/family');
+      return;
+    }
+    if (data?.type === 'shopbook') { onScreen?.('/shop-book'); return; }
+    if (data?.type === 'channel_post') { onScreen?.('/creator-channels'); return; }
     if (data?.chatId) onOpenChat(String(data.chatId));
   }
 }

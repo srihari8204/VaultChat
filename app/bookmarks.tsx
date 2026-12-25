@@ -7,7 +7,7 @@
 
 import { HEADER_TOP, SCREEN_BOTTOM } from '../constants/layout';
 import { Ionicons } from '@expo/vector-icons';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { useCallback, useEffect, useState , useMemo} from 'react';
 import {
   ActivityIndicator,
@@ -24,12 +24,48 @@ import { useTheme } from '../lib/theme';
 import {
   getBookmarkPlaintext,
   listBookmarks,
+  looksEncrypted,
   removeBookmark,
   type BookmarkRow,
+  type ChatSummary,
 } from '../lib/chatService';
+import { api } from '../lib/api';
+import { getCachedChat, getCachedMessagesByIds } from '../lib/localDb';
 import { readCache, writeCache } from '../lib/localCache';
+import { unwrapEnvelope } from '../lib/msgEnvelope';
+import { chatNeedsUnlock } from '../lib/useChatAccessGuard';
 import { AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 import { AppText as Text } from '../components/ui/Text';
+
+// What a row may show. `locked`: the chat is locked or hidden and has not been
+// unlocked this session, so neither its name nor the message is shown — this
+// list is not behind the chat's PIN.
+interface RowView { locked: boolean; text: string }
+
+async function rowView(b: BookmarkRow, hiddenIds: Set<string> | null): Promise<RowView> {
+  const m = b.message;
+  if (!m) return { locked: false, text: '(message no longer available)' };
+  // Hidden chats are dropped from the local chat list, so without the server's
+  // answer a chat that is not in it counts as hidden.
+  const hidden = hiddenIds ? hiddenIds.has(m.chatId) : !(await getCachedChat(m.chatId).catch(() => null));
+  if (hidden || await chatNeedsUnlock(m.chatId).catch(() => true)) {
+    return { locked: true, text: 'Open the chat and unlock it to see this message.' };
+  }
+  if (m.deletedAt) return { locked: false, text: '(message deleted by sender)' };
+  // Only text-like types print their content: media content is the envelope that
+  // carries the file's key, and a location's is raw JSON.
+  if (m.type !== 'text' && m.type !== 'poll') return { locked: false, text: typeLabel(m.type) };
+  // The server holds ciphertext, or nothing once the message was delivered —
+  // bookmarks are deliberately NOT a server-side archive. The readable copies
+  // are the snapshot taken at bookmark time and this device's message store.
+  const id = Number(m.id);
+  const text = (m.content && !looksEncrypted(m.content) ? m.content : null)
+    ?? await getBookmarkPlaintext(id).catch(() => null)
+    ?? (await getCachedMessagesByIds(m.chatId, [id]).catch(() => []))[0]?.content;
+  if (text && !looksEncrypted(text)) return { locked: false, text: unwrapEnvelope(text).text };
+  return { locked: false, text: m.type === 'poll' ? typeLabel(m.type) : 'Encrypted message' };
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -43,7 +79,8 @@ export default function BookmarksScreen() {
   const [rows,       setRows]       = useState<BookmarkRow[]>([]);
   const [loading,    setLoading]    = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const [error,      setError]      = useState<string | null>(null);
+  const [error,      setError]      = useState<unknown>(null);
+  const [views,      setViews]      = useState<Map<string, RowView>>(new Map());
 
   const load = useCallback(async () => {
     // Local-first: paint cached bookmarks instantly, then fetch fresh.
@@ -51,28 +88,30 @@ export default function BookmarksScreen() {
     if (cached) { setRows(cached); setLoading(false); }
     try {
       const fresh = await listBookmarks();
-      // Fill in bodies the server no longer has.
-      //
-      // A bookmarked message's ciphertext is reclaimed on delivery like every
-      // other message — bookmarks are deliberately NOT a server-side archive —
-      // so the server returns the message row with a null content. The local
-      // snapshot taken at bookmark time is the readable copy, and preferring it
-      // is what keeps a saved message saved.
-      const hydrated = await Promise.all(fresh.map(async (b) => {
-        const id = Number(b.message?.id ?? 0);
-        if (!b.message || !id) return b;
-        if (b.message.content) return b;                 // server still has it
-        const local = await getBookmarkPlaintext(id);
-        return local ? { ...b, message: { ...b.message, content: local } } : b;
-      }));
-      setRows(hydrated);
-      writeCache('bookmarks', hydrated);
+      setRows(fresh);
+      // The server's rows, never the readable text: this cache is not encrypted.
+      writeCache('bookmarks', fresh);
       setError(null);
-    } catch (e: any) {
-      // Keep cached rows for offline read; only surface if nothing painted.
-      if (!cached) setError(e?.message ?? 'Failed to load bookmarks');
+    } catch (e) {
+      setError(e);   // cached rows stay readable offline, under the error
     }
   }, []);
+
+  // Resolve what each row may show. Re-run on focus: a chat may have been
+  // unlocked, or locked again, since this list was opened.
+  useFocusEffect(useCallback(() => {
+    if (!rows.length) return;
+    let live = true;
+    (async () => {
+      // Not listChats({ includeHidden }): that replaces the names notifications use.
+      const hiddenIds = await api<ChatSummary[]>('/chats?includeHidden=1')
+        .then(l => new Set(l.map(c => c.id))).catch(() => null);
+      const next = new Map<string, RowView>();
+      for (const b of rows) next.set(b.id, await rowView(b, hiddenIds));
+      if (live) setViews(next);
+    })();
+    return () => { live = false; };
+  }, [rows]));
 
   useEffect(() => {
     (async () => { setLoading(true); await load(); setLoading(false); })();
@@ -130,14 +169,18 @@ export default function BookmarksScreen() {
         <Text style={S.title}>Bookmarks</Text>
       </View>
 
-      {error && <Text style={S.errorTxt}>{error}</Text>}
+      {rows.length > 0 && error != null && (
+        <LoadError compact error={error} fallback="Couldn't refresh your bookmarks." onRetry={onRefresh} retrying={refreshing} />
+      )}
 
-      {rows.length === 0 ? (
+      {rows.length === 0 && error != null ? (
+        <LoadError style={{ flex: 1 }} error={error} fallback="Couldn't load your bookmarks." onRetry={onRefresh} retrying={refreshing} />
+      ) : rows.length === 0 ? (
         <ScrollView contentContainerStyle={[S.center, { flexGrow: 1, padding: 32, gap: 12 }]}>
           <Ionicons name="bookmark-outline" size={48} color={colors.primary} />
           <Text style={S.emptyTitle}>No bookmarks yet</Text>
           <Text style={S.emptySub}>
-            Long-press any message in a chat and choose Bookmark to save it here.
+            Long-press any message in a chat and choose Star to save it here.
           </Text>
         </ScrollView>
       ) : (
@@ -157,16 +200,13 @@ export default function BookmarksScreen() {
               <View style={S.iconBox}><Ionicons name="bookmark-outline" size={22} color={colors.primary} /></View>
               <View style={{ flex: 1 }}>
                 <Text style={S.rowChat} numberOfLines={1}>
-                  {b.message?.chatName
-                    || (b.message?.chatType === 'group' ? 'Group' : 'Direct chat')
-                    || '(deleted chat)'}
+                  {!b.message ? '(deleted chat)'
+                    : !views.has(b.id) ? ' '
+                    : views.get(b.id)!.locked ? 'Locked chat'
+                    : (b.message.chatName || (b.message.chatType === 'group' ? 'Group' : 'Direct chat'))}
                 </Text>
                 <Text style={S.rowContent} numberOfLines={2}>
-                  {b.message
-                    ? b.message.deletedAt
-                      ? '(message deleted by sender)'
-                      : (b.message.content || typeLabel(b.message.type))
-                    : '(message no longer available)'}
+                  {views.get(b.id)?.text ?? '…'}
                 </Text>
                 <Text style={S.rowWhen}>Saved {formatAgo(b.createdAt)}</Text>
               </View>
@@ -185,6 +225,9 @@ function typeLabel(t: string): string {
     case 'audio':   return '🎙️ Voice message';
     case 'file':    return '📎 File';
     case 'sticker': return '🎨 Sticker';
+    case 'location': return '📍 Location';
+    case 'poll':    return '📊 Poll';
+    case 'vaultbeam': return '📦 File';
     default:        return '(no text)';
   }
 }
@@ -210,7 +253,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   backTxt:      { color: c.text, fontSize: 26, fontWeight: '600' },
   title:        { color: c.text, fontSize: 22, fontWeight: '800' },
 
-  errorTxt:     { color: c.danger, paddingHorizontal: 16, paddingVertical: 8, fontSize: 12 },
   emptyTitle:   { color: c.text, fontSize: 16, fontWeight: '700', marginBottom: 8, textAlign: 'center' },
   emptySub:     { color: c.textDim, fontSize: 13, lineHeight: 18, textAlign: 'center' },
 

@@ -11,6 +11,7 @@ import { num } from '../../utils/financeFormat';
 import { formatINR } from '../../utils/interest';
 import { emi, amortization } from '../../utils/finance';
 import { sharePdf, pdfDocument, kvTable, htmlTable } from '../../utils/financeIO';
+import { friendlyError } from '../../lib/friendlyError';
 
 const LOAN_TYPES = ['Home', 'Car', 'Bike', 'Personal', 'Education', 'Business'];
 
@@ -28,7 +29,7 @@ export default function EmiCalc() {
   // PDF to match input that had not been calculated yet — "₹NaN" the moment a
   // field was half-typed. A result is a snapshot, not a view of the form
   // (2026-09-17).
-  const [res, setRes] = useState<{ emi: number; totalInterest: number; totalPayment: number; months: number; P: number; R: number } | null>(null);
+  const [res, setRes] = useState<{ emi: number; totalInterest: number; totalPayment: number; months: number; P: number; R: number; loanType: string } | null>(null);
   const [showSchedule, setShowSchedule] = useState(false);
 
   const months = () => { const n = num(tenure) || 0; return unit === 'yr' ? Math.round(n * 12) : Math.round(n); };
@@ -42,8 +43,10 @@ export default function EmiCalc() {
     // screen was the only thing refusing to pass 0 through. A rate must be a
     // real number and not negative; it does NOT have to be positive.
     if (!(P > 0) || !Number.isFinite(R) || R < 0 || !(n > 0)) return Alert.alert('EMI', 'Enter a valid amount, rate and tenure.');
+    // A mistyped tenure would otherwise build, and print, thousands of rows.
+    if (n > 600) return Alert.alert('Tenure', 'Enter a tenure of up to 50 years (600 months).');
     const r = emi(P, R, n);
-    setRes({ ...r, months: n, P, R });
+    setRes({ ...r, months: n, P, R, loanType });
     setShowSchedule(false);
   };
 
@@ -55,17 +58,18 @@ export default function EmiCalc() {
   const onShare = async () => {
     if (!res) return;
     const body = kvTable([
-      { k: 'Loan type', v: `${loanType} Loan` },
+      { k: 'Loan type', v: `${res.loanType} Loan` },
       { k: 'Loan amount', v: formatINR(res.P) },
       { k: 'Interest rate', v: `${res.R}% p.a.` },
       { k: 'Tenure', v: `${res.months} months` },
       { k: 'Monthly EMI', v: formatINR(res.emi), tot: true },
       { k: 'Total interest', v: formatINR(res.totalInterest) },
       { k: 'Total payment', v: formatINR(res.totalPayment) },
-    ]) + '<h3 style="margin-top:20px;font-size:14px;color:#6D3FA8">Amortization (first 12 months)</h3>' +
+    ]) + '<h3 style="margin-top:20px;font-size:14px;color:#6D3FA8">Amortization schedule</h3>' +
+    // Every month: the screen says the full schedule is in the PDF.
     htmlTable(['Month', 'EMI', 'Principal', 'Interest', 'Balance'],
-      schedule.slice(0, 12).map(r => [r.month, formatINR(r.emi), formatINR(r.principal), formatINR(r.interest), formatINR(r.balance)]));
-    try { await sharePdf(pdfDocument('EMI Report', body), 'emi'); } catch (e: any) { Alert.alert('Share failed', e?.message ?? 'Try again'); }
+      schedule.map(r => [r.month, formatINR(r.emi), formatINR(r.principal), formatINR(r.interest), formatINR(r.balance)]));
+    try { await sharePdf(pdfDocument('EMI Report', body), 'emi'); } catch (e) { Alert.alert('Share failed', friendlyError(e, 'Could not create the PDF. Please try again.')); }
   };
 
   return (

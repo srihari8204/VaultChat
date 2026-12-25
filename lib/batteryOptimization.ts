@@ -35,25 +35,18 @@ export async function getManufacturer(): Promise<Manufacturer> {
 /**
  * IS the app currently exempt from battery optimization?
  *
- * The counterpart to requestIgnoreBatteryOptimizations below, and the reason
- * the native VaultPower module exists: until this, the app could ASK for the
- * exemption but never read the answer, so it asked and then assumed. That is
- * the same "reported success while doing nothing" shape that hid a dead
- * background location service for an entire session.
+ * The counterpart to requestIgnoreBatteryOptimizations below: without it the app
+ * could ASK for the exemption but never read the answer. It used to ask a native
+ * module (VaultPower) that no build contains, so it always answered "yes".
  *
- * Returns TRUE when unknown — on iOS, on a build without the native module, or
- * if the platform call fails. A false alarm telling someone their location
+ * Returns TRUE when unknown — on iOS, or if the platform call fails. A false alarm telling someone their location
  * sharing is broken when it is fine is worse than staying quiet: this value
  * only ever decides whether to WARN.
  */
 export async function isIgnoringBatteryOptimizations(): Promise<boolean> {
   if (Platform.OS !== 'android') return true;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { NativeModules } = require('react-native');
-    const mod = NativeModules?.VaultPower;
-    if (!mod?.isIgnoringBatteryOptimizations) return true;
-    return await mod.isIgnoringBatteryOptimizations();
+    return !(await (await import('expo-battery')).isBatteryOptimizationEnabledAsync());
   } catch { return true; }
 }
 
@@ -62,11 +55,7 @@ export async function isIgnoringBatteryOptimizations(): Promise<boolean> {
 export async function isPowerSaveMode(): Promise<boolean> {
   if (Platform.OS !== 'android') return false;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { NativeModules } = require('react-native');
-    const mod = NativeModules?.VaultPower;
-    if (!mod?.isPowerSaveMode) return false;
-    return await mod.isPowerSaveMode();
+    return await (await import('expo-battery')).isLowPowerModeEnabledAsync();
   } catch { return false; }
 }
 

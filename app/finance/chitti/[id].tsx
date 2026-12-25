@@ -1,13 +1,17 @@
 // app/finance/chitti/[id].tsx — Lucky Draw group detail: Members + manual Collections.
 // Members carry name, mobile (validated) and address. Local-only — see db/chitti.ts.
 
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
+import { KeyboardSafe } from '../../../components/ui';
 import { View, Text, ScrollView, StyleSheet, TouchableOpacity, Alert } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { TABULAR, type FinancePalette } from '../../../constants/financeTheme';
-import { FinHeader, HeroCard, Segment, StatTile, TileGrid, Field, Btn, Label, Card } from '../../../components/finance/ui';
+import { FinHeader, HeroCard, Segment, StatTile, TileGrid, Field, Btn, Label, Card, EmptyState, LoadingState, ErrorState } from '../../../components/finance/ui';
+import { useLoadStatus } from '../../../components/finance/useLoad';
+import { dropRemindersOf } from '../../../components/finance/notify';
+import { friendlyError } from '../../../lib/friendlyError';
 import { inrShort, fmtDate, fmtDateTime, num } from '../../../utils/financeFormat';
 import { formatINR } from '../../../utils/interest';
 import {
@@ -52,14 +56,18 @@ export default function ChittiDetail() {
   const [bid, setBid] = useState('');
   const [commission, setCommission] = useState('');
 
+  const { status: load, begin, done, fail } = useLoadStatus();
+  const lock = useRef(false);
+
   const reload = useCallback(() => {
-    if (!id) return;
-    getGroup(id).then(setG);
-    listMembers(id).then(setMembers);
-    listCollections(id).then(setCollections);
-    listAuctions(id).then(setAuctions);
+    if (!id) { done(); return; }
+    begin();
+    // All or nothing: members shown without their dues would read as unpaid.
+    Promise.all([getGroup(id), listMembers(id), listCollections(id), listAuctions(id)])
+      .then(([group, mem, col, auc]) => { setG(group); setMembers(mem); setCollections(col); setAuctions(auc); done(); })
+      .catch(fail);
     listTimeline('chitti', id).then(setTimeline).catch(() => {});
-  }, [id]);
+  }, [id, begin, done, fail]);
   useFocusEffect(reload);
 
   const statusFor = useCallback(
@@ -72,7 +80,27 @@ export default function ChittiDetail() {
     [members, statusFor],
   );
 
-  if (!g) return <View style={s.screen}><FinHeader title="Lucky Draw Group" /></View>;
+  if (!g || load === 'error') return (
+    <View style={s.screen}>
+      <FinHeader title="Lucky Draw Group" />
+      {load === 'loading' ? <LoadingState label="Loading this group" />
+        : load === 'error' ? <ErrorState title="Could not load this group" sub="It could not be read. Nothing has been lost." onRetry={reload} />
+        : <EmptyState icon="people-outline" title="Group not found" sub="It may have been deleted." />}
+    </View>
+  );
+
+  // Capped, so a group saved with a mistyped duration can still be opened (and deleted).
+  const months = Array.from({ length: Math.max(1, Math.min(g.duration, 600)) }, (_, i) => i + 1);
+
+  // One write at a time, and never a silent failure: two quick taps on a due
+  // added two rows for the same month, and a write that failed looked saved.
+  const guard = async (fn: () => Promise<void>) => {
+    if (lock.current) return;
+    lock.current = true;
+    try { await fn(); }
+    catch (e) { Alert.alert('Could not save', friendlyError(e, 'Could not save that change. Please try again.')); }
+    finally { lock.current = false; }
+  };
 
   const openAddMember = () => {
     setEditingId(null); setMName(''); setMPhone(''); setMAddress('');
@@ -94,21 +122,24 @@ export default function ChittiDetail() {
       phone = norm;
     }
     const address = mAddress.trim() || null;
-    if (editingId) {
-      await updateMember(editingId, { name, phone, address });
-    } else {
-      await insertMember({ group_id: g.id, name, phone, address, number: members.length + 1 });
-    }
-    setShowMemberForm(false);
-    reload();
+    return guard(async () => {
+      if (editingId) {
+        await updateMember(editingId, { name, phone, address });
+      } else {
+        // After a removal the count is no longer the highest number in use.
+        await insertMember({ group_id: g.id, name, phone, address, number: members.reduce((n, m) => Math.max(n, m.number), 0) + 1 });
+      }
+      setShowMemberForm(false);
+      reload();
+    });
   };
 
-  const cycleStatus = async (m: ChittiMember) => {
+  const cycleStatus = (m: ChittiMember) => guard(async () => {
     const cur = statusFor(m.id);
     const next = CYCLE[(CYCLE.indexOf(cur) + 1) % CYCLE.length];
     await markCollection(g.id, m.id, month, g.installment, next);
     reload();
-  };
+  });
 
   const submitAuction = async () => {
     // `|| 0` SWALLOWED THE HARDENED PARSER (2026-09-17). num() answers NaN for
@@ -122,9 +153,18 @@ export default function ChittiDetail() {
     if (!(b > 0)) return Alert.alert('Winning bid', 'Enter the winning bid amount.');
     if (!(c >= 0)) return Alert.alert('Commission', 'The commission must be a plain number — digits only, 1200 or 1,200 — or empty for none. It cannot be negative.');
     const winner = members.find(m => m.id === winnerId);
-    await recordAuction(g, month, winnerId, winner?.name ?? '—', b, c);
-    setBid(''); setCommission(''); setWinnerId(null);
-    reload();
+    const save = () => guard(async () => {
+      await recordAuction(g, month, winnerId, winner?.name ?? '—', b, c);
+      setBid(''); setCommission(''); setWinnerId(null);
+      reload();
+    });
+    // A month holds one auction: recording it again overwrites the earlier result.
+    const earlier = auctions.find(a => a.month === month);
+    if (!earlier) return save();
+    Alert.alert('Replace auction?', `Month ${month} already has an auction, won by ${earlier.winner_name}. Replace it?`, [
+      { text: 'Cancel', style: 'cancel' },
+      { text: 'Replace', style: 'destructive', onPress: save },
+    ]);
   };
   // Mirrors recordAuction exactly, so the preview can never promise a number
   // the recorded auction won't produce.
@@ -139,7 +179,11 @@ export default function ChittiDetail() {
 
   const onDelete = () => Alert.alert('Delete group?', `Delete ${g.name} with its members, dues, auctions and history? This cannot be undone.`, [
     { text: 'Cancel', style: 'cancel' },
-    { text: 'Delete', style: 'destructive', onPress: () => deleteGroup(g.id).then(() => router.back()) },
+    { text: 'Delete', style: 'destructive', onPress: () => guard(async () => {
+      await deleteGroup(g.id);
+      dropRemindersOf('chitti', g.id).catch(() => {});
+      router.back();
+    }) },
   ]);
 
   const nextAuction = g.start_date + (month) * 30 * 86400000;
@@ -162,7 +206,8 @@ export default function ChittiDetail() {
           <TouchableOpacity accessibilityRole="button" accessibilityLabel="Delete this group" onPress={onDelete} hitSlop={8}><Ionicons name="trash-outline" size={20} color={FIN.bad} /></TouchableOpacity>
         </>
       } />
-      <ScrollView contentContainerStyle={s.body} showsVerticalScrollIndicator={false}>
+      <KeyboardSafe style={{ flex: 1 }}>
+      <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
         <HeroCard>
           <Text style={s.heroLabel}>CHIT VALUE</Text>
           <Text style={s.heroVal}>{inrShort(g.chit_value)}</Text>
@@ -175,8 +220,8 @@ export default function ChittiDetail() {
         <View style={s.tileRow}>
           <TileGrid>
           <StatTile value={String(members.length)} label={`of ${g.members} members`} tone="brand" />
-          <StatTile value={String(paidThisMonth)} label="Paid this month" tone="good" />
-          <StatTile value={String(members.length - paidThisMonth)} label="Pending" tone="warn" />
+          <StatTile value={String(paidThisMonth)} label={`Paid · month ${month}`} tone="good" />
+          <StatTile value={String(members.length - paidThisMonth)} label={`Not paid · month ${month}`} tone="warn" />
           </TileGrid>
         </View>
 
@@ -221,7 +266,7 @@ export default function ChittiDetail() {
                   'Remove member?',
                   `Remove ${m.name} from ${g.name}? Their collection history stays in the group totals but is no longer attributed. This cannot be undone.`,
                   [{ text: 'Cancel', style: 'cancel' },
-                   { text: 'Remove', style: 'destructive', onPress: () => deleteMember(m.id).then(reload) }],
+                   { text: 'Remove', style: 'destructive', onPress: () => guard(async () => { await deleteMember(m.id); reload(); }) }],
                 )} hitSlop={8}>
                   <Ionicons name="close" size={16} color={FIN.faint} />
                 </TouchableOpacity>
@@ -232,7 +277,7 @@ export default function ChittiDetail() {
           <>
             {/* Month selector */}
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.monthRow}>
-              {Array.from({ length: g.duration }, (_, i) => i + 1).map(mn => (
+              {months.map(mn => (
                 <TouchableOpacity key={mn} style={[s.monthChip, month === mn && s.monthChipOn]} onPress={() => setMonth(mn)}>
                   <Text style={[s.monthTxt, month === mn && { color: FIN.onBrand }]}>M{mn}</Text>
                 </TouchableOpacity>
@@ -261,7 +306,7 @@ export default function ChittiDetail() {
               <View style={s.auctionForm}>
                 <Text style={s.formLabel}>Record auction · Month {month}</Text>
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.monthRow}>
-                  {Array.from({ length: g.duration }, (_, i) => i + 1).map(mn => (
+                  {months.map(mn => (
                     <TouchableOpacity key={mn} style={[s.monthChip, month === mn && s.monthChipOn]} onPress={() => setMonth(mn)}>
                       <Text style={[s.monthTxt, month === mn && { color: FIN.onBrand }]}>M{mn}</Text>
                     </TouchableOpacity>
@@ -313,7 +358,7 @@ export default function ChittiDetail() {
                   'Delete auction?',
                   `Delete month ${a.month}'s auction? The bid and the winner are removed and this is not recorded in the timeline. This cannot be undone.`,
                   [{ text: 'Cancel', style: 'cancel' },
-                   { text: 'Delete', style: 'destructive', onPress: () => deleteAuction(a.id).then(reload) }],
+                   { text: 'Delete', style: 'destructive', onPress: () => guard(async () => { await deleteAuction(a.id); reload(); }) }],
                 )} hitSlop={8}><Ionicons name="close" size={16} color={FIN.faint} /></TouchableOpacity>
               </View>
             ))}
@@ -336,6 +381,7 @@ export default function ChittiDetail() {
         )}
         <View style={{ height: 30 }} />
       </ScrollView>
+      </KeyboardSafe>
     </View>
   );
 }

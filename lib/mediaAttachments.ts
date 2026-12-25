@@ -75,6 +75,30 @@ export async function uploadEncryptedAttachment(
   return { attachmentId: res.id, mediaKey: mk };
 }
 
+/**
+ * The error for a download the server refused (`status` and `revoked` on it).
+ *
+ * 410 with `revoked` is the sender destroying the file, and for a device that
+ * was offline at that moment this answer is the only notice it ever gets
+ * (lib/protectedMedia, "offline"). Nobody looked at it: the key and every copy
+ * stayed, and the bubble just failed to load. Used by lib/mediaStore as well.
+ */
+export async function downloadRefused(
+  attachmentId: string, status: number, headers?: Record<string, string>,
+): Promise<Error> {
+  const err: any = new Error(`attachment ${attachmentId} download failed (${status})`);
+  err.status = status;
+  if (status === 410) {
+    try {
+      // The native downloaders do not all keep an error's body, so ask again.
+      const body = await (await fetch(attachmentUrl(attachmentId), { headers })).json();
+      // Lazy: protectedMedia imports mediaStore, which imports this module.
+      err.revoked = await (await import('./protectedMedia')).handleFetchStatus(attachmentId, status, body);
+    } catch { /* offline again — the next attempt asks once more */ }
+  }
+  return err;
+}
+
 // Download an attachment's ciphertext to disk (streaming) and decrypt it to
 // `dest` in bounded memory. Falls back to the whole-file JS path (fetch →
 // arrayBuffer → decrypt) only when the native engines are absent.
@@ -84,7 +108,7 @@ async function downloadAndDecrypt(
   const ctTmp = (FileSystem as any).cacheDirectory + `ct_${attachmentId}_${Date.now()}`;
   try {
     const r = await FileSystem.downloadAsync(attachmentUrl(attachmentId), ctTmp, { headers });
-    if ((r.status ?? 0) >= 400) throw new Error(`attachment ${attachmentId} download failed (${r.status})`);
+    if ((r.status ?? 0) >= 400) throw await downloadRefused(attachmentId, r.status, headers);
     const streamed = await decryptMediaFile(ctTmp, dest, mk);
     if (!streamed) {
       const ctB64 = await FileSystem.readAsStringAsync(ctTmp, { encoding: 'base64' });
@@ -98,8 +122,10 @@ async function downloadAndDecrypt(
 
 // Resolve a renderable URI for an attachment, decrypting if we hold a key.
 /**
- * Resolve an attachment to a renderable URI. Thin wrapper over
+ * Resolve an ENCRYPTED attachment to a renderable URI. Thin wrapper over
  * getAttachmentLocalUri so every caller shares ONE persistent, cache-first path.
+ * Rejects when neither a stored copy nor the key is here yet: without the key the
+ * download is ciphertext, which was saved as the photo and stayed broken for good.
  *
  * It used to differ in two ways that both broke offline viewing:
  *   • Plaintext attachments returned the REMOTE url, so opening a photo needed
@@ -116,7 +142,11 @@ async function downloadAndDecrypt(
 export async function getDecryptedAttachmentUri(
   attachmentId: string,
 ): Promise<{ uri: string; headers?: Record<string, string> }> {
-  return { uri: await getAttachmentLocalUri(attachmentId) };
+  const stored = await storedAttachmentUri(attachmentId);
+  if (!stored && !(await hasLegacyCopy(attachmentId)) && !(await getMediaKey(attachmentId))) {
+    throw Object.assign(new Error('This file cannot be decrypted on this device yet.'), { code: 'MEDIA_KEY_MISSING' });
+  }
+  return { uri: stored ?? await getAttachmentLocalUri(attachmentId) };
 }
 
 // Resolve ANY attachment (plaintext or encrypted) to a local file:// URI.
@@ -137,7 +167,35 @@ async function ensureMediaDir(): Promise<void> {
   _mediaDirReady = true;
 }
 
-export async function getAttachmentLocalUri(attachmentId: string): Promise<string> {
+/** The copy already on this device, or null. Never downloads. */
+export async function storedAttachmentUri(attachmentId: string): Promise<string | null> {
+  const path = MEDIA_DIR + `media_${attachmentId}`;
+  const info = await FileSystem.getInfoAsync(path).catch(() => null);
+  return info?.exists && (info as any).size ? path : null;
+}
+
+const legacyPath = (attachmentId: string) => (FileSystem as any).cacheDirectory + `dec_${attachmentId}`;
+async function hasLegacyCopy(attachmentId: string): Promise<boolean> {
+  const info = await FileSystem.getInfoAsync(legacyPath(attachmentId)).catch(() => null);
+  return !!(info?.exists && (info as any).size);
+}
+
+// One transfer per attachment. The bubble asks twice for the same encrypted
+// photo while it loads (its own decrypt, and the cache probe in lib/mediaStore),
+// and both wrote the same `.part`: the first to finish moved the other's
+// half-written file into place, which then counts as the complete one for good.
+const inFlight = new Map<string, Promise<string>>();
+
+export function getAttachmentLocalUri(attachmentId: string): Promise<string> {
+  let job = inFlight.get(attachmentId);
+  if (!job) {
+    job = resolveLocal(attachmentId).finally(() => { inFlight.delete(attachmentId); });
+    inFlight.set(attachmentId, job);
+  }
+  return job;
+}
+
+async function resolveLocal(attachmentId: string): Promise<string> {
   const token = await getAccessToken();
   const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
   const mk = await getMediaKey(attachmentId);
@@ -170,10 +228,8 @@ export async function getAttachmentLocalUri(attachmentId: string): Promise<strin
   // so for anything already delivered this cached file is the ONLY copy left.
   // Re-downloading would 404 and the user would lose media they can see today.
   try {
-    const legacy = (FileSystem as any).cacheDirectory + `dec_${attachmentId}`;
-    const li = await FileSystem.getInfoAsync(legacy);
-    if (li.exists && (li as any).size) {
-      await FileSystem.moveAsync({ from: legacy, to: cached });
+    if (await hasLegacyCopy(attachmentId)) {
+      await FileSystem.moveAsync({ from: legacyPath(attachmentId), to: cached });
       return cached;
     }
   } catch { /* fall through to a normal fetch */ }
@@ -184,9 +240,7 @@ export async function getAttachmentLocalUri(attachmentId: string): Promise<strin
       // into memory — doing that (fetch→arrayBuffer→base64) OOM'd when several
       // video bubbles resolved at once. downloadAsync (legacy) writes to disk.
       const r = await FileSystem.downloadAsync(attachmentUrl(attachmentId), part, { headers });
-      if ((r.status ?? 0) >= 400) {
-        throw new Error(`attachment ${attachmentId} download failed (${r.status})`);
-      }
+      if ((r.status ?? 0) >= 400) throw await downloadRefused(attachmentId, r.status, headers);
     } else {
       // Encrypted: download to disk + streaming decrypt (P3.1) — bounded memory
       // even when several video bubbles resolve at once.

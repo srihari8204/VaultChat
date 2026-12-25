@@ -19,6 +19,7 @@ import { searchInChat, type InChatMessageHit } from '../lib/chatService';
 import { setPendingJump } from '../lib/chatJump';
 import { AuroraBackground } from '../components/ui';
 import { HEADER_TOP } from '../constants/layout';
+import { useChatAccessGuard } from '../lib/useChatAccessGuard';
 
 function useS() {
   const { colors } = useTheme();
@@ -100,9 +101,12 @@ export default function InChatSearchScreen() {
   };
 
   const onTapResult = (messageId: number) => {
+    if (!chatId) { router.back(); return; }
     // Hand the target to the chat screen, then return to it; it scrolls there.
-    if (chatId) setPendingJump(chatId, messageId);
-    router.back();
+    // Not back(): this screen is opened from the chat's info screen, so back()
+    // landed there and the message was never shown.
+    setPendingJump(chatId, messageId);
+    router.dismissTo({ pathname: '/chat', params: { id: chatId } } as any);
   };
 
   const renderItem = ({ item }: { item: InChatMessageHit }) => (
@@ -116,6 +120,10 @@ export default function InChatSearchScreen() {
   );
 
   const hasQuery = query.trim().length > 0;
+
+  // Locked / hidden chats are unlocked on the chat screen, not here.
+  const blocked = useChatAccessGuard(chatId);
+  if (blocked) return <View style={[s.root, { backgroundColor: colors.bg }]} />;
 
   return (
     <View style={s.root}>

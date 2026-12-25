@@ -62,14 +62,15 @@ export default function RestoreBackupScreen() {
   const [busy, setBusy] = useState<null | 'cloud' | 'drive'>(null);
   const [restored, setRestored] = useState<number | null>(null);
 
-  useEffect(() => { cloudBackupMeta().then(setMeta).catch(() => setMeta({ exists: false })); }, []);
+  useEffect(() => { cloudBackupMeta().then(setMeta).catch(() => setMeta({ exists: false, unavailable: true })); }, []);
 
   // Leaving — by any route — must mark the prompt seen, or a user who skips is
-  // asked again on the next cold start, which reads as the app nagging.
+  // asked again on the next cold start, which reads as the app nagging. Except
+  // when the lookup failed: nothing has been offered yet, so ask again later.
   const leave = useCallback(async () => {
-    await markRestorePromptSeen();
+    if (!meta?.unavailable) await markRestorePromptSeen();
     router.replace('/(tabs)/chats' as any);
-  }, [router]);
+  }, [router, meta]);
 
   const run = useCallback(async (from: 'cloud' | 'drive') => {
     if (busy) return;
@@ -125,7 +126,9 @@ export default function RestoreBackupScreen() {
             ? 'Looking for a backup…'
             : meta.exists
               ? 'We found a backup for this account. Restoring brings your messages and media onto this phone.'
-              : 'No backup was found for this account. You can carry on — new messages will be backed up from here.'}
+              : meta.unavailable
+                ? 'We could not check for a backup. Check your connection. You can also restore later from Settings → Chat backup.'
+                : 'No backup was found for this account. You can carry on — new messages will be backed up from here.'}
         </Text>
 
         {meta?.exists && (

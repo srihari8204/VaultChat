@@ -57,15 +57,21 @@ export default function ChatThemesScreen() {
 
   useEffect(() => {
     (async () => {
-      const saved = await AsyncStorage.getItem(key);
+      const saved = await AsyncStorage.getItem(key).catch(() => null);
       if (saved) setSelected(saved);
     })();
   }, [key]);
 
   const apply = async (id: string) => {
+    const before = selected;
     setSelected(id);
-    if (id === 'default') await AsyncStorage.removeItem(key);
-    else await AsyncStorage.setItem(key, id);
+    try {
+      if (id === 'default') await AsyncStorage.removeItem(key);
+      else await AsyncStorage.setItem(key, id);
+    } catch {
+      setSelected(before);
+      Alert.alert('Error', 'Could not save the bubble theme.');
+    }
   };
 
   const current = BUBBLE_THEMES.find(t => t.id === selected) || BUBBLE_THEMES[0];

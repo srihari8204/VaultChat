@@ -6,6 +6,7 @@
 
 import { useMemo, useState } from 'react';
 import { Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, TouchableOpacity, View } from 'react-native';
+import { SCREEN_BOTTOM } from '../../constants/layout';
 import { SECURITY_QUESTION_POOL, questionLabel } from '../../constants/securityQuestionPool';
 import { type AuthPalette } from '../../constants/authTheme';
 import { useAuthTheme } from '../../lib/useAuthTheme';
@@ -57,7 +58,7 @@ export function SecurityQuestionRow({
 
       <Modal visible={open} transparent animationType="fade" onRequestClose={() => setOpen(false)}>
         <Pressable style={s.backdrop} onPress={() => setOpen(false)}>
-          <View style={s.sheet}>
+          <View style={[s.sheet, { paddingBottom: 16 + SCREEN_BOTTOM }]}>
             <Text style={s.sheetTitle}>Security question {index + 1}</Text>
             <ScrollView>
               {available.map(q => (

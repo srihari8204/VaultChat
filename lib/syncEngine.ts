@@ -485,6 +485,13 @@ export function initSync(): void {
   for (const event of ['new_message', 'message_edited', 'message_deleted']) {
     addPersistentListener(event, scheduleLiveCatchUp);
   }
+  // A sender taking back a photo has to reach this phone whichever screen is open.
+  // Only an open chat listened, and a copy already saved here is never fetched
+  // again, so the "410 on the next fetch" fallback never came for it.
+  addPersistentListener('media_revoked', (e: any) => {
+    if (!e?.attachmentId) return;
+    import('./protectedMedia').then((m) => m.wipeRevokedMedia(String(e.attachmentId))).catch(() => {});
+  });
   // AppState is a SECOND trigger, not a duplicate of the one above.
   //
   // ONLINE only fires on a TRANSITION. A device that was backgrounded with a

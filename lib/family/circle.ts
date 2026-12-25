@@ -56,10 +56,15 @@ export async function renameCircle(circleId: string, name: string): Promise<void
 
 /** Leave the circle (self-remove) and forget it locally. */
 export async function leaveCircle(circleId: string, myId: string): Promise<void> {
-  try { await removeChatMember(circleId, myId); } catch {}
+  // Forget it only once the server has let us go. Swallowing a failure here made
+  // the circle vanish from this phone while we were still a member of it.
+  try { await removeChatMember(circleId, myId); }
+  catch (e) { if (!alreadyOut(e)) throw e; }
   await removeCircle(circleId);
   await removeGroup(circleId).catch(() => {});
 }
+/** The server says we are not in the group (or it no longer exists). */
+function alreadyOut(e: any): boolean { return e?.status === 403 || e?.status === 404; }
 
 /** Guardian-only: kick a member out of the circle. */
 export async function removeCircleMember(circleId: string, userId: string): Promise<void> {
@@ -75,11 +80,17 @@ export async function setGuardian(circleId: string, userId: string, guardian: bo
  * There is no group-delete endpoint; an emptied group is equivalent (nobody can
  * see or rejoin it, invite links die with the membership). */
 export async function deleteCircle(circleId: string, myId: string): Promise<void> {
-  const members = await circleMembers(circleId).catch(() => [] as CircleMember[]);
+  // Every step must succeed before the circle is reported deleted. Ignoring the
+  // failures said "deleted", offline, while everyone was still in it.
+  const members = await circleMembers(circleId).catch((e) => { if (alreadyOut(e)) return [] as CircleMember[]; throw e; });
+  let failed = 0;
   for (const m of members) {
-    if (m.id !== myId) await removeChatMember(circleId, m.id).catch(() => {});
+    if (m.id === myId) continue;
+    try { await removeChatMember(circleId, m.id); } catch (e: any) { if (e?.status !== 404) failed++; }
   }
-  await removeChatMember(circleId, myId).catch(() => {});
+  if (failed) throw new Error(`${failed} member${failed === 1 ? '' : 's'} could not be removed, so the circle was not deleted. Try again.`);
+  try { await removeChatMember(circleId, myId); }
+  catch (e) { if (!alreadyOut(e)) throw e; }
   await removeCircle(circleId);
   await removeGroup(circleId).catch(() => {});
 }

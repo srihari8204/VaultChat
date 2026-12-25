@@ -10,7 +10,7 @@
 // On success we land in the chat; if the group needs admin approval we tell the
 // user their request was sent.
 
-import React, { useEffect, useState, useMemo, useCallback } from 'react';
+import React, { useRef, useState, useMemo, useCallback } from 'react';
 import { View, Text, StyleSheet, ActivityIndicator, TouchableOpacity } from 'react-native';
 import { useLocalSearchParams, useRouter, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -20,6 +20,7 @@ import { joinViaInvite } from '../../lib/chatService';
 import { AuroraBackground } from '../../components/ui';
 
 type Phase =
+  | { kind: 'confirm' }
   | { kind: 'joining' }
   | { kind: 'pending' }
   | { kind: 'error'; message: string };
@@ -29,11 +30,16 @@ export default function JoinScreen() {
   const s = useS();
   const router = useRouter();
   const { code } = useLocalSearchParams<{ code: string }>();
-  const [phase, setPhase] = useState<Phase>({ kind: 'joining' });
+  // Start on a confirmation: opening a link must never join a group by itself
+  // (anyone can send one, and joining shows your name to the group).
+  const [phase, setPhase] = useState<Phase>({ kind: 'confirm' });
 
+  const redeeming = useRef(false);   // one redeem per tap: a second one spends another use of the link
   const redeem = useCallback(async () => {
+    if (redeeming.current) return;
     const clean = String(code ?? '').trim();
     if (!clean) { setPhase({ kind: 'error', message: 'This invite link is missing its code.' }); return; }
+    redeeming.current = true;
     setPhase({ kind: 'joining' });
     try {
       const res = await joinViaInvite(clean);
@@ -43,10 +49,10 @@ export default function JoinScreen() {
       router.replace({ pathname: '/chat', params: { id: res.chatId } } as any);
     } catch (e: any) {
       setPhase({ kind: 'error', message: e?.message ?? 'This link is invalid, expired, or revoked.' });
+    } finally {
+      redeeming.current = false;
     }
   }, [code, router]);
-
-  useEffect(() => { redeem(); }, [redeem]);
 
   const goHome = () => router.replace('/(tabs)/chats' as any);
 
@@ -55,6 +61,20 @@ export default function JoinScreen() {
       <AuroraBackground />
       <Stack.Screen options={{ headerShown: false }} />
       <View style={s.body}>
+        {phase.kind === 'confirm' && (
+          <>
+            <Ionicons name="people-outline" size={56} color={colors.primary} />
+            <Text style={s.title}>Join this group?</Text>
+            <Text style={s.sub}>You opened a group invite link. If you join, the members will see your name and profile photo.</Text>
+            <TouchableOpacity style={[s.cta, { backgroundColor: colors.primary }]} onPress={redeem} activeOpacity={0.85}>
+              <Text style={s.ctaTxt}>Join group</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={s.ghost} onPress={goHome} activeOpacity={0.7}>
+              <Text style={s.ghostTxt}>Not now</Text>
+            </TouchableOpacity>
+          </>
+        )}
+
         {phase.kind === 'joining' && (
           <>
             <ActivityIndicator size="large" color={colors.primary} />

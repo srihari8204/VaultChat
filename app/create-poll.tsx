@@ -8,15 +8,17 @@
 import { HEADER_TOP } from '../constants/layout';
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useCallback, useState , useMemo} from 'react';
+import { useCallback, useRef, useState , useMemo} from 'react';
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, Switch, TextInput, TouchableOpacity, View } from 'react-native';
 import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { createPoll } from '../lib/chatService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { KeyboardSafe } from '../components/ui/KeyboardSafe';
 
 const MIN_OPTIONS = 2;
-const MAX_OPTIONS = 12;
+// The server rejects a poll with more than 10 options.
+const MAX_OPTIONS = 10;
 
 function useS() {
   const { colors } = useTheme();
@@ -33,6 +35,9 @@ export default function CreatePollScreen() {
   const [options,       setOptions]       = useState<string[]>(['', '']);
   const [allowMultiple, setAllowMultiple] = useState(false);
   const [posting,       setPosting]       = useState(false);
+  // `posting` only disables the button on the next render; a fast second tap
+  // got through and posted the poll twice.
+  const postingRef = useRef(false);
 
   const updateOption = useCallback((i: number, value: string) => {
     setOptions(prev => prev.map((o, idx) => idx === i ? value : o));
@@ -47,6 +52,7 @@ export default function CreatePollScreen() {
   }, []);
 
   const submit = useCallback(async () => {
+    if (postingRef.current) return;
     if (!chatId) { Alert.alert('Missing chat', 'Open this from a chat.'); return; }
     const q = question.trim();
     if (!q) { Alert.alert('Question required', 'Type the poll question first.'); return; }
@@ -58,6 +64,14 @@ export default function CreatePollScreen() {
       return;
     }
 
+    // Votes are counted per option position, so two options with the same text
+    // would split one answer's votes with nothing to tell them apart.
+    if (new Set(cleaned.map(o => o.toLowerCase())).size !== cleaned.length) {
+      Alert.alert('Duplicate options', 'Two options are the same. Change or remove one.');
+      return;
+    }
+
+    postingRef.current = true;
     setPosting(true);
     try {
       await createPoll(chatId, q, cleaned, allowMultiple);
@@ -65,12 +79,13 @@ export default function CreatePollScreen() {
     } catch (e: any) {
       Alert.alert('Could not send poll', e?.message ?? 'Try again');
     } finally {
+      postingRef.current = false;
       setPosting(false);
     }
   }, [chatId, question, options, allowMultiple, router]);
 
   return (
-    <View style={S.screen}>
+    <KeyboardSafe style={S.screen}>
       <AuroraBackground />
       <View style={S.header}>
         <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back" onPress={() => router.back()} hitSlop={10} style={S.backBtn}>
@@ -90,7 +105,7 @@ export default function CreatePollScreen() {
         </TouchableOpacity>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }}>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 60 }} keyboardShouldPersistTaps="handled">
         <Text style={S.label}>QUESTION</Text>
         <TextInput
           style={S.questionInput}
@@ -148,7 +163,7 @@ export default function CreatePollScreen() {
           />
         </View>
       </ScrollView>
-    </View>
+    </KeyboardSafe>
   );
 }
 

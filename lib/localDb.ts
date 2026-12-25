@@ -208,6 +208,10 @@ export function getLocalDb(): Promise<LocalDb> {
       mark('db_ready');
       return db;
     })();
+    // Do not keep a failed open: one bad moment at launch (disk full, file busy)
+    // left every later read, write and send failing until the app was killed.
+    const opening = _dbPromise;
+    opening.catch(() => { if (_dbPromise === opening) _dbPromise = null; });
   }
   return _dbPromise;
 }
@@ -1066,26 +1070,28 @@ export async function getAttachmentChatMap(): Promise<Record<string, string>> {
  * Derived from `messages` rather than a table of its own: an attachment IS a
  * cached message carrying meta.attachmentId, so there is no second store to
  * keep consistent, it works offline, and it is exactly as complete as the
- * cache. Deleted messages are excluded — a file whose message was revoked must
- * not reappear in a library view.
+ * cache. Deleted, expired and view-once messages are excluded — a file whose
+ * message was revoked must not reappear in a library view, and a photo that may
+ * be opened once must not be openable from here again and again.
  */
 export async function listAllAttachments(limit = 2000): Promise<Array<{
   attachmentId: string; chatId: string; messageId: number; senderId: string | null;
-  filename: string; mime: string | null; size: number; createdAt: string;
+  filename: string; mime: string | null; size: number; createdAt: string; encrypted: boolean;
 }>> {
   const db = await getLocalDb();
   const rows = await db.getAllAsync(
-    `SELECT id, chat_id, sender_id, meta, created_at FROM messages
+    `SELECT id, chat_id, sender_id, meta, created_at, expires_at FROM messages
       WHERE meta IS NOT NULL AND deleted_at IS NULL
       ORDER BY id DESC LIMIT ?`, [limit]);
 
   const out: any[] = [];
   const seen = new Set<string>();
   for (const r of rows as any[]) {
+    if (r.expires_at && Date.parse(r.expires_at) <= Date.now()) continue;
     let meta: any;
     try { meta = JSON.parse(decField(r.meta) || ''); } catch { continue; }
     const aid = meta?.attachmentId;
-    if (!aid || seen.has(String(aid))) continue;   // forwards reuse an id — list it once
+    if (!aid || meta.viewOnce || seen.has(String(aid))) continue;   // forwards reuse an id — list it once
     seen.add(String(aid));
     out.push({
       attachmentId: String(aid),
@@ -1096,6 +1102,7 @@ export async function listAllAttachments(limit = 2000): Promise<Array<{
       mime: meta.mime ?? null,
       size: Number(meta.size ?? 0),
       createdAt: r.created_at ?? '',
+      encrypted: !!meta.encrypted,
     });
   }
   return out;
@@ -1186,6 +1193,9 @@ export async function cacheRemoteDeletion(chatId: string, id: number, deletedAt:
   });
 }
 
+/** GET /chats returns at most this many rows (chatsList in chats.go). */
+const SERVER_CHAT_LIST_CAP = 200;
+
 /** Cache the chat-list summaries so the chat list renders instantly too. */
 export async function cacheChats(chats: Array<{ id: string; lastMessageAt?: string | null }>): Promise<void> {
   // Nullish = no answer, leave the cache alone. An EMPTY array is a real answer
@@ -1200,12 +1210,22 @@ export async function cacheChats(chats: Array<{ id: string; lastMessageAt?: stri
     // The sole caller passes the authoritative non-hidden list on its success
     // path, so anything absent from it is genuinely gone and can be dropped.
     // A failed fetch never reaches here, so an offline start prunes nothing.
-    const ids = chats.map(c => c.id);
-    if (ids.length) {
-      await db.runAsync(
-        `DELETE FROM chats WHERE id NOT IN (${ids.map(() => '?').join(',')})`, ids);
-    } else {
-      await db.runAsync(`DELETE FROM chats`);
+    //
+    // Except a HIDDEN chat: it is absent because it is hidden. Its row carries
+    // the flag the chat screen and lib/useChatAccessGuard ask for, so dropping
+    // it here opened the chat without the Hidden Chats PIN whenever the server
+    // could not be reached. And the server lists at most 200 chats, so a full
+    // page says nothing about the ones that are missing from it.
+    if (chats.length < SERVER_CHAT_LIST_CAP) {
+      const rows = (await db.getAllAsync(`SELECT id, data FROM chats`)) as any[];
+      const hidden = rows.filter(r => safeParse(decField(r.data) || '')?.hidden).map(r => r.id);
+      const ids = [...chats.map(c => c.id), ...hidden];
+      if (ids.length) {
+        await db.runAsync(
+          `DELETE FROM chats WHERE id NOT IN (${ids.map(() => '?').join(',')})`, ids);
+      } else {
+        await db.runAsync(`DELETE FROM chats`);
+      }
     }
     for (const c of chats) {
       await db.runAsync(
@@ -1216,12 +1236,15 @@ export async function cacheChats(chats: Array<{ id: string; lastMessageAt?: stri
   });
 }
 
-export async function getCachedChats(): Promise<any[]> {
+/** The cached chat list. Hidden chats are left out — they are shown only behind
+ *  the Hidden Chats PIN — unless the caller needs every chat this device holds. */
+export async function getCachedChats(opts: { includeHidden?: boolean } = {}): Promise<any[]> {
   const db = await getLocalDb();
   const rows = await db.getAllAsync(
     `SELECT data FROM chats ORDER BY (last_message_at IS NULL), last_message_at DESC`,
   );
-  return rows.map((r: any) => safeParse(decField(r.data) || '')).filter(Boolean);
+  const all = rows.map((r: any) => safeParse(decField(r.data) || '')).filter(Boolean);
+  return opts.includeHidden ? all : all.filter((c: any) => !c.hidden);
 }
 
 // Persist ONE chat's full detail (members, timers, pinned…) so the chat header
@@ -1233,6 +1256,24 @@ export async function cacheChatDetail(chatId: string, detail: any): Promise<void
   await db.runAsync(
     `INSERT OR REPLACE INTO chats (id, data, last_message_at) VALUES (?, ?, ?)`,
     [chatId, encField(JSON.stringify(detail)), (detail as any).lastMessageAt ?? null],
+  );
+}
+
+/**
+ * Record on the cached row that a chat was hidden or unhidden. The list refresh
+ * cannot: a hidden chat is no longer in the list, so its row would go on saying
+ * "not hidden". A chat hidden before anything was cached for it gets a minimal row.
+ */
+export async function setCachedChatHidden(chatId: string, hidden: boolean): Promise<void> {
+  if (!chatId) return;
+  const db = await getLocalDb();
+  const rows = await db.getAllAsync(`SELECT data, last_message_at FROM chats WHERE id = ? LIMIT 1`, [chatId]);
+  const row: any = rows[0];
+  const cur = row ? safeParse(decField(row.data) || '') : null;
+  if (!cur && !hidden) return;
+  await db.runAsync(
+    `INSERT OR REPLACE INTO chats (id, data, last_message_at) VALUES (?, ?, ?)`,
+    [chatId, encField(JSON.stringify({ ...(cur ?? { id: chatId }), hidden })), row?.last_message_at ?? null],
   );
 }
 
@@ -1248,6 +1289,11 @@ export async function getCachedChat(chatId: string): Promise<any | null> {
 // Durable mirror of the in-memory transfer store so a bubble's progress/status
 // survives a remount, navigation, or app restart. Not sealed — it's non-content
 // runtime state (block counts, status), never the file bytes/key/name-of-content.
+//
+// Byte counts and timestamps pass 2^31 (a transfer can be 12 GB), where `| 0`
+// wraps to a wrong or negative number.
+const whole = (v: unknown): number => Math.trunc(Number(v) || 0);
+
 export async function persistVbTransfer(t: {
   transferId: string; role?: string; status?: string; done?: number; total?: number;
   bytes?: number; totalBytes?: number; name?: string; error?: string; savedPath?: string;
@@ -1260,8 +1306,8 @@ export async function persistVbTransfer(t: {
        role=excluded.role, status=excluded.status, done=excluded.done, total=excluded.total,
        bytes=excluded.bytes, total_bytes=excluded.total_bytes, name=excluded.name,
        error=excluded.error, saved_path=excluded.saved_path, updated_at=excluded.updated_at`,
-    [t.transferId, t.role ?? null, t.status ?? null, t.done | 0, t.total | 0, t.bytes | 0,
-     t.totalBytes | 0, t.name ?? null, t.error ?? null, t.savedPath ?? null, Date.now()]);
+    [t.transferId, t.role ?? null, t.status ?? null, whole(t.done), whole(t.total), whole(t.bytes),
+     whole(t.totalBytes), t.name ?? null, t.error ?? null, t.savedPath ?? null, Date.now()]);
 }
 export async function loadVbTransfers(limit = 200): Promise<any[]> {
   const db = await getLocalDb();
@@ -1312,11 +1358,11 @@ export async function loadVbChunkStates(limit = 200): Promise<any[]> {
     `SELECT * FROM vb_chunk_state ORDER BY updated_at DESC LIMIT ?`, [limit]);
   return rows.map((r) => ({
     transferId: r.transfer_id, sessionVersion: r.session_version | 0, role: r.role,
-    totalBytes: r.total_bytes | 0, chunkCount: r.chunk_count | 0,
+    totalBytes: whole(r.total_bytes), chunkCount: r.chunk_count | 0,
     peerHave: r.peer_have ?? '', r2Have: r.r2_have ?? '', state: r.state ?? 'active',
     lastTransport: r.last_transport ?? undefined, driverState: r.driver_state ?? undefined,
     srcPath: r.src_path ?? undefined, srcSize: r.src_size ?? undefined,
-    srcMtime: r.src_mtime ?? undefined, name: r.name ?? undefined, updatedAt: r.updated_at | 0,
+    srcMtime: r.src_mtime ?? undefined, name: r.name ?? undefined, updatedAt: whole(r.updated_at),
   }));
 }
 
@@ -1555,7 +1601,8 @@ export async function clearLocalDb(): Promise<void> {
   const db = await getLocalDb();
   if (_ftsKeyPromise) { try { await _ftsKeyPromise; } catch {} }
   _ftsGeneration++;
-  await db.execAsync(`DELETE FROM messages; DELETE FROM chats; DELETE FROM sync_cursor; DELETE FROM queues; DELETE FROM kv;`);
+  await db.execAsync(`DELETE FROM messages; DELETE FROM chats; DELETE FROM sync_cursor; DELETE FROM queues; DELETE FROM kv;
+    DELETE FROM vb_transfers; DELETE FROM vb_chunk_state;`);   // these name the files sent and received
   if (_ftsOk) {
     try { await db.execAsync(`DELETE FROM msg_fts; DELETE FROM fts_meta;`); } catch {}
   }

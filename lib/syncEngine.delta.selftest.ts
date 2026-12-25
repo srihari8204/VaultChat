@@ -184,6 +184,7 @@ async function main() {
   await S.catchUp(); // Join the debounced drain before resetting shared fixture state.
   check('a background chat-list socket event fetches the new message', D.decrypted.includes(102));
   check('the listener also arms mutation events', typeof D.persistent.message_deleted === 'function' && typeof D.persistent.message_edited === 'function');
+  check('and media the sender takes back, whichever screen is open', typeof D.persistent.media_revoked === 'function');
   D.local.set(102, 'plain-102');
 
   // ── Q. a slow bulk sync must not block a live message ─────────────────

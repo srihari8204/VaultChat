@@ -43,6 +43,18 @@ export function fmtDate(ms: number): string {
   return `${p(d.getDate())}/${p(d.getMonth() + 1)}/${d.getFullYear()}`;
 }
 
+/** Inverse of fmtDate (dd/mm/yyyy); yyyy-mm-dd is read too. Local midnight;
+ *  null when blank or not a real date. */
+export function parseDate(v: string): number | null {
+  const t = (v ?? '').trim();
+  const dmy = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/.exec(t);
+  const ymd = dmy ? null : /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(t);
+  if (!dmy && !ymd) return null;
+  const day = Number(dmy ? dmy[1] : ymd![3]), month = Number(dmy ? dmy[2] : ymd![2]), year = Number(dmy ? dmy[3] : ymd![1]);
+  const d = new Date(year, month - 1, day);
+  return d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day ? d.getTime() : null;
+}
+
 /** e.g. "05 Aug 2026, 10:30 AM" */
 export function fmtDateTime(ms: number): string {
   try {

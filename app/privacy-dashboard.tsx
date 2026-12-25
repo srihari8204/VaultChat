@@ -6,9 +6,11 @@
 import { brandAlpha, type Palette } from '../constants/theme';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Stack, useRouter } from 'expo-router';
-import React, { useEffect, useRef, useState , useMemo} from 'react';
+import { Stack, useFocusEffect, useRouter } from 'expo-router';
+import React, { useCallback, useEffect, useRef, useState , useMemo} from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   Animated,
   ScrollView,
   StyleSheet,
@@ -19,8 +21,11 @@ import { useTheme } from '../lib/theme';
 import Svg, { Circle } from 'react-native-svg';
 import { getSettings, updateSettings, listTrustedContacts } from '../lib/chatService';
 import { getSecurityOverview } from '../lib/security';
+import { isMfaEnabled } from '../lib/mfa';
+import { capabilities } from '../lib/screenGuard';
 import { hasPIN } from './(constants)/authService';
 import { AppText as Text, AuroraBackground } from '../components/ui';
+import { LoadError } from '../components/ui/LoadError';
 import { HEADER_TOP } from '../constants/layout';
 
 
@@ -30,60 +35,50 @@ import { HEADER_TOP } from '../constants/layout';
 // the module-scope read froze whichever it picked for the life of the process.
 // HEADER_TOP is the live binding and already carries the gap the `+ 8` added
 // (2026-09-17).
-const STORAGE_KEY = 'vc_privacy_settings';
-
-type PrivacyLevel = 'everyone' | 'contacts' | 'nobody';
+// v2: holds only what was really read from (or saved to) the actual settings,
+// kept as the last known value for when a request fails. v1 also stored rows
+// that had merely been tapped, so it is not read any more.
+const STORAGE_KEY = 'vc_privacy_settings_v2';
 
 interface PrivacySettings {
-  faceLock: boolean;
   pinSet: boolean;
-  screenshotProtection: boolean;
   biometricLock: boolean;
-  twoFactorAuth: boolean;
   trustedContacts: boolean;
   lastSeenHidden: boolean;
   readReceiptsOff: boolean;
-  lastSeenPrivacy: PrivacyLevel;
-  profilePhotoPrivacy: PrivacyLevel;
-  aboutPrivacy: PrivacyLevel;
-  onlineStatus: boolean; // true = show, false = hide
   blockedCount: number;
 }
 
 const DEFAULT_SETTINGS: PrivacySettings = {
-  faceLock: false,
   pinSet: false,
-  screenshotProtection: true,
   biometricLock: false,
-  twoFactorAuth: false,
   trustedContacts: false,
   lastSeenHidden: false,
   readReceiptsOff: false,
-  lastSeenPrivacy: 'everyone',
-  profilePhotoPrivacy: 'everyone',
-  aboutPrivacy: 'everyone',
-  onlineStatus: true,
   blockedCount: 0,
 };
 
 interface FeatureItem {
-  key: keyof PrivacySettings;
+  key: Exclude<keyof PrivacySettings, 'blockedCount'>;
   label: string;
-  alwaysOn?: boolean;
   points: number;
-  suggestion?: string;
+  suggestion: string;
+  /** Screen that owns the setting, for rows that cannot be switched from here. */
+  route?: string;
 }
 
+// Every row mirrors a setting that really exists and is read on load, so a row
+// is ticked (and scores) only when that setting is on. Face Lock and 2FA had
+// nothing behind them: tapping them flipped a local flag and raised the score.
+// Points add up to 100 together with ALWAYS_ON_POINTS.
+const ALWAYS_ON_POINTS = 10;
+const ALWAYS_ON = ['E2E Encryption', ...(capabilities().canBlock ? ['Screenshot Protection'] : [])];
 const FEATURES: FeatureItem[] = [
-  { key: 'screenshotProtection', label: 'E2E Encryption', alwaysOn: true, points: 10 },
-  { key: 'faceLock', label: 'Face Lock', points: 10, suggestion: 'Enable Face Lock in Settings for biometric protection.' },
-  { key: 'pinSet', label: 'PIN Set', points: 10, suggestion: 'Set a PIN to add a second layer of security.' },
-  { key: 'screenshotProtection', label: 'Screenshot Protection', points: 10, suggestion: 'Screenshot protection is already enabled by default.' },
-  { key: 'biometricLock', label: 'Biometric Lock', points: 10, suggestion: 'Enable biometric lock for quick secure access.' },
-  { key: 'twoFactorAuth', label: '2FA Enabled', points: 10, suggestion: 'Enable two-factor authentication for account recovery.' },
-  { key: 'trustedContacts', label: 'Trusted Contacts Set', points: 10, suggestion: 'Designate trusted contacts for account recovery.' },
-  { key: 'lastSeenHidden', label: 'Last Seen Hidden', points: 10, suggestion: 'Hide your last seen to protect your activity.' },
-  { key: 'readReceiptsOff', label: 'Read Receipts Off', points: 10, suggestion: 'Turn off read receipts for more privacy.' },
+  { key: 'pinSet', label: 'Device PIN Set', points: 18, suggestion: 'Set a device PIN to lock this session behind a PIN only you know.', route: '/backup-pin?from=settings' },
+  { key: 'biometricLock', label: 'Device Lock at Launch', points: 18, suggestion: 'Turn on Device MFA in Settings to require your fingerprint, face or MPIN at launch.', route: '/settings' },
+  { key: 'trustedContacts', label: 'Trusted Contacts Set', points: 18, suggestion: 'Add trusted contacts: the people who are alerted when you send an emergency SOS.', route: '/trusted-contacts' },
+  { key: 'lastSeenHidden', label: 'Last Seen Hidden', points: 18, suggestion: 'Hide your last seen to protect your activity.' },
+  { key: 'readReceiptsOff', label: 'Read Receipts Off', points: 18, suggestion: 'Turn off read receipts for more privacy.' },
 ];
 
 
@@ -98,63 +93,60 @@ export default function PrivacyDashboardScreen() {
   const router = useRouter();
 
   const [settings, setSettings] = useState<PrivacySettings>(DEFAULT_SETTINGS);
-  const [, setLoading] = useState(true);
+  const [loadErr, setLoadErr] = useState<unknown>(null);
+  const [saving, setSaving] = useState<string | null>(null);
+  const savingRef = useRef(false);
 
   const fadeIn = useRef(new Animated.Value(0)).current;
   const scoreAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     Animated.timing(fadeIn, { toValue: 1, duration: 400, useNativeDriver: true }).start();
-    loadSettings();
   }, [fadeIn]);
 
-  const loadSettings = async () => {
+  const persist = (v: PrivacySettings) => { AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(v)).catch(() => {}); };
+
+  const loadSettings = useCallback(async () => {
+    let failed: unknown = null;
+    let local = DEFAULT_SETTINGS;
     try {
       const raw = await AsyncStorage.getItem(STORAGE_KEY);
-      let local = DEFAULT_SETTINGS;
-      if (raw) local = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
-      // Overlay REAL state so the score + checklist reflect reality, not local guesses.
-      const [bs, ov, pin, trusted] = await Promise.all([
-        getSettings().catch(() => null),
-        getSecurityOverview().catch(() => null),
-        hasPIN().catch(() => false),
-        listTrustedContacts().catch(() => [] as any[]),
-      ]);
-      setSettings({
-        ...local,
-        pinSet: !!pin,
-        trustedContacts: (trusted?.length ?? 0) > 0,
-        lastSeenHidden:  bs ? bs.lastSeenVisible === false : local.lastSeenHidden,
-        readReceiptsOff: bs ? bs.readReceipts === false : local.readReceiptsOff,
-        lastSeenPrivacy: bs ? (bs.lastSeenVisible ? 'everyone' : 'nobody') : local.lastSeenPrivacy,
-        profilePhotoPrivacy: bs ? (bs.profilePhotoVisible ? 'everyone' : 'nobody') : local.profilePhotoPrivacy,
-        blockedCount: ov ? ov.blockedContacts : local.blockedCount,
-      });
-    } catch {} finally {
-      setLoading(false);
-    }
-  };
+      if (raw) {
+        local = { ...DEFAULT_SETTINGS, ...JSON.parse(raw) };
+        setSettings(local);   // last known values first, then refresh
+      }
+    } catch {}
+    // Overlay REAL state so the score + checklist reflect reality, not local
+    // guesses. A request that failed keeps the last value really read — it does
+    // not mean "off".
+    const [bs, ov, pin, mfa, trusted] = await Promise.all([
+      getSettings().catch((e) => { failed = failed ?? e ?? true; return null; }),
+      getSecurityOverview().catch(() => null),
+      hasPIN().catch(() => false),
+      isMfaEnabled(),
+      listTrustedContacts().catch((e) => { failed = failed ?? e ?? true; return null; }),
+    ]);
+    // A save started while this was loading knows better than this answer does.
+    if (savingRef.current) return;
+    const next: PrivacySettings = {
+      pinSet: !!pin,
+      biometricLock: mfa,
+      trustedContacts: trusted ? trusted.length > 0 : local.trustedContacts,
+      lastSeenHidden:  bs ? bs.lastSeenVisible === false : local.lastSeenHidden,
+      readReceiptsOff: bs ? bs.readReceipts === false : local.readReceiptsOff,
+      blockedCount: ov ? ov.blockedContacts : local.blockedCount,
+    };
+    setSettings(next);
+    setLoadErr(failed);
+    persist(next);
+  }, []);
 
-  const saveSettings = async (updated: PrivacySettings) => {
-    setSettings(updated);
-    await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updated));
-  };
+  // Reload whenever the screen is shown again: several rows are changed on
+  // other screens (Settings, Device PIN, Trusted contacts).
+  useFocusEffect(useCallback(() => { loadSettings(); }, [loadSettings]));
 
-  // Calculate score
-  const calculateScore = (): number => {
-    let score = 10; // E2E always on
-    if (settings.faceLock) score += 10;
-    if (settings.pinSet) score += 10;
-    if (settings.screenshotProtection) score += 10;
-    if (settings.biometricLock) score += 10;
-    if (settings.twoFactorAuth) score += 10;
-    if (settings.trustedContacts) score += 10;
-    if (settings.lastSeenHidden) score += 10;
-    if (settings.readReceiptsOff) score += 10;
-    return Math.min(score, 100);
-  };
-
-  const score = calculateScore();
+  // The share of rows whose real setting is on — nothing else.
+  const score = ALWAYS_ON_POINTS + FEATURES.reduce((n, f) => n + (settings[f.key] ? f.points : 0), 0);
 
   useEffect(() => {
     Animated.timing(scoreAnim, { toValue: score, duration: 1200, useNativeDriver: false }).start();
@@ -166,32 +158,29 @@ export default function PrivacyDashboardScreen() {
     return colors.danger;
   };
 
-  const isFeatureEnabled = (f: FeatureItem): boolean => {
-    if (f.alwaysOn) return true;
-    return !!settings[f.key];
-  };
-
-  const toggleFeature = (key: keyof PrivacySettings) => {
-    const updated = { ...settings, [key]: !settings[key] };
-    // Sync the backend-backed toggles for real (enforced server-side).
-    if (key === 'readReceiptsOff') updateSettings({ readReceipts: !updated.readReceiptsOff }).catch(() => {});
-    if (key === 'lastSeenHidden')  updateSettings({ lastSeenVisible: !updated.lastSeenHidden }).catch(() => {});
-    saveSettings(updated);
-  };
-
-  const setPrivacyLevel = (key: 'lastSeenPrivacy' | 'profilePhotoPrivacy' | 'aboutPrivacy', value: PrivacyLevel) => {
-    const updated = { ...settings, [key]: value };
-    if (key === 'lastSeenPrivacy') {
-      updated.lastSeenHidden = value === 'nobody';
-      updateSettings({ lastSeenVisible: value !== 'nobody' }).catch(() => {});
+  // The two rows switched right here are enforced by the server: show the new
+  // value at once, and put the old one back if the server did not take it.
+  const saveToServer = async (key: 'lastSeenHidden' | 'readReceiptsOff', on: boolean) => {
+    // A ref: two taps in the same frame both see the old `saving` state.
+    if (savingRef.current || settings[key] === on) return;
+    savingRef.current = true;
+    const prev = settings;
+    const updated = { ...settings, [key]: on };
+    setSettings(updated);
+    setSaving(key);
+    try {
+      await updateSettings(key === 'readReceiptsOff' ? { readReceipts: !on } : { lastSeenVisible: !on });
+      persist(updated);
+    } catch (e: any) {
+      setSettings(prev);
+      Alert.alert('Could not save', e?.message ?? 'Try again');
+    } finally {
+      savingRef.current = false;
+      setSaving(null);
     }
-    if (key === 'profilePhotoPrivacy') {
-      updateSettings({ profilePhotoVisible: value !== 'nobody' }).catch(() => {});
-    }
-    saveSettings(updated);
   };
 
-  const suggestions = FEATURES.filter(f => !isFeatureEnabled(f) && f.suggestion);
+  const suggestions = FEATURES.filter(f => !settings[f.key]);
 
   // ── Score Ring ──
   const renderScoreRing = () => {
@@ -243,20 +232,32 @@ export default function PrivacyDashboardScreen() {
   };
 
   // ── Feature Checklist ──
+  // A row is ticked only by the real setting. The two server-backed rows are
+  // switched here; the others open the screen that owns the setting.
   const renderChecklist = () => (
     <View style={s.section}>
       <Text style={s.sectionTitle}>Security Features</Text>
-      {FEATURES.map((f, i) => {
-        const enabled = isFeatureEnabled(f);
+      {ALWAYS_ON.map(label => (
+        <View key={label} style={s.checkRow}>
+          <View style={[s.checkIcon, s.checkIconOn]}><Ionicons name="checkmark" size={14} color="#FFF" /></View>
+          <Text style={s.checkLabel}>{label}</Text>
+          <View style={s.alwaysBadge}>
+            <Text style={s.alwaysBadgeText}>Always On</Text>
+          </View>
+        </View>
+      ))}
+      {FEATURES.map((f) => {
+        const enabled = settings[f.key];
+        const toggle = f.key === 'lastSeenHidden' || f.key === 'readReceiptsOff' ? f.key : null;
         return (
           <TouchableOpacity
-            key={i}
+            key={f.key}
             style={s.checkRow}
-            onPress={() => !f.alwaysOn && toggleFeature(f.key)}
-            disabled={f.alwaysOn}
-            accessibilityRole="switch"
+            onPress={() => { if (toggle) saveToServer(toggle, !enabled); else router.push(f.route as any); }}
+            disabled={saving !== null}
+            accessibilityRole={toggle ? 'switch' : 'button'}
             accessibilityLabel={f.label}
-            accessibilityState={{ checked: enabled, disabled: f.alwaysOn }}
+            accessibilityState={{ checked: enabled, disabled: saving !== null }}
           >
             <View style={[s.checkIcon, enabled ? s.checkIconOn : s.checkIconOff]}>
               <Ionicons
@@ -266,11 +267,9 @@ export default function PrivacyDashboardScreen() {
               />
             </View>
             <Text style={[s.checkLabel, !enabled && { color: colors.textDim }]}>{f.label}</Text>
-            {f.alwaysOn && (
-              <View style={s.alwaysBadge}>
-                <Text style={s.alwaysBadgeText}>Always On</Text>
-              </View>
-            )}
+            {saving === f.key
+              ? <ActivityIndicator size="small" color={colors.primary} />
+              : f.route ? <Ionicons name="chevron-forward" size={16} color={colors.textDim} /> : null}
           </TouchableOpacity>
         );
       })}
@@ -278,76 +277,53 @@ export default function PrivacyDashboardScreen() {
   );
 
   // ── Privacy Options ──
-  const renderPrivacyOption = (
-    label: string,
-    key: 'lastSeenPrivacy' | 'profilePhotoPrivacy' | 'aboutPrivacy',
-    icon: string
-  ) => {
-    const value = settings[key];
-    const options: { label: string; value: PrivacyLevel }[] = [
-      { label: 'Everyone', value: 'everyone' },
-      { label: 'My Contacts', value: 'contacts' },
-      { label: 'Nobody', value: 'nobody' },
-    ];
-
-    return (
-      <View style={s.privacyRow}>
-        <View style={s.privacyLeft}>
-          <Ionicons name={icon as any} size={20} color={colors.accent} style={{ marginRight: 10 }} />
-          <Text style={s.privacyLabel}>{label}</Text>
-        </View>
-        <View style={s.privacyChips}>
-          {options.map(opt => (
-            <TouchableOpacity
-              key={opt.value}
-              style={[s.pChip, value === opt.value && s.pChipActive]}
-              onPress={() => setPrivacyLevel(key, opt.value)}
-              accessibilityRole="radio"
-              accessibilityState={{ selected: value === opt.value }}
-            >
-              <Text style={[s.pChipText, value === opt.value && s.pChipTextActive]}>{opt.label}</Text>
-            </TouchableOpacity>
-          ))}
-        </View>
-      </View>
-    );
-  };
-
+  // Only what is really saved and enforced is offered here. The server keeps
+  // last seen as on/off ("My Contacts" was saved as plain "everyone"), has no
+  // About or online setting, and stores but never applies the photo one, so
+  // those chips changed nothing for anyone else.
   const renderPrivacyControls = () => (
     <View style={s.section}>
       <Text style={s.sectionTitle}>Privacy Controls</Text>
-      {renderPrivacyOption('Last Seen', 'lastSeenPrivacy', 'time')}
-      {renderPrivacyOption('Profile Photo', 'profilePhotoPrivacy', 'person-circle')}
-      {renderPrivacyOption('About', 'aboutPrivacy', 'information-circle')}
-
-      {/* Online status */}
       <View style={s.privacyRow}>
         <View style={s.privacyLeft}>
-          <Ionicons name="ellipse" size={20} color={settings.onlineStatus ? colors.primary : colors.textDim} style={{ marginRight: 10 }} />
-          <Text style={s.privacyLabel}>Online Status</Text>
+          <Ionicons name="time" size={20} color={colors.accent} style={{ marginRight: 10 }} />
+          <Text style={s.privacyLabel}>Last Seen</Text>
         </View>
         <View style={s.privacyChips}>
-          <TouchableOpacity
-            style={[s.pChip, settings.onlineStatus && s.pChipActive]}
-            onPress={() => saveSettings({ ...settings, onlineStatus: true })}
-            accessibilityRole="radio"
-            accessibilityState={{ selected: settings.onlineStatus }}
-          >
-            <Text style={[s.pChipText, settings.onlineStatus && s.pChipTextActive]}>Show</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            style={[s.pChip, !settings.onlineStatus && s.pChipActive]}
-            onPress={() => saveSettings({ ...settings, onlineStatus: false })}
-            accessibilityRole="radio"
-            accessibilityState={{ selected: !settings.onlineStatus }}
-          >
-            <Text style={[s.pChipText, !settings.onlineStatus && s.pChipTextActive]}>Hide</Text>
-          </TouchableOpacity>
+          {[{ label: 'Everyone', hidden: false }, { label: 'Nobody', hidden: true }].map(opt => {
+            const active = settings.lastSeenHidden === opt.hidden;
+            return (
+              <TouchableOpacity
+                key={opt.label}
+                style={[s.pChip, active && s.pChipActive]}
+                onPress={() => saveToServer('lastSeenHidden', opt.hidden)}
+                disabled={saving !== null}
+                accessibilityRole="radio"
+                accessibilityState={{ selected: active }}
+              >
+                <Text style={[s.pChipText, active && s.pChipTextActive]}>{opt.label}</Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
       </View>
 
-      {/* Blocked contacts */}
-      <TouchableOpacity style={s.blockedRow} onPress={() => router.push('/blocked' as any)}>
+      {/* Online status is hidden per person, by Ghost Mode — there is no
+          account-wide switch for it. */}
+      <TouchableOpacity style={s.blockedRow} onPress={() => router.push('/ghost-mode' as any)} accessibilityRole="button">
+        <View style={s.privacyLeft}>
+          <Ionicons name="ellipse" size={20} color={colors.primary} style={{ marginRight: 10 }} />
+          <Text style={s.privacyLabel}>Online Status</Text>
+        </View>
+        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+          <Text style={s.manageLink}>Ghost Mode</Text>
+          <Ionicons name="chevron-forward" size={16} color={colors.accent} />
+        </View>
+      </TouchableOpacity>
+
+      {/* Blocked contacts — the list lives at the end of Settings. ('/blocked' is
+          the device-compromised lock screen, which has no way out.) */}
+      <TouchableOpacity style={s.blockedRow} onPress={() => router.push('/settings?section=blocked' as any)} accessibilityRole="button">
         <View style={s.privacyLeft}>
           <Ionicons name="ban" size={20} color={colors.danger} style={{ marginRight: 10 }} />
           <Text style={s.privacyLabel}>Blocked Contacts</Text>
@@ -399,6 +375,15 @@ export default function PrivacyDashboardScreen() {
 
         <ScrollView contentContainerStyle={{ paddingBottom: 60 }} showsVerticalScrollIndicator={false}>
           {renderScoreRing()}
+          {!!loadErr && (
+            <LoadError
+              compact
+              style={{ marginHorizontal: 16, marginTop: 12 }}
+              error={loadErr}
+              fallback="Couldn't load some of your settings."
+              onRetry={loadSettings}
+            />
+          )}
           {renderChecklist()}
           {renderPrivacyControls()}
           {renderSuggestions()}

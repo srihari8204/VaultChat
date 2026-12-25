@@ -1211,10 +1211,46 @@ func userProfilePut(w http.ResponseWriter, r *http.Request) {
 		sets = append(sets, fmt.Sprintf("%s = $%d", col, len(params)))
 		return true
 	}
-	if !add("name", "name", 100) || !add("phone", "phone", 32) ||
+	// The phone is NOT taken from here. It is the account's login and what others
+	// find it by, so it changes only through /auth/verify-otp-phone, which proves
+	// the number and moves all four columns together. This used to write `phone`
+	// and `phone_hash` for whatever was typed: anyone could be found under a
+	// number that is not theirs. Released apps send the number with every save,
+	// so it is ignored, not refused.
+	if !add("name", "name", 100) ||
 		!add("photo_url", "photoURL", 1024) || !add("status", "status", 200) {
 		httpx.Err(w, 500, "Failed to update profile")
 		return
+	}
+
+	// Everything that shows a name or status reads the *_cipher columns first
+	// (vault.IdentityFromRow). Writing only the plain ones saved nothing the user
+	// could see, for every account that has the cipher columns.
+	setCipher := func(col, value string) bool {
+		if value == "" {
+			params = append(params, nil)
+		} else {
+			c, err := vault.Encrypt(value)
+			if err != nil {
+				return false
+			}
+			params = append(params, c)
+		}
+		sets = append(sets, fmt.Sprintf("%s = $%d", col, len(params)))
+		return true
+	}
+	if v, present := b["name"]; present {
+		first, last, _ := strings.Cut(truncRunes(strings.TrimSpace(authStr(v)), 100), " ")
+		if !setCipher("first_name_cipher", first) || !setCipher("last_name_cipher", strings.TrimSpace(last)) {
+			httpx.Err(w, 500, "Failed to update profile")
+			return
+		}
+	}
+	if v, present := b["status"]; present {
+		if !setCipher("status_cipher", truncRunes(strings.TrimSpace(authStr(v)), 200)) {
+			httpx.Err(w, 500, "Failed to update profile")
+			return
+		}
 	}
 
 	if authTruthy(b["dob"]) {
@@ -1225,22 +1261,6 @@ func userProfilePut(w http.ResponseWriter, r *http.Request) {
 		}
 		params = append(params, dob)
 		sets = append(sets, fmt.Sprintf("dob = $%d", len(params)))
-	}
-
-	// Phone — normalize (digits-only, India default for 10-digit input), store
-	// the PEPPERED hash for contact lookup: HMAC(pepper, sha256(digits)).
-	if authTruthy(b["phone"]) {
-		digits := authNonDigitRe.ReplaceAllString(authStr(b["phone"]), "")
-		if len(digits) == 10 {
-			digits = "91" + digits
-		}
-		ph, err := vault.DiscoveryHash(userSha256Hex(digits))
-		if err != nil {
-			httpx.Err(w, 500, "Failed to update profile")
-			return
-		}
-		params = append(params, ph)
-		sets = append(sets, fmt.Sprintf("phone_hash = $%d", len(params)))
 	}
 
 	// Security Qs — hash answers, never store raw
@@ -1426,6 +1446,7 @@ func userDevicesPost(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 500, "Failed to register device")
 		return
 	}
+	pushTokenMoved(ctx, user.ID, pushToken)
 	httpx.JSON(w, 200, map[string]any{"id": id})
 }
 

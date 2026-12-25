@@ -1,6 +1,12 @@
 
 // app/msgrequests.tsx — Message Requests
 //
+// NOT WIRED UP. The list is read from the local 'msgRequests' key, and nothing
+// in the app or on the server writes it: a message from someone new opens a
+// normal chat in the Chats list straight away. Until requests exist end to end
+// the banner and the empty state say exactly that, instead of promising a queue
+// that never fills. What a request is meant to be:
+//
 // When someone NOT in your contacts messages you:
 //   → Their crazzychat photo + name IS shown here
 //   → So you can recognise them and decide Accept or Decline
@@ -186,7 +192,7 @@ export default function MsgRequests() {
         </TouchableOpacity>
         <View style={{flex:1}}>
           <Text style={s.title}>Message Requests</Text>
-          <Text style={s.sub}>{requests.length} PENDING REQUEST{requests.length!==1?'S':''}</Text>
+          {requests.length > 0 && <Text style={s.sub}>{requests.length} PENDING REQUEST{requests.length!==1?'S':''}</Text>}
         </View>
       </View>
 
@@ -194,17 +200,17 @@ export default function MsgRequests() {
       <View style={s.banner}>
         <Ionicons name="information-circle-outline" size={18} color={colors.textDim} style={{marginTop:1}} />
         <Text style={s.bannerTxt}>
-          These people messaged you but are not in your contacts.
-          Their <Text style={s.bannerEm}>name and photo are shown</Text> so
-          you can recognise them before deciding to accept or decline.
+          crazzychat does not hold messages back for approval yet. A message from
+          someone new <Text style={s.bannerEm}>opens a chat in your Chats list straight away</Text>.
+          To stop someone, open the chat and block them.
         </Text>
       </View>
 
       {requests.length === 0
         ? <View style={s.emptyWrap}>
             <Ionicons name="mail-open-outline" size={48} color={colors.textFaint} />
-            <Text style={s.emptyTitle}>No pending requests</Text>
-            <Text style={s.emptySub}>New requests will appear here</Text>
+            <Text style={s.emptyTitle}>Nothing waiting for approval</Text>
+            <Text style={s.emptySub}>New conversations appear in your Chats list</Text>
           </View>
         : <FlatList
             data={requests}

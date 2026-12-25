@@ -1,14 +1,16 @@
 // app/finance/ledger/new.tsx — Add a Lend / Borrow ledger entry.
 
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
 import { KeyboardSafe } from '../../../components/ui';
 import { View, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
-import { DateTimePickerAndroid } from '@react-native-community/datetimepicker';
 import { type FinancePalette } from '../../../constants/financeTheme';
 import { FinHeader, Label, Field, Segment, Radio, Btn, DateField } from '../../../components/finance/ui';
 import { useMe } from '../../../components/finance/useMe';
+import { startOfDay } from '../../../components/finance/calc';
+import { useDatePicker } from '../../../components/ui/DatePicker';
+import { friendlyError } from '../../../lib/friendlyError';
 import { fmtDate, num } from '../../../utils/financeFormat';
 import { insertLedger } from '../../../db/ledger';
 import type { LedgerPeriod } from '../../../utils/finance';
@@ -30,17 +32,16 @@ export default function NewLedger() {
   const [start, setStart] = useState<number>(Date.now());
   const [end, setEnd] = useState<number | null>(null);
   const [notes, setNotes] = useState('');
+  const saved = useRef(false);
+  const picker = useDatePicker();
 
   const pickDate = (which: 'start' | 'end') => {
-    const cur = which === 'start' ? start : (end ?? Date.now());
-    DateTimePickerAndroid.open({
-      value: new Date(cur), mode: 'date',
-      onChange: (_e, d) => { if (d) which === 'start' ? setStart(d.getTime()) : setEnd(d.getTime()); },
-    });
+    if (which === 'start') picker.open({ value: start, mode: 'date', title: 'Start Date', onPick: (d) => setStart(d.getTime()) });
+    else picker.open({ value: end ?? Date.now(), mode: 'date', title: 'End Date', onPick: (d) => setEnd(d.getTime()), onClear: () => setEnd(null) });
   };
 
   const onSave = async () => {
-    if (!me) return;
+    if (!me || saved.current) return;   // saved: the screen is closing, a late tap must not add it again
     if (!name.trim()) return Alert.alert('Name', 'Enter a name.');
     const P = num(principal), R = num(rate);
     if (!(P > 0)) return Alert.alert('Principal', 'Enter a principal greater than 0.');
@@ -51,15 +52,17 @@ export default function NewLedger() {
     // positive — NaN (a half-typed "1,2") and negatives are still refused.
     // app/finance/emi.tsx has used this exact shape since 2026-09-17.
     if (!Number.isFinite(R) || R < 0) return Alert.alert('Rate', 'Enter an interest rate of 0 or more.');
+    if (end != null && startOfDay(end) < startOfDay(start)) return Alert.alert('End date', 'The end date cannot be before the start date.');
     try {
       await insertLedger({
         user_id: me.id, direction, name: name.trim(), mobile: mobile.trim() || null,
         interest_type: itype, principal: P, rate: R, rate_mode: rateMode, period,
         start_date: start, end_date: end, notes: notes.trim() || null,
       });
+      saved.current = true;
       router.back();
-    } catch (e: any) {
-      Alert.alert('Could not save', e?.message ?? 'Try again');
+    } catch (e) {
+      Alert.alert('Could not save', friendlyError(e, 'Could not save this ledger. Please try again.'));
     }
   };
 
@@ -111,6 +114,7 @@ export default function NewLedger() {
           <View style={{ height: 30 }} />
         </ScrollView>
       </KeyboardSafe>
+      {picker.element}
     </View>
   );
 }

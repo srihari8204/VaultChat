@@ -1,16 +1,18 @@
 // app/finance/ledger/update.tsx — Manual amount update (no gateway).
 // User enters what they received; remaining auto-computes but stays editable.
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useFinanceTheme } from '../../../components/finance/useFinanceTheme';
 import { KeyboardSafe } from '../../../components/ui';
 import { View, Text, ScrollView, StyleSheet, Alert, Platform } from 'react-native';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { type FinancePalette } from '../../../constants/financeTheme';
-import { FinHeader, Label, Field, Btn, Card, RowLine } from '../../../components/finance/ui';
+import { FinHeader, Label, Field, Btn, Card, RowLine, EmptyState, LoadingState, ErrorState } from '../../../components/finance/ui';
+import { useLoadStatus } from '../../../components/finance/useLoad';
 import { formatINR, fmtDateTime, num } from '../../../utils/financeFormat';
 import { getLedger, addLedgerUpdate, type LedgerEntry } from '../../../db/ledger';
 import { round2 } from '../../../utils/interest';
+import { friendlyError } from '../../../lib/friendlyError';
 
 export default function UpdateAmount() {
   const FIN = useFinanceTheme();
@@ -23,7 +25,14 @@ export default function UpdateAmount() {
   const [note, setNote] = useState('');
   const [touchedRemaining, setTouchedRemaining] = useState(false);
 
-  const load = useCallback(() => { if (id) getLedger(id).then(setE); }, [id]);
+  const saved = useRef(false);
+  const { status, begin, done, fail } = useLoadStatus();
+
+  const load = useCallback(() => {
+    if (!id) { done(); return; }
+    begin();
+    getLedger(id).then(row => { setE(row); done(); }).catch(fail);
+  }, [id, begin, done, fail]);
   useEffect(load, [load]);
 
   // auto-fill remaining = current remaining − received (until the user edits it)
@@ -34,16 +43,26 @@ export default function UpdateAmount() {
     setRemaining(String(next));
   }, [received, e, touchedRemaining]);
 
-  if (!e) return <View style={s.screen}><FinHeader title="Update Amount" /></View>;
+  if (!e) return (
+    <View style={s.screen}>
+      <FinHeader title="Update Amount" />
+      {status === 'loading' ? <LoadingState label="Loading this ledger" />
+        : status === 'error' ? <ErrorState title="Could not load this ledger" sub="It could not be read. Nothing has been lost." onRetry={load} />
+        : <EmptyState icon="document-outline" title="Ledger not found" sub="It may have been deleted." />}
+    </View>
+  );
 
   const onSave = async () => {
+    if (saved.current) return;   // the screen is closing: a late tap must not record the payment again
     const rec = num(received), rem = num(remaining);
     if (!(rec > 0)) return Alert.alert('Received', 'Enter the amount received (greater than 0).');
-    if (!(rem >= 0)) return Alert.alert('Remaining', 'Enter a valid remaining amount.');
+    // An emptied field reads as 0, which would mark the loan as fully repaid.
+    if (!remaining.trim() || !(rem >= 0)) return Alert.alert('Remaining', 'Enter the amount still remaining (0 if it is fully repaid).');
     try {
       await addLedgerUpdate(e.id, rec, rem, note.trim() || null);
+      saved.current = true;
       router.back();
-    } catch (err: any) { Alert.alert('Could not save', err?.message ?? 'Try again'); }
+    } catch (err) { Alert.alert('Could not save', friendlyError(err, 'Could not save this update. Please try again.')); }
   };
 
   return (

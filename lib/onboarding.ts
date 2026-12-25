@@ -22,6 +22,7 @@ import { randomBytes, bytesToHex } from '@noble/hashes/utils.js';
 import { Buffer } from 'buffer';
 import { api, setTokens, setCachedUser } from './api';
 import { uploadAttachment } from './chatService';
+import { markUnlocked } from './sessionLock';
 
 // ── In-memory onboarding store ──────────────────────────────────────────────
 export interface OnboardingState {
@@ -158,13 +159,23 @@ export async function setMpinRemote(userId: string, setupTicket: string, mpin: s
   await api('/auth/mpin/set', { method: 'POST', json: { userId, setupTicket, mpin }, auth: false });
 }
 
+/** Every sign-in ends here: make sure this phone may hold the account's data
+ *  (it asks before erasing another account's), store the session, open the app. */
+async function startSession(userId: string, r: { accessToken: string; refreshToken: string }): Promise<void> {
+  const mine = _state;                 // erasing the previous account resets the store
+  await require('./accountData').takeOverDevice(userId, r.refreshToken);
+  _state = mine;
+  await setTokens(r.accessToken, r.refreshToken);
+  await setCachedUser({ id: userId });
+  markUnlocked();
+}
+
 // Verifies MPIN, stores the issued JWTs, returns nothing (caller routes to chats).
 export async function verifyMpinRemote(userId: string, mpin: string): Promise<void> {
   const r = await api<{ accessToken: string; refreshToken: string }>('/auth/mpin/verify', {
     method: 'POST', json: { userId, mpin }, auth: false,
   });
-  await setTokens(r.accessToken, r.refreshToken);
-  await setCachedUser({ id: userId });
+  await startSession(userId, r);
 }
 
 export async function configureMfa(enabled: boolean): Promise<void> {
@@ -209,8 +220,7 @@ export async function recoverMpin(userId: string, recoveryTicket: string, mpin: 
   const r = await api<{ accessToken: string; refreshToken: string }>('/auth/mpin/recover', {
     method: 'POST', json: { userId, recoveryTicket, mpin }, auth: false,
   });
-  await setTokens(r.accessToken, r.refreshToken);
-  await setCachedUser({ id: userId });
+  await startSession(userId, r);
 }
 
 export { msg as onboardingError };

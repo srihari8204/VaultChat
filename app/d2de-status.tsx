@@ -1,21 +1,71 @@
 // app/d2de-status.tsx
-// Live D2DE encryption status screen — unique to crazzychat
+// Encryption status. Every row is read from something this build or this phone
+// really knows: a feature flag, the server address, whether an encryption
+// identity exists in secure storage. Nothing is measured on the network, so the
+// screen does not claim a TLS version or a "live" state of one conversation.
 
 import { AppText as Text, AuroraBackground } from '../components/ui';
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { View, ScrollView, StyleSheet } from 'react-native';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import { Stack } from 'expo-router';
-import { getD2DEStatus } from '../services/d2deService';
+import { SERVER_URL } from '../constants/server';
+import { E2EE_ENABLED, E2EE_STRICT, GROUP_E2EE, MEDIA_E2EE, STORY_E2EE, VAULT_CACHE_ENCRYPTED } from '../constants/flags';
 
-const LAYER_INFO: Record<string, string> = {
-  'TLS 1.3':           'All traffic between your device and crazzychat servers is encrypted with TLS 1.3. This protects data in transit.',
-  'AES-256-GCM':       'Every message is encrypted on your device before being stored in Firestore. The server never sees plaintext.',
-  'Double Ratchet':    'Per-message ephemeral keys provide Perfect Forward Secrecy. Compromising one key cannot decrypt past messages.',
-  'X3DH':              'Extended Triple Diffie-Hellman key exchange establishes shared secrets without ever transmitting private keys.',
-  'Android Keystore':  'Private keys stored in hardware-backed secure enclave. Non-exportable even with root access.',
-};
+// active null = could not be read (or not read yet).
+interface Row { layer: string; active: boolean | null; label: string; info: string }
+
+function buildRows(hasIdentity: boolean | null): Row[] {
+  const https = /^https:/i.test(SERVER_URL);
+  const direct = E2EE_ENABLED ? hasIdentity : false;
+  const group = E2EE_ENABLED && GROUP_E2EE;
+  const media = E2EE_ENABLED && MEDIA_E2EE;
+  const story = E2EE_ENABLED && STORY_E2EE;
+  const off = 'Not end-to-end encrypted in this build';
+  return [
+    {
+      layer: 'Connection to the server', active: https, label: https ? 'HTTPS' : 'Not encrypted',
+      info: https
+        ? 'This app reaches the crazzychat server over HTTPS, which encrypts traffic between your phone and the server.'
+        : 'This build reaches the server over plain HTTP, so traffic between your phone and the server is not encrypted.',
+    },
+    {
+      layer: 'Direct messages', active: direct,
+      label: !E2EE_ENABLED ? off : direct ? 'End-to-end encrypted'
+        : direct === false ? 'Waiting for your encryption keys' : 'Could not check your keys',
+      info: !E2EE_ENABLED
+        ? 'Messages are protected only on their way to the server.'
+        : 'Messages in one-to-one chats are encrypted on your phone with keys the server does not have (X3DH key agreement, then a new key for each message).'
+          + (E2EE_STRICT ? ' A message that cannot be encrypted is not sent.' : ' If the other person has no keys yet, a message can still go out unencrypted.'),
+    },
+    {
+      layer: 'Group messages', active: group, label: group ? 'End-to-end encrypted' : off,
+      info: group
+        ? 'Group messages are encrypted with a key each member shares with the others over their one-to-one encrypted sessions.'
+        : 'Group messages are protected on their way to the server, but the server can read them.',
+    },
+    {
+      layer: 'Photos, voice notes and files', active: media, label: media ? 'Encrypted before upload' : off,
+      info: media
+        ? `In one-to-one chats${group ? ' and groups' : ''} an attachment is encrypted on your phone before it is uploaded.`
+        : 'Attachments are stored on the server as they are sent.',
+    },
+    {
+      layer: 'Stories', active: story, label: story ? 'Encrypted for the people you post to' : off,
+      info: story
+        ? 'A story is encrypted on your phone and its key is wrapped separately for each person allowed to view it.'
+        : 'Stories are stored on the server as they are posted.',
+    },
+    {
+      layer: 'Messages saved on this phone', active: VAULT_CACHE_ENCRYPTED,
+      label: VAULT_CACHE_ENCRYPTED ? 'Encrypted under your unlock PIN' : 'Not separately encrypted',
+      info: VAULT_CACHE_ENCRYPTED
+        ? 'The copy of your messages kept on this phone is encrypted with a key that is unlocked by your PIN.'
+        : "The copy of your messages kept on this phone relies on the phone's own storage protection and screen lock. crazzychat does not encrypt it again.",
+    },
+  ];
+}
 
 function useS() {
   const { colors } = useTheme();
@@ -25,8 +75,18 @@ function useS() {
 export default function D2DEStatusScreen() {
   const { colors } = useTheme();
   const s = useS();
-  const layers = getD2DEStatus();
-  const active = layers.filter(l => l.active).length;
+  // Whether an encryption identity exists in this phone's secure storage.
+  const [hasIdentity, setHasIdentity] = useState<boolean | null>(null);
+  useEffect(() => {
+    let gone = false;
+    import('../services/crypto/e2eeSession.rn')
+      .then(m => m.exportE2EEKeys([]))
+      .then(k => { if (!gone) setHasIdentity(!!k.identity); })
+      .catch(() => { /* stays "could not check" */ });
+    return () => { gone = true; };
+  }, []);
+  const layers = buildRows(hasIdentity);
+  const active = layers.filter(l => l.active === true).length;
 
   return (
     <>
@@ -38,7 +98,7 @@ export default function D2DEStatusScreen() {
         {/* Score card */}
         <View style={s.scoreCard}>
           <Text style={s.scoreNum}>{active}/{layers.length}</Text>
-          <Text style={s.scoreLabel}>Encryption Layers Active</Text>
+          <Text style={s.scoreLabel}>protections on in this app</Text>
           <View style={s.scoreBar}>
             {layers.map((l, i) => (
               <View key={i} style={[s.scoreSeg, { backgroundColor: l.active ? '#00FF88' : '#F3F4F6' }]} />
@@ -46,8 +106,8 @@ export default function D2DEStatusScreen() {
           </View>
           <Text style={s.scoreNote}>
             {active === layers.length
-              ? '🏆 Maximum security — all layers active'
-              : `${layers.length - active} layer${layers.length - active > 1 ? 's' : ''} pending — see roadmap below`
+              ? 'Everything listed below is on.'
+              : `${layers.length - active} of the protections below ${layers.length - active === 1 ? 'is' : 'are'} not on. See the list.`
             }
           </Text>
         </View>
@@ -60,21 +120,21 @@ export default function D2DEStatusScreen() {
               <Text style={[s.layerName, { color: layer.active ? colors.text : colors.textDim }]}>{layer.layer}</Text>
               <View style={[s.layerBadge, { backgroundColor: colors.glassSoft }]}>
                 <Text style={[s.layerBadgeTxt, { color: layer.active ? colors.accentOn : colors.textDim }]}>
-                  {layer.active ? 'ACTIVE' : 'PENDING'}
+                  {layer.active ? 'ON' : layer.active === null ? 'UNKNOWN' : 'OFF'}
                 </Text>
               </View>
             </View>
             <Text style={s.layerLabel}>{layer.label}</Text>
-            <Text style={s.layerInfo}>{LAYER_INFO[layer.layer] ?? ''}</Text>
+            <Text style={s.layerInfo}>{layer.info}</Text>
           </View>
         ))}
 
-        {/* Unique callout */}
+        {/* What this screen is, and is not */}
         <View style={s.uniqueBox}>
-          <Text style={s.uniqueTitle}>🏆 Unique to crazzychat</Text>
+          <Text style={s.uniqueTitle}>How to read this</Text>
           <Text style={s.uniqueBody}>
-            No other messaging app — not Signal, not WhatsApp, not Telegram — shows you a live encryption status screen.
-            crazzychat is the only app where you can see exactly what protection is active on your conversation right now.
+            Each row shows how this version of the app is set up and what is stored on this phone, read when you open the
+            screen. It is not a live test of the connection, and it cannot see the other person&apos;s phone.
           </Text>
         </View>
 

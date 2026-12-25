@@ -297,6 +297,9 @@ async function bootstrap(a: StartArgs, direction: 'outgoing' | 'incoming') {
   if (session) hangUp('replaced', true);
 
   begin({ ...a, direction });
+  // Cleared again by the call-waiting disposer, but a setup that failed before
+  // registering it left this set, and the next call got no foreground service.
+  foregrounded = false;
   session = {
     ...a, meId: '', meName: '', serverCallId: '', room: null, createdCall: false, sfu: null,
     mediaKey: null, mediaKeyInstalled: '', disposers: [], logged: false, disposed: false,

@@ -59,8 +59,11 @@ export default function OnboardSuccess() {
       if (localPic) { try { await uploadAndSetProfilePhoto(localPic); } catch { /* non-blocking */ } }
 
       if (mfaOn) {
-        const enabled = await enableMfa();
-        if (!enabled && !hasDeviceSecurity) {
+        // Signed in already: a failure here must not send them back to signing in.
+        const enabled = await enableMfa().catch(() => null);
+        if (enabled === null) {
+          Alert.alert('Device protection is off', 'It could not be turned on. You can enable it later in Settings.');
+        } else if (!enabled && !hasDeviceSecurity) {
           Alert.alert('No device security found', 'You can enable this later in Settings.');
         }
       }

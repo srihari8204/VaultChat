@@ -29,10 +29,19 @@ export async function isViewedOnce(id: string): Promise<boolean> {
   return (await load()).has(id);
 }
 
+// The bubble that opened the viewer. The view is only spent once the media was
+// really on screen, which the viewer knows and the bubble does not.
+const listeners = new Set<(id: string) => void>();
+export function onViewedOnce(fn: (id: string) => void): () => void {
+  listeners.add(fn);
+  return () => { listeners.delete(fn); };
+}
+
 export async function markViewedOnce(id: string): Promise<void> {
   const s = await load();
   if (s.has(id)) return;
   s.add(id);
+  listeners.forEach((fn) => { try { fn(id); } catch {} });
   try { await AsyncStorage.setItem(KEY, JSON.stringify([...s])); } catch {}
 }
 

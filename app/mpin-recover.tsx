@@ -21,6 +21,7 @@ import { MpinInput } from '../components/auth/MpinInput';
 import {
   getRecoveryQuestions, verifyRecoveryAnswers, recoverMpin, onboarding, onboardingError,
 } from '../lib/onboarding';
+import { resetTo } from '../lib/authNav';
 import { AuthSky, BrandMark, KeyboardSafe } from '../components/ui';
 import { type AuthPalette } from '../constants/authTheme';
 import { useAuthTheme } from '../lib/useAuthTheme';
@@ -74,7 +75,7 @@ export default function MpinRecover() {
     } finally { setBusy(false); }
   };
 
-  const isWeak = (m: string) => !/^\d{6}$/.test(m) || /^(\d)\1{5}$/.test(m) || '0123456789'.includes(m) || '9876543210'.includes(m) || ['123456', '654321', '000000', '121212', '112233'].includes(m);
+  const isWeak = (m: string) => !/^\d{6}$/.test(m) || /^(\d)\1{5}$/.test(m) || '0123456789'.includes(m) || '9876543210'.includes(m) || ['123456', '654321', '000000', '121212', '112233', '123123', '098765'].includes(m);
 
   const onSet = (v: string) => { if (isWeak(v)) { setError('That MPIN is too easy to guess.'); setFirst(''); doShake(); return; } setError(null); setMpinPhase('confirm'); };
   const onConfirm = async (v: string) => {
@@ -83,9 +84,11 @@ export default function MpinRecover() {
     try {
       await recoverMpin(userId, ticket, v);
       onboarding.reset();
-      router.replace('/(tabs)/chats' as any);
+      resetTo('/(tabs)/chats');     // or Back from the chats returns to the sign-in screens
     } catch (e: any) {
       setBusy(false); setMpinPhase('set'); setFirst(''); setConfirm('');
+      // The answers are good for 15 minutes; after that only answering again helps.
+      if (e?.status === 401) setPhase('answer');
       Alert.alert('Could not reset', onboardingError(e, 'Try again'));
     }
   };

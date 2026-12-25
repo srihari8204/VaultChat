@@ -52,7 +52,7 @@ const s = StyleSheet.create({
   compact:    { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 14, paddingVertical: 10 },
   msg:        { fontSize: 14, lineHeight: 20, textAlign: 'center' },
   msgCompact: { flex: 1, textAlign: 'left', fontSize: 13 },
-  btn:        { minWidth: 110, height: 40, paddingHorizontal: 18, borderRadius: 20, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  btn:        { minWidth: 110, minHeight: 40, paddingHorizontal: 18, borderRadius: 20, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
   btnTxt:     { fontSize: 14, fontWeight: '700' },
 });
 

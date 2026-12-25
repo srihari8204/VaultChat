@@ -8,7 +8,7 @@
 
 import { useAuthHeader } from '../hooks/useAuthHeader';
 import { HEADER_TOP, SCREEN_BOTTOM } from '../constants/layout';
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import {
   View, TextInput, FlatList, ScrollView, TouchableOpacity,
   StyleSheet, ActivityIndicator,
@@ -19,6 +19,7 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { AppText as Text, Avatar, AuroraBackground } from '../components/ui';
 import { listChats, createGroupChat, attachmentUrl } from '../lib/chatService';
+import { LoadError } from '../components/ui/LoadError';
 
 interface Pick { userId: string; name: string; photoURL: string | null }
 
@@ -38,36 +39,42 @@ export default function CreateGroupScreen() {
   const [query, setQuery] = useState('');
   const authHeader = useAuthHeader();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    let active = true;
-    (async () => {
-      try {
-        const chats = await listChats();
-        // Direct-chat peers → dedup by userId.
-        const seen = new Map<string, Pick>();
-        for (const c of chats) {
-          if (c.type === 'direct' && c.peerUserId) {
-            if (!seen.has(c.peerUserId)) {
-              seen.set(c.peerUserId, {
-                userId: c.peerUserId,
-                name: c.peerName || c.name || 'Direct chat',
-                photoURL: c.peerPhotoURL ?? null,
-              });
-            }
+  const active = useRef(true);
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const chats = await listChats();
+      if (!active.current) return;
+      // Direct-chat peers → dedup by userId.
+      const seen = new Map<string, Pick>();
+      for (const c of chats) {
+        if (c.type === 'direct' && c.peerUserId) {
+          if (!seen.has(c.peerUserId)) {
+            seen.set(c.peerUserId, {
+              userId: c.peerUserId,
+              name: c.peerName || c.name || 'Direct chat',
+              photoURL: c.peerPhotoURL ?? null,
+            });
           }
         }
-        if (active) setPeople(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
-      } catch (e: any) {
-        if (active) setError(e?.message ?? 'Failed to load contacts');
-      } finally {
-        if (active) setLoading(false);
       }
-    })();
-    return () => { active = false; };
+      setPeople(Array.from(seen.values()).sort((a, b) => a.name.localeCompare(b.name)));
+      setLoadError(null);
+    } catch (e) {
+      if (active.current) setLoadError(e);
+    } finally {
+      if (active.current) setLoading(false);
+    }
   }, []);
+  useEffect(() => {
+    active.current = true;
+    load();
+    return () => { active.current = false; };
+  }, [load]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -88,8 +95,10 @@ export default function CreateGroupScreen() {
     [groupName, selected.size, creating],
   );
 
+  const submitting = useRef(false);   // state lags a render behind: two quick taps made two groups
   const create = async () => {
-    if (!canCreate) return;
+    if (!canCreate || submitting.current) return;
+    submitting.current = true;
     setCreating(true);
     setError(null);
     try {
@@ -98,6 +107,7 @@ export default function CreateGroupScreen() {
     } catch (e: any) {
       setError(e?.message ?? 'Could not create group');
       setCreating(false);
+      submitting.current = false;
     }
   };
 
@@ -161,6 +171,8 @@ export default function CreateGroupScreen() {
 
       {loading ? (
         <ActivityIndicator color={colors.primary} style={{ marginTop: 40 }} />
+      ) : people.length === 0 && loadError != null ? (
+        <LoadError error={loadError} fallback="Couldn't load your contacts." onRetry={load} />
       ) : people.length === 0 ? (
         <View style={s.empty}>
           <Ionicons name="people-outline" size={56} color={colors.surfaceSolid} />

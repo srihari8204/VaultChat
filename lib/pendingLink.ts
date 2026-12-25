@@ -68,7 +68,10 @@ export function pathFromLaunchUrl(url: string | null | undefined): string | null
  */
 export function stashLaunchLink(url: string | null | undefined): void {
   const path = pathFromLaunchUrl(url);
-  if (path) pending = path;
+  // The gate passes the router's pathname, which has lost the query
+  // ("/chat?id=7" arrives as "/chat"). Keep the full link if we already hold it
+  // (app/+native-intent.ts sees the whole URL).
+  if (path && pending?.split('?')[0] !== path) pending = path;
 }
 
 /**

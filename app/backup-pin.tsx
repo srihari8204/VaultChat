@@ -34,7 +34,11 @@ export default function BackupPINScreen() {
   const advance = async (val:string) => {
     if (stage==="set"){setStage("confirm");return;}
     if (val!==pin){setError("PINs do not match. Try again.");setConfirm("");setStage("set");setPin("");return;}
-    await savePIN(val);   // also seals the session under it (#32) — see pinStore
+    try {
+      await savePIN(val);   // also seals the session under it (#32) — see pinStore
+    } catch {
+      setError("Could not save the PIN. Try again.");setConfirm("");setStage("set");setPin("");return;
+    }
     if (fromSettings) router.back(); else router.push("/biometric-setup");
   };
 

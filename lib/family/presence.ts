@@ -11,6 +11,7 @@
 // On-device geofences post "X arrived at / left <place>" as E2EE system messages.
 
 import * as Location from 'expo-location';
+import { getPosition } from '../currentPosition';
 import { emit, getSocket, joinChatRoom, leaveChatRoom } from '../socket';
 import { newLiveKey, sealJSON, openJSON, putLiveKey, getLiveKey, clearLiveKey } from '../liveLocationCrypto';
 import { sendMessage, getMessages, decryptFromChat, type Message } from '../chatService';
@@ -113,6 +114,10 @@ let selfCb: ((p: MemberPresence) => void) | null = null;
 // reflects a device that is genuinely still reporting from that position.
 let keepalive: ReturnType<typeof setInterval> | null = null;
 let lastLoc: Location.LocationObject | null = null;
+/** When the watcher last delivered a fix — a keepalive repeat does not count. */
+let lastRealFixAt = 0;
+/** A moving device reports more often than this (see adaptive's moving tiers). */
+const SPEED_FRESH_MS = 20_000;
 
 // ── adaptive cadence (AdaptiveFamilyLocationEngine) ──
 // The watcher's interval is no longer a constant. `plan` is the cadence
@@ -203,6 +208,9 @@ function startKeepalive(ms: number) {
  */
 async function keepaliveTick(): Promise<void> {
   if (!sharing || !myKey || !lastLoc) return;
+  // GPS switched off: this phone no longer knows where it is, so repeating the
+  // last fix as current would show the member LIVE at a place they may have left.
+  if (!(await Location.hasServicesEnabledAsync().catch(() => true))) return;
   if (!watcher) {
     let status = 'denied';
     try { status = (await Location.getForegroundPermissionsAsync()).status; } catch {}
@@ -212,7 +220,10 @@ async function keepaliveTick(): Promise<void> {
         .catch(() => {});
     }
   }
-  onFix({ ...lastLoc, timestamp: Date.now() });
+  // Nothing real for a while: the last speed is no longer known to be true. It
+  // kept a parked car at "28 km/h", and kept the engine on its moving tier.
+  const coords = Date.now() - lastRealFixAt > SPEED_FRESH_MS ? { ...lastLoc.coords, speed: null } : lastLoc.coords;
+  onFix({ ...lastLoc, coords, timestamp: Date.now() }, true);
 }
 function stopKeepalive() { if (keepalive) { clearInterval(keepalive); keepalive = null; } }
 
@@ -254,11 +265,11 @@ async function armWatcher(next: LocationPlan): Promise<void> {
   try { watcher?.remove(); } catch {}
   watcher = null;
   try {
-    watcher = await Location.watchPositionAsync(opts, onFix);
+    watcher = await Location.watchPositionAsync(opts, (l) => { onFix(l); });
   } catch {
     // Immediate retry: the platform most often refuses when asked from inside
     // the outgoing watcher's own callback, and succeeds a tick later.
-    try { watcher = await Location.watchPositionAsync(opts, onFix); } catch { watcher = null; }
+    try { watcher = await Location.watchPositionAsync(opts, (l) => { onFix(l); }); } catch { watcher = null; }
   }
   if (!watcher) {
     // Nothing is listening now, and nothing will call us again. Schedule the
@@ -338,21 +349,28 @@ async function replanNow(): Promise<void> {
  *  a dropped send must retry on the next call, or that circle can never open
  *  this member's pings at all. Shared by deliverKeys' privacy-gated loop and
  *  ensureKeyDeliveredForRun's privacy-bypassing single delivery. */
-async function deliverKeyTo(cid: string, lat: number, lng: number): Promise<void> {
+async function deliverKeyTo(cid: string, at: { lat?: number; lng?: number }): Promise<void> {
   if (!myKey) return;
   // Once per (circle, key). The message is protocol, not conversation —
   // location belongs on the maps, and the chat thread is not its home.
   if (await alreadyDelivered(cid, myKey)) return;
   // key delivered E2E, exactly like the chat live-location key exchange
-  const sent = sendMessage(cid, JSON.stringify({ lat, lng, live: true, lk: myKey, until: until(), family: true }), 'location');
+  const sent = sendMessage(cid, JSON.stringify({ ...at, live: true, lk: myKey, until: until(), family: true }), 'location');
   sent.then(() => markDelivered(cid, myKey!)).catch(() => {});
+}
+
+/** Where I am, for the key message. The key is what matters there: it must not
+ *  wait for GPS without limit (nothing starts, and nobody can open a position,
+ *  until it is out). With no fix the message carries no position; it used to
+ *  carry 0,0, which is a point in the Atlantic. */
+async function seedPosition(): Promise<{ lat?: number; lng?: number }> {
+  const c = (await getPosition({ timeoutMs: 6_000, maxAgeMs: 5 * 60_000 }))?.location.coords;
+  return c ? { lat: c.latitude, lng: c.longitude } : {};
 }
 
 async function deliverKeys() {
   if (!myKey) return;
-  let seed: Location.LocationObject | null = null;
-  try { seed = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }); } catch {}
-  const lat = seed?.coords.latitude ?? 0, lng = seed?.coords.longitude ?? 0;
+  const at = await seedPosition();
   const now = Date.now();
   for (const cid of circleIds) {
     // Only groups whose OWN privacy says we publish get the key. circleIds now
@@ -363,7 +381,7 @@ async function deliverKeys() {
     // exception — see ensureKeyDeliveredForRun, which bypasses this gate.
     const priv = privacy.get(cid);
     if (!priv || !isPublishing(priv, now)) continue;
-    await deliverKeyTo(cid, lat, lng);
+    await deliverKeyTo(cid, at);
   }
 }
 
@@ -383,13 +401,12 @@ async function deliverKeys() {
  */
 export async function ensureKeyDeliveredForRun(circleId: string): Promise<void> {
   if (!myKey || !sharing) return;
-  let seed: Location.LocationObject | null = null;
-  try { seed = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced }); } catch {}
-  await deliverKeyTo(circleId, seed?.coords.latitude ?? 0, seed?.coords.longitude ?? 0);
+  await deliverKeyTo(circleId, await seedPosition());
 }
 
-async function onFix(loc: Location.LocationObject) {
+async function onFix(loc: Location.LocationObject, repeat = false) {
   lastLoc = loc;
+  if (!repeat) lastRealFixAt = Date.now();
   const pos: LatLng = { lat: loc.coords.latitude, lng: loc.coords.longitude };
   const spd = loc.coords.speed != null && loc.coords.speed >= 0 ? loc.coords.speed : undefined;
   const acc = loc.coords.accuracy != null && loc.coords.accuracy >= 0 ? Math.round(loc.coords.accuracy) : undefined;
@@ -587,7 +604,8 @@ export async function startPresence(o: StartPresenceOpts): Promise<PresenceStart
     const nowStart = Date.now();
     for (const cid of circleIds) {
       const priv = privacy.get(cid);
-      if (priv && isPublishing(priv, nowStart)) publishStart(cid).catch(() => {});
+      // `sharing` again: it may have been switched off while the keys went out.
+      if (sharing && priv && isPublishing(priv, nowStart)) publishStart(cid).catch(() => {});
     }
   }
   // OPEN FAST, THEN STEP DOWN. The engine cannot know whether this device is
@@ -655,7 +673,7 @@ export async function canShareInBackground(): Promise<boolean> { return hasBackg
  * switch off rather than showing a lie.
  */
 export async function setSharing(share: boolean): Promise<boolean> {
-  if (share === sharing) return sharing;
+  if (share && sharing) return true;
   if (share) {
     let status = (await Location.getForegroundPermissionsAsync()).status;
     if (status !== 'granted') {
@@ -682,15 +700,21 @@ export async function setSharing(share: boolean): Promise<boolean> {
     // Sharing changes the plan (notSharing → a real tier), so re-arm rather
     // than keeping the idle cadence a non-sharing watcher was opened with.
     await replanNow();
-    for (const cid of circleIds) publishStart(cid).catch(() => {});
+    for (const cid of circleIds) if (sharing) publishStart(cid).catch(() => {});
   } else {
     myKey = null;
     stopKeepalive();
-    await stopBackgroundPresence();
+    // OFF MEANS OFF, whatever this module remembers: after an app restart it
+    // starts with sharing=false and no circles while the background task may
+    // still be publishing. Queued behind any handoff in flight, which would
+    // otherwise start the task again just after it was stopped.
+    const stopped = bgHandoffChain.then(stopBackgroundPresence, stopBackgroundPresence);
+    bgHandoffChain = stopped.catch(() => {});
+    const told = [...new Set([...circleIds, ...await stopped])];
     // Stop deletes the persisted key, so the next enable mints a fresh one —
     // the ledger must forget too, or the fresh key would never be delivered.
-    await clearDelivered(circleIds);
-    for (const cid of circleIds) {
+    await clearDelivered(told);
+    for (const cid of told) {
       emit('live_location_stop', { chatId: cid }).catch(() => {});
       publishStop(cid).catch(() => {}); // platform mirror of the stop signal
     }
@@ -739,7 +763,7 @@ export async function stopPresence(): Promise<void> {
   if (sharing) {
     try {
       await updateBackgroundKey(myKey);   // hand the live key over and let it run
-      if (!(await isBackgroundRunning())) await handOffToBackground();
+      if (sharing && !(await isBackgroundRunning())) await handOffToBackground();
     } catch { /* best-effort: the next startPresence re-arms everything */ }
   }
 }
@@ -840,7 +864,15 @@ async function ingestFamilyEvents(circleId: string, meId: string, msgs: Message[
     if (!m.senderId || String(m.senderId) === String(meId)) continue;
 
     let text = '';
-    try { text = await decryptFromChat(circleId, m.senderId, m.content, m.id); } catch { continue; }
+    try { text = await decryptFromChat(circleId, m.senderId, m.content, m.id); } catch { text = '🔒'; }
+    const at = new Date(m.createdAt).getTime();
+    const action = ingestAction(now - at);
+    if (text.startsWith('🔒')) {
+      // The sender's key may still be on its way. While this is recent, look
+      // again on the next refresh instead of marking it seen: it can be an SOS.
+      if (action !== 'skip') seen.pop();
+      continue;
+    }
     const ev = parseFamilyEvent(text);
     if (!ev) continue;
 
@@ -853,8 +885,6 @@ async function ingestFamilyEvents(circleId: string, meId: string, msgs: Message[
       await onMemberConfirmedOk(circleId, String(m.senderId)).catch(() => {});
     }
 
-    const at = new Date(m.createdAt).getTime();
-    const action = ingestAction(now - at);
     if (action === 'skip') continue;               // stale backlog — marked seen, dropped
 
     const alert = await recordAlert({
@@ -875,6 +905,21 @@ async function ingestFamilyEvents(circleId: string, meId: string, msgs: Message[
   }
 
   await addIngested(circleId, seen);
+}
+
+// One pass per circle at a time: the Family screen and the app-wide watcher
+// (watch.ts) can both be asked to ingest the same messages, and two passes that
+// read the "already ingested" list before either wrote it would alert twice.
+const ingestChains = new Map<string, Promise<unknown>>();
+/** Turn other members' recent events into alerts. Without `msgs` it fetches the
+ *  recent messages itself and looks at `system` ones only (SOS, Emergency
+ *  Connect, "I'm OK") — ordinary text is not decrypted behind the user's back. */
+export function ingestCircle(circleId: string, meId: string, msgs?: Message[]): Promise<void> {
+  const run = async () => ingestFamilyEvents(circleId, meId,
+    msgs ?? (await getMessages(circleId, { limit: 60 })).filter((m) => m.type === 'system'));
+  const next = (ingestChains.get(circleId) ?? Promise.resolve()).then(run, run);
+  ingestChains.set(circleId, next.catch(() => {}));
+  return next;
 }
 
 /** Subscribe to a circle's live member positions. Captures E2E keys from history + live 'location' messages. */
@@ -918,7 +963,7 @@ export async function subscribeCircle(circleId: string, meId: string, onEvent: (
         for (const [uid, v] of newest) putLiveKey(circleId, uid, v.lk);
         // Same fetch feeds the family-alert ingestion (crossings, SOS,
         // check-ins, Emergency Connect) — never fail key capture over it.
-        await ingestFamilyEvents(circleId, meId, msgs).catch(() => {});
+        await ingestCircle(circleId, meId, msgs).catch(() => {});
       } catch {} finally { harvesting = null; }
     })();
     return harvesting;

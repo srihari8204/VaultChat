@@ -4,6 +4,10 @@
 // keys. If it matches what the contact sees on their device (read aloud or
 // compared), there is no man-in-the-middle. The "verified" decision is the
 // user's own and is persisted (synced across their devices).
+//
+// Your half comes from this device's own key store; the contact's half is the
+// key the server hands out for them. When the number differs from the one this
+// device verified, the mark is dropped and the screen says so.
 
 import { HEADER_TOP } from '../constants/layout';
 import { useLocalSearchParams, useRouter } from 'expo-router';
@@ -16,12 +20,17 @@ import { type Palette } from '../constants/theme';
 import { useTheme } from '../lib/theme';
 import { getCachedUser } from '../lib/api';
 import { computeSafetyNumber, formatSafetyNumber } from '../services/security/safetyNumber';
-import { fetchIdentityKey, getVerifiedContacts, setContactVerified } from '../lib/verification';
+import {
+  fetchIdentityKey, getVerifiedContacts, getVerifiedNumber, ownIdentityKey,
+  rememberVerifiedNumber, sessionUsesAnotherKey, setContactVerified,
+} from '../lib/verification';
+import { LoadError } from '../components/ui/LoadError';
 import { AuroraBackground } from '../components/ui';
 
 type State =
   | { kind: 'loading' }
   | { kind: 'unavailable'; reason: string }
+  | { kind: 'error'; error: unknown }
   | { kind: 'ready'; number: string };
 
 function useS() {
@@ -39,6 +48,9 @@ export default function VerifyContactScreen() {
 
   const [state, setState] = useState<State>({ kind: 'loading' });
   const [verified, setVerified] = useState(false);
+  const [verifiedError, setVerifiedError] = useState<unknown>(null);
+  const [changed, setChanged] = useState(false);       // the keys are not the ones that were verified
+  const [otherKey, setOtherKey] = useState(false);     // the open session uses another key than the one shown
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
@@ -48,38 +60,59 @@ export default function VerifyContactScreen() {
       const myId = me?.id;
       if (!myId || !peerId) { setState({ kind: 'unavailable', reason: 'Missing account or contact.' }); return; }
 
-      const [myKey, peerKey, verifiedList] = await Promise.all([
-        fetchIdentityKey(myId),
+      // The safety number is still worth showing if only the "verified" flag
+      // failed to load — but say so, rather than presenting it as unverified.
+      let verifiedFailure: unknown = null;
+      const [myKey, peerKey, seenNumber, verifiedList] = await Promise.all([
+        ownIdentityKey(),
         fetchIdentityKey(peerId),
-        getVerifiedContacts().catch(() => [] as string[]),
+        getVerifiedNumber(myId, peerId),
+        getVerifiedContacts().catch((e) => { verifiedFailure = e ?? true; return [] as string[]; }),
       ]);
 
-      if (!myKey) { setState({ kind: 'unavailable', reason: 'Your encryption keys aren’t published yet. Open a chat once to set up E2EE, then try again.' }); return; }
+      if (!myKey) { setState({ kind: 'unavailable', reason: 'This device doesn’t have its encryption keys yet. Open a chat once to set up E2EE, then try again.' }); return; }
       if (!peerKey) { setState({ kind: 'unavailable', reason: `${peerName} hasn’t set up end-to-end encryption yet, so there’s no safety number to compare.` }); return; }
 
-      setVerified(verifiedList.includes(peerId));
-      setState({ kind: 'ready', number: computeSafetyNumber(myId, myKey, peerId, peerKey) });
-    } catch (e: any) {
-      setState({ kind: 'unavailable', reason: e?.message ?? 'Could not load the safety number.' });
+      const number = computeSafetyNumber(myId, myKey, peerId, peerKey);
+      const marked = verifiedList.includes(peerId);
+      const differs = seenNumber !== null && seenNumber !== number;
+      setChanged(differs);
+      setOtherKey(await sessionUsesAnotherKey(peerId, peerKey));
+      setVerified(marked && !differs);
+      setVerifiedError(verifiedFailure);
+      setState({ kind: 'ready', number });
+      if (marked && differs) {
+        // Your other devices read the mark from the server: take it down there too.
+        setContactVerified(peerId, false).catch(() => {});
+      } else if (marked && seenNumber === null) {
+        // Marked before this device kept the number, or on another device:
+        // remember today's, so the next key change is noticed.
+        rememberVerifiedNumber(myId, peerId, number).catch(() => {});
+      }
+    } catch (e) {
+      setState({ kind: 'error', error: e });
     }
   }, [peerId, peerName]);
 
   useEffect(() => { load(); }, [load]);
 
   const toggleVerified = useCallback(async () => {
-    if (saving) return;
+    if (saving || state.kind !== 'ready') return;
     const next = !verified;
     setSaving(true);
     setVerified(next);
     try {
       await setContactVerified(peerId, next);
+      const me = await getCachedUser();
+      if (me?.id) await rememberVerifiedNumber(me.id, peerId, next ? state.number : null).catch(() => {});
+      setChanged(false);
     } catch (e: any) {
       setVerified(!next); // revert on failure
       Alert.alert('Could not save', e?.message ?? 'Try again');
     } finally {
       setSaving(false);
     }
-  }, [saving, verified, peerId]);
+  }, [saving, verified, peerId, state]);
 
   return (
     <View style={S.container}>
@@ -104,6 +137,10 @@ export default function VerifyContactScreen() {
           </View>
         )}
 
+        {state.kind === 'error' && (
+          <LoadError error={state.error} fallback="Couldn't load the safety number." onRetry={load} />
+        )}
+
         {state.kind === 'ready' && (
           <>
             <View style={S.card}>
@@ -117,6 +154,21 @@ export default function VerifyContactScreen() {
               not being intercepted. If the numbers ever differ, the keys changed — do not trust
               the chat until you re-verify.
             </Text>
+
+            {(changed || otherKey) && (
+              <View style={S.changed}>
+                <Ionicons name="warning" size={20} color={colors.danger} />
+                <Text style={S.changedText}>
+                  {changed
+                    ? `This number is different from the one you verified. ${peerName} or you may have reinstalled crazzychat or changed phone. Compare it again before you trust this chat.`
+                    : `Your open chat with ${peerName} still uses a different key than the one shown here. Exchange a new message and open this screen again before you mark them as verified.`}
+                </Text>
+              </View>
+            )}
+
+            {verifiedError != null && (
+              <LoadError compact error={verifiedError} fallback="Couldn't check whether you've already verified this contact." onRetry={load} style={{ paddingHorizontal: 0, marginBottom: 12 }} />
+            )}
 
             <TouchableOpacity
               style={[S.verifyBtn, verified ? S.verifyBtnOn : S.verifyBtnOff]}
@@ -157,6 +209,9 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   number: { color: c.text, fontSize: 22, fontWeight: '700', letterSpacing: 2, textAlign: 'center', lineHeight: 34, fontVariant: ['tabular-nums'] },
 
   explain: { color: c.textDim, fontSize: 13.5, lineHeight: 20, marginTop: 18, marginBottom: 22 },
+
+  changed: { flexDirection: 'row', gap: 10, alignItems: 'flex-start', borderWidth: 1, borderColor: c.danger, borderRadius: 14, padding: 14, marginBottom: 16 },
+  changedText: { flex: 1, color: c.text, fontSize: 13.5, lineHeight: 20 },
 
   verifyBtn: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, paddingVertical: 15, borderRadius: 14, borderWidth: 1 },
   verifyBtnOn: { backgroundColor: c.primary, borderColor: c.primary },

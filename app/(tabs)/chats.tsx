@@ -39,6 +39,8 @@ import { getLastMessagePerChat, getCachedChats, cacheChats } from '../../lib/loc
 import { getCurrentUserAsync } from '../(constants)/authService';
 import { isFamEvent } from '../../lib/family/alerts';
 import { initialOf } from '../../lib/format';
+import { LoadError } from '../../components/ui/LoadError';
+import { getAllLocks } from '../../lib/chatLock';
 
 type LastMsg = { content: string | null; type: string | null; senderId: string | null; id: number };
 
@@ -93,12 +95,25 @@ export default function ChatsScreen() {
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [listFailed, setListFailed] = useState(false);   // the last list load failed (vs. a pin/mute error)
   const [refreshing, setRefreshing] = useState(false);
   const authHeader = useAuthHeader();
   const [folder, setFolder] = useState<FolderId>('all');
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   // Real last-message previews from the local plaintext cache (WhatsApp-style).
   const [lastMsgs, setLastMsgs] = useState<Map<string, LastMsg>>(new Map());
+  // Chats behind the per-chat lock: their last message and draft must not be
+  // readable on this list. null = not known (still reading, or the lock table is
+  // unreadable) — every row then keeps its neutral "Tap to open chat".
+  const [lockedIds, setLockedIds] = useState<Set<string> | null>(null);
+  useFocusEffect(useCallback(() => {
+    let live = true;
+    getAllLocks()
+      .then(all => { if (live) setLockedIds(new Set(Object.keys(all).filter(id => all[id]?.locked))); })
+      .catch(() => { if (live) setLockedIds(null); });
+    return () => { live = false; };
+  }, []));
+  const showsPreview = (id: string) => !!lockedIds && !lockedIds.has(id);
   const [meId, setMeId] = useState<string | null>(null);
   const meIdRef = useRef<string | null>(null);
   useEffect(() => { meIdRef.current = meId; }, [meId]);
@@ -186,11 +201,13 @@ export default function ChatsScreen() {
       setChats(prev => mergeChats(prev, list));                 // identity-preserving → memoized rows skip re-render
       cacheChats(list).catch(() => {});                         // persist for instant next-launch paint (op-sqlite engine)
       setError(null);
+      setListFailed(false);
       // Publish total unread (non-archived) so the Chats tab can badge it.
       setUnreadTotal(list.reduce((n, c) => n + (c.archived ? 0 : (c.unreadCount > 0 ? 1 : 0)), 0));
     } catch (e: any) {
       mark('chats_fetch_error');
       setError(e?.message ?? 'Failed to load chats');
+      setListFailed(true);
     }
   }, []);
 
@@ -372,7 +389,11 @@ export default function ChatsScreen() {
           s.off('message_edited', refresh); s.off('presence_changed', onPresence);
           s.off('typing_start', onTyping); s.off('typing_stop', onTypingStop);
         };
-      } catch (e: any) { if (!cancelled) setError(e?.message ?? 'Realtime unavailable'); }
+      } catch {
+        // The socket being down is ConnectionBanner's to report. In the list's
+        // error bar it put a raw "timeout" over a list that had loaded fine, and
+        // nothing cleared it when the socket came back.
+      }
     })();
     return () => { cancelled = true; if (off) off(); };
   }, [scheduleRefresh]);
@@ -648,7 +669,7 @@ export default function ChatsScreen() {
         </TouchableOpacity>
       )}
 
-      {error && <View style={S.errorBar}><Text style={S.errorTxt}>{error}</Text></View>}
+      {error && !(listFailed && chats.length === 0) && <View style={S.errorBar}><Text style={S.errorTxt}>{error}</Text></View>}
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={S.folderScroll} contentContainerStyle={S.folderRow}>
         {FOLDERS.map(f => {
@@ -669,7 +690,10 @@ export default function ChatsScreen() {
         })}
       </ScrollView>
 
-      {chats.length === 0 ? (
+      {chats.length === 0 && listFailed ? (
+        // Nothing saved and the load failed: that is not "No chats yet".
+        <LoadError style={{ flex: 1 }} error={error} fallback="Couldn't load your chats." onRetry={onRefresh} retrying={refreshing} />
+      ) : chats.length === 0 ? (
         <View style={[S.center, { flex: 1, paddingHorizontal: 32 }]}>
           <Text style={S.emptyTitle}>No chats yet</Text>
           <Text style={S.emptySub}>Tap the button below to start one.</Text>
@@ -692,8 +716,8 @@ export default function ChatsScreen() {
             <ChatRow
               chat={item}
               authHeader={authHeader}
-              draft={drafts[item.id]}
-              lastMsg={lastMsgs.get(item.id)}
+              draft={showsPreview(item.id) ? drafts[item.id] : undefined}
+              lastMsg={showsPreview(item.id) ? lastMsgs.get(item.id) : undefined}
               meId={meId}
               isTyping={typingChats.has(item.id)}
               selectMode={selectMode}

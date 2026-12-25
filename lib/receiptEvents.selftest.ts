@@ -43,6 +43,11 @@ assert.equal(chat!.members[1].lastReadMessageId, 6, 'other member read unchanged
 assert.deepEqual(queued.map(x => x.cursor), [60, 55, 60, 65, 2], 'queue gets validated numeric delivery cursors only');
 assert(queued.every(x => x.chatId === 'test-chat'));
 const before = JSON.stringify(chat), count = queued.length;
+// A receipt for ANOTHER chat with the same person (ids are global).
+exports.onMemberDelivered({ chatId: 'elsewhere', userId: 'peer', lastDeliveredMessageId: 900 });
+exports.onMemberRead({ chatId: 'elsewhere', userId: 'peer', lastReadMessageId: 900 });
+assert.equal(JSON.stringify(chat), before, 'another chat\'s receipt must not tick this one');
+assert.equal(queued.length, count, 'another chat\'s receipt must not release this chat\'s outbox copies');
 for (const cursor of [null, undefined, '', 0, -1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, 'bad', {}]) {
   exports.onMemberDelivered({ userId: 'peer', lastDeliveredMessageId: cursor });
   exports.onMemberRead({ userId: 'peer', lastReadMessageId: cursor });

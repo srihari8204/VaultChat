@@ -28,6 +28,8 @@ import { newLiveKey, encryptPosition } from '../lib/liveLocationCrypto';
 import { AuroraBackground } from '../components/ui';
 import LocationMap, { type MapPoint } from '../components/LocationMap';
 import { permissionDenied } from '../lib/permissionDenied';
+import { getPosition, STALE_AFTER_MS } from '../lib/currentPosition';
+import { friendlyError } from '../lib/friendlyError';
 
 const DURATIONS = [
   { val: 15, label: '15 min' }, { val: 30, label: '30 min' }, { val: 60, label: '1 hr' },
@@ -79,8 +81,11 @@ export default function LocationSharingScreen() {
         permissionDenied('Location needed', 'Allow location access to share where you are.', canAskAgain);
         return;
       }
-      const loc = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.High });
+      // Bounded, and never an old position: it is sent as where the user is.
+      const fix = await getPosition({ accuracy: Location.Accuracy.High, maxAgeMs: STALE_AFTER_MS });
       if (!mounted) return;
+      if (!fix) { setAddress("Couldn't get your location. Check that GPS is enabled."); return; }
+      const loc = fix.location;
       setCoords({ lat: loc.coords.latitude, lng: loc.coords.longitude });
       try {
         const geo = await Location.reverseGeocodeAsync({ latitude: loc.coords.latitude, longitude: loc.coords.longitude });
@@ -90,14 +95,19 @@ export default function LocationSharingScreen() {
         }
       } catch { if (mounted) setAddress(`${loc.coords.latitude.toFixed(5)}, ${loc.coords.longitude.toFixed(5)}`); }
     })();
-    return () => { mounted = false; watchRef.current?.remove(); };
+    return () => { mounted = false; };
   }, []);
 
+  const goneRef = useRef(false);
   const cleanup = useCallback(() => {
     watchRef.current?.remove();
     watchRef.current = null;
     if (socketRef.current && chatId) socketRef.current.emit('live_location_stop', { chatId });
+    socketRef.current = null;
   }, [chatId]);
+  // Leaving the screen ends the share, so the peer has to be told: their chat
+  // went on saying "is sharing live location".
+  useEffect(() => { goneRef.current = false; return () => { goneRef.current = true; cleanup(); }; }, [cleanup]);
 
   // Countdown
   useEffect(() => {
@@ -143,13 +153,15 @@ export default function LocationSharingScreen() {
             if (blob) socketRef.current?.emit('live_location_update', { chatId, blob, until: untilRef.current });
           },
         );
+        if (goneRef.current) { cleanup(); return; }   // left while it was starting
       }
 
       setMode(m);
       setTimeLeft(durMin ? durMin * 60 : 99999);
       setScreen('active');
     } catch (e: any) {
-      Alert.alert('Error', e?.message || 'Could not start sharing');
+      cleanup();
+      Alert.alert('Error', friendlyError(e, 'Could not start sharing'));
     } finally {
       setLoading(false);
     }

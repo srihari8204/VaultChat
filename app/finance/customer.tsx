@@ -8,8 +8,10 @@ import { View, Text, ScrollView, StyleSheet, TouchableOpacity } from 'react-nati
 import { Ionicons } from '@expo/vector-icons';
 import { useLocalSearchParams, useRouter, useFocusEffect } from 'expo-router';
 import { financeStatusColors, TABULAR, type FinancePalette } from '../../constants/financeTheme';
-import { FinHeader, HeroCard, StatTile, TileGrid, Pill, EmptyState } from '../../components/finance/ui';
+import { FinHeader, HeroCard, StatTile, TileGrid, Pill, EmptyState, LoadingState, ErrorState } from '../../components/finance/ui';
 import { useMe } from '../../components/finance/useMe';
+import { useLoadStatus } from '../../components/finance/useLoad';
+import { ledgerStatus } from '../../components/finance/calc';
 import { sumRupees } from '../../utils/money';
 import { formatINR, fmtDate, inrShort, PERIOD_LABEL } from '../../utils/financeFormat';
 import { listLedger, type LedgerEntry } from '../../db/ledger';
@@ -24,10 +26,14 @@ export default function CustomerProfile() {
   const me = useMe();
   const [rows, setRows] = useState<LedgerEntry[]>([]);
 
+  const { status, begin, done, fail } = useLoadStatus();
   const reload = useCallback(() => {
     if (!me || !name) return;
-    listLedger(me.id).then(all => setRows(all.filter(l => l.name.trim().toLowerCase() === String(name).trim().toLowerCase()))).catch(() => {});
-  }, [me, name]);
+    begin();
+    listLedger(me.id)
+      .then(all => { setRows(all.filter(l => l.name.trim().toLowerCase() === String(name).trim().toLowerCase())); done(); })
+      .catch(fail);
+  }, [me, name, begin, done, fail]);
   useFocusEffect(reload);
 
   // Paise-exact, same rule as the dashboard and reports — a customer's total
@@ -53,6 +59,9 @@ export default function CustomerProfile() {
           </View>
         </View>
 
+        {status === 'loading' ? <LoadingState label="Loading this customer" />
+          : status === 'error' ? <ErrorState title="Could not load this customer" sub="Your ledger book could not be read. Nothing has been lost." onRetry={reload} />
+          : <>
         <HeroCard>
           <Text style={s.heroLabel}>NET POSITION</Text>
           <Text style={s.heroVal}>{inrShort(sumRupees([totals.lent, -totals.borrowed]))}</Text>
@@ -74,7 +83,7 @@ export default function CustomerProfile() {
         {rows.length === 0 ? (
           <EmptyState icon="person-outline" title="No ledgers" sub="This customer has no ledger entries." />
         ) : rows.map(e => {
-          const sc = STATUS_COLORS[e.status];
+          const sc = STATUS_COLORS[ledgerStatus(e)];
           const lent = e.direction === 'lend';
           return (
             <TouchableOpacity key={e.id} style={s.card} activeOpacity={0.85}
@@ -88,6 +97,7 @@ export default function CustomerProfile() {
             </TouchableOpacity>
           );
         })}
+        </>}
         <View style={{ height: 30 }} />
       </ScrollView>
     </View>

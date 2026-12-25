@@ -111,6 +111,20 @@ func authStrIfTruthy(v any) *string {
 	return &s
 }
 
+var authUserIDRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// authUserID returns the one canonical spelling of a user id sent in a body or
+// path, or "" when v is not one. Postgres reads a uuid in many spellings (upper
+// case, braces, no hyphens) that all name the same row, so the string as sent
+// must never key a lockout: every spelling was given its own five MPIN guesses.
+func authUserID(v any) string {
+	s := strings.ToLower(strings.TrimSpace(authStr(v)))
+	if !authUserIDRe.MatchString(s) {
+		return ""
+	}
+	return s
+}
+
 // ── client IP, behind two proxies ──────────────────────────────────────
 //
 // AUDIT F10: this returned the socket peer, full stop. The deployed path is
@@ -383,6 +397,45 @@ func authCompareRefresh(token, hash string) bool {
 		return false
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(token)) == nil
+}
+
+// authRefreshUnrevoked says why a refused refresh token is dead when NOBODY
+// revoked it: "rotated" (it was already used, and the answer never reached the
+// phone) or "expired". "" for everything else.
+//
+// The app erases the account from the phone when its session is revoked. It could
+// not tell a lost answer from a revocation, so a dropped connection cost people
+// their message history. The refusal itself is unchanged, and older apps ignore
+// the extra field.
+//
+// A rotated token whose replacement was then revoked (signed out from another
+// device) counts as revoked: the phone is still holding the older token.
+func authRefreshUnrevoked(ctx context.Context, presented string, graceSec int) string {
+	lk := authRefreshLookup(presented)
+	if lk == "" {
+		return ""
+	}
+	var hash string
+	var rotated, replacementRevoked bool
+	err := db.Pool.QueryRow(ctx,
+		`SELECT r.token_hash, r.revoked_at IS NOT NULL,
+		        EXISTS (SELECT 1 FROM refresh_tokens s
+		                 WHERE s.user_id = r.user_id AND s.id > r.id
+		                   AND s.created_at BETWEEN r.revoked_at
+		                       AND r.revoked_at + (($2::int + 10) || ' seconds')::INTERVAL
+		                   AND s.revoked_at IS NOT NULL
+		                   AND s.revoked_reason IS DISTINCT FROM 'rotated')
+		   FROM refresh_tokens r JOIN users u ON u.id = r.user_id AND u.is_deleted = FALSE
+		  WHERE r.token_lookup = $1
+		    AND (r.revoked_at IS NULL OR r.revoked_reason = 'rotated')
+		  LIMIT 1`, lk, graceSec).Scan(&hash, &rotated, &replacementRevoked)
+	if err != nil || !authCompareRefresh(presented, hash) || replacementRevoked {
+		return ""
+	}
+	if rotated {
+		return "rotated"
+	}
+	return "expired"
 }
 
 // authIssueTokens mirrors auth.js issueTokens: access JWT + stored refresh row.
@@ -749,6 +802,15 @@ func authGoogle(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, "idToken required")
 		return
 	}
+	// The audience is what ties the token to THIS app. With no client id
+	// configured the check used to be skipped, which accepted a Google token
+	// issued to any other app or site for the same address — so refuse instead.
+	aud := strings.TrimSpace(os.Getenv("GOOGLE_WEB_CLIENT_ID"))
+	if aud == "" {
+		log.Printf("[auth/google] refused: GOOGLE_WEB_CLIENT_ID is not set")
+		httpx.Err(w, 500, "Google sign-in failed")
+		return
+	}
 
 	resp, err := authHTTP.Get("https://oauth2.googleapis.com/tokeninfo?id_token=" + url.QueryEscape(idToken))
 	if err != nil {
@@ -768,7 +830,7 @@ func authGoogle(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 500, "Google sign-in failed")
 		return
 	}
-	if aud := os.Getenv("GOOGLE_WEB_CLIENT_ID"); aud != "" && payload.Aud != aud {
+	if payload.Aud != aud {
 		httpx.Err(w, 500, "Google sign-in failed") // audience mismatch throws in Node
 		return
 	}
@@ -776,7 +838,7 @@ func authGoogle(w http.ResponseWriter, r *http.Request) {
 		httpx.Err(w, 400, "Invalid Google token")
 		return
 	}
-	if payload.EmailVerified == "false" {
+	if payload.EmailVerified != "true" {
 		httpx.Err(w, 400, "Google email not verified")
 		return
 	}
@@ -899,6 +961,10 @@ func authRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if match == nil {
+		if reason := authRefreshUnrevoked(ctx, presented, graceSec); reason != "" {
+			httpx.Err(w, 401, "Invalid refresh token", map[string]any{"reason": reason})
+			return
+		}
 		httpx.Err(w, 401, "Invalid refresh token")
 		return
 	}
@@ -962,32 +1028,50 @@ func authLogout(w http.ResponseWriter, r *http.Request) {
 	_ = httpx.Body(r, &b)
 	presented := authStr(b.RefreshToken)
 	if presented != "" {
-		rows, err := db.Pool.Query(ctx,
-			`SELECT id, token_hash, user_id FROM refresh_tokens WHERE revoked_at IS NULL AND expires_at > NOW() LIMIT 500`)
-		if err != nil {
-			httpx.Err(w, 500, "Logout failed")
-			return
-		}
+		// Found by its keyed digest, as in authRefresh. This used to bcrypt-compare
+		// against 500 active rows in no particular order, so once more sessions
+		// than that existed a sign-out could miss its own row, answer ok, and
+		// leave the refresh token working for the rest of its 30 days.
 		type cand struct {
 			id        int64
 			tokenHash string
 			userID    string
 		}
 		cands := []cand{}
-		for rows.Next() {
-			var c cand
-			if err := rows.Scan(&c.id, &c.tokenHash, &c.userID); err != nil {
-				rows.Close()
-				httpx.Err(w, 500, "Logout failed")
-				return
+		scan := func(q string, args ...any) error {
+			rows, err := db.Pool.Query(ctx, q, args...)
+			if err != nil {
+				return err
 			}
-			cands = append(cands, c)
+			defer rows.Close()
+			for rows.Next() {
+				var c cand
+				if err := rows.Scan(&c.id, &c.tokenHash, &c.userID); err != nil {
+					return err
+				}
+				cands = append(cands, c)
+			}
+			return rows.Err()
 		}
-		rows.Close()
+		var err error
+		if lk := authRefreshLookup(presented); lk != "" {
+			err = scan(`SELECT id, token_hash, user_id FROM refresh_tokens
+			             WHERE token_lookup = $1 AND revoked_at IS NULL AND expires_at > NOW()`, lk)
+		}
+		if err == nil && len(cands) == 0 {
+			// Rows from before migration 127 (or written with no pepper set).
+			err = scan(`SELECT id, token_hash, user_id FROM refresh_tokens
+			             WHERE token_lookup IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+			             ORDER BY id DESC LIMIT 500`)
+		}
+		if err != nil {
+			httpx.Err(w, 500, "Logout failed")
+			return
+		}
 		for _, c := range cands {
 			if authCompareRefresh(presented, c.tokenHash) {
 				if _, err := db.Pool.Exec(ctx,
-					`UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1`, c.id); err != nil {
+					`UPDATE refresh_tokens SET revoked_at = NOW(), revoked_reason = 'revoked' WHERE id = $1`, c.id); err != nil {
 					httpx.Err(w, 500, "Logout failed")
 					return
 				}
@@ -1411,7 +1495,11 @@ func authOnboardVerifyOtp(w http.ResponseWriter, r *http.Request) {
 	// accepts as proof of email ownership. Same 5-per-15-minutes shape as
 	// /mpin/verify. Per-email AND per-IP: the email key alone lets one host walk
 	// a list of addresses, the IP key alone is defeated by rotating them.
-	gate := redisx.Consume(ctx, "onboard-otp:"+e, 5, 900)
+	// ConsumeSecure for the address, as on /mpin/verify: Consume lets everything
+	// through while Redis is down, which made these six digits free to guess. The
+	// per-IP count only slows a walk over many addresses, each of which keeps its
+	// own five, so it may fail open like the other per-IP counts.
+	gate := redisx.ConsumeSecure(ctx, "onboard-otp:"+e, 5, 900)
 	if gate.Allowed {
 		gate = redisx.Consume(ctx, "onboard-otp-ip:"+authClientIP(r), 50, 900)
 	}
@@ -1866,7 +1954,7 @@ func authSecurityQuestionsSave(w http.ResponseWriter, r *http.Request) {
 		Answers     []authAnswerBody `json:"answers"`
 	}
 	_ = httpx.Body(r, &b)
-	userID := authStr(b.UserID)
+	userID := authUserID(b.UserID)
 	if userID == "" || b.Answers == nil || len(b.Answers) != 5 {
 		authEnvErr(w, 400, "bad_request", "Exactly 5 answers required")
 		return
@@ -1926,6 +2014,18 @@ func authSecurityQuestionsSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Replace, not merge: a second attempt at sign-up that picked other questions
+	// left the first attempt's answers valid for account recovery as well.
+	keep := make([]string, 0, len(codes))
+	for c := range codes {
+		keep = append(keep, c)
+	}
+	if _, err := db.Pool.Exec(ctx,
+		`DELETE FROM user_security_questions WHERE user_id = $1 AND NOT (question_code = ANY($2))`,
+		userID, keep); err != nil {
+		authEnvErr(w, 500, "server_error", "Could not save security questions")
+		return
+	}
 	httpx.JSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1939,7 +2039,7 @@ func authMpinSet(w http.ResponseWriter, r *http.Request) {
 		Mpin        any `json:"mpin"`
 	}
 	_ = httpx.Body(r, &b)
-	userID := authStr(b.UserID)
+	userID := authUserID(b.UserID)
 	mpin := authStr(b.Mpin)
 	if userID == "" {
 		authEnvErr(w, 400, "bad_request", "userId required")
@@ -2009,7 +2109,7 @@ func authMpinVerify(w http.ResponseWriter, r *http.Request) {
 		Mpin   any `json:"mpin"`
 	}
 	_ = httpx.Body(r, &b)
-	userID := authStr(b.UserID)
+	userID := authUserID(b.UserID)
 	mpin := authStr(b.Mpin)
 	if userID == "" || mpin == "" {
 		authEnvErr(w, 400, "bad_request", "userId and mpin required")
@@ -2089,7 +2189,11 @@ func authMpinVerify(w http.ResponseWriter, r *http.Request) {
 // own device test, not a quiet rider on a rate-limit fix.
 func authSecurityQuestionsGet(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	userID := r.PathValue("userId")
+	userID := authUserID(r.PathValue("userId"))
+	if userID == "" {
+		authEnvErr(w, 400, "bad_request", "userId required")
+		return
+	}
 	if perIP := redisx.Consume(ctx, "sq:get-ip:"+authClientIP(r), 20, 3600); !perIP.Allowed {
 		authEnvErrRetry(w, 429, "rate_limited", "Too many requests. Try again later.", perIP.ResetInSec)
 		return
@@ -2131,8 +2235,9 @@ func authSecurityQuestionsVerify(w http.ResponseWriter, r *http.Request) {
 		Answers []authAnswerBody `json:"answers"`
 	}
 	_ = httpx.Body(r, &b)
-	userID := authStr(b.UserID)
-	if userID == "" || len(b.Answers) == 0 {
+	userID := authUserID(b.UserID)
+	// One answer per question, so never more answers than there are questions.
+	if userID == "" || len(b.Answers) == 0 || len(b.Answers) > len(authSecurityQuestionCodes) {
 		authEnvErr(w, 400, "bad_request", "answers required")
 		return
 	}
@@ -2166,18 +2271,27 @@ func authSecurityQuestionsVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 
+	// Each QUESTION counts once. Counting each entry let one known answer, sent
+	// three times, pass as "three correct" and hand over the account — and let a
+	// single request carry any number of guesses at the same question.
 	correct := 0
 	for _, a := range b.Answers {
-		if h, found := byCode[authStr(a.QuestionCode)]; found &&
-			vault.VerifySecret(vault.NormalizeAnswer(authStr(a.Answer)), h) {
+		code := authStr(a.QuestionCode)
+		h, found := byCode[code]
+		if !found {
+			continue
+		}
+		delete(byCode, code)
+		if vault.VerifySecret(vault.NormalizeAnswer(authStr(a.Answer)), h) {
 			correct++
 		}
 	}
 	ok := correct >= 3
 	authAudit(ctx, &userID, authClientIP(r), "recover", ok)
 	if !ok {
-		authEnvErr(w, 401, "insufficient_answers",
-			fmt.Sprintf("Need at least 3 correct answers (got %d)", correct))
+		// Never how many were right: sent one answer at a time, that confirmed each
+		// answer on its own, so the three could be guessed separately.
+		authEnvErr(w, 401, "insufficient_answers", "Those answers don't match. At least 3 must be correct.")
 		return
 	}
 	redisx.Reset(ctx, "recover:"+userID)
@@ -2199,7 +2313,7 @@ func authMpinRecover(w http.ResponseWriter, r *http.Request) {
 		Mpin           any `json:"mpin"`
 	}
 	_ = httpx.Body(r, &b)
-	userID := authStr(b.UserID)
+	userID := authUserID(b.UserID)
 	mpin := authStr(b.Mpin)
 	if userID == "" {
 		authEnvErr(w, 400, "bad_request", "userId required")

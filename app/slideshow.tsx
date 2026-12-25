@@ -48,7 +48,9 @@ export default function SlideshowScreen() {
       if (Array.isArray(parsed)) imageList = parsed.filter((u): u is string => typeof u === 'string');
     } catch { /* malformed → empty, handled below */ }
   }
-  const startIdx = Number.isFinite(parseInt(startParam || '0')) ? parseInt(startParam || '0') : 0;
+  // Kept inside the list: past the end, the counter read "6 / 3" and Save and
+  // Share were handed no image.
+  const startIdx = Math.min(Math.max(parseInt(startParam || '0', 10) || 0, 0), Math.max(imageList.length - 1, 0));
 
   const [currentIndex, setCurrentIndex] = useState(startIdx);
   const [showControls, setShowControls] = useState(true);

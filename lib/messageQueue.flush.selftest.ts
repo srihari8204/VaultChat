@@ -55,7 +55,7 @@ export const perf = { mark() {}, recordSend() {}, snapshot() { return { transpor
 export async function encryptForChat(_c, t) { return 'CT:' + t; }
 export async function cacheOwnPlaintext() {}
 export async function editMessage() { return { id: 1 }; }
-export async function deleteMessage() {}
+export async function deleteMessage() { if (H().refuseDelete) throw Object.assign(new Error('delete window has expired'), { status: 404 }); }
 // Mirrors the queues table's ordering contract: ORDER BY created_at, rowid.
 // That ordering is exactly why accepted rows land at the head of the page.
 const ord = (a, b) => (a.createdAt - b.createdAt) || (a.rowid - b.rowid);
@@ -244,6 +244,38 @@ try {
   await Q.flush();
   check('the flush mutex was released, so later flushes still work',
     posts() === 1, `${posts()}/1 — flush() is wedged`);
+
+  console.log('cancelled means cancelled');
+  const wait = (ms: number) => new Promise(r => setTimeout(r, ms));
+  const realApi = H.api;
+  const inFlight: { ok: (v: any) => void; no: (e: any) => void }[] = [];
+  reset(); H.api = () => new Promise((ok, no) => inFlight.push({ ok, no }));
+  seed(2, { base: 3000 });
+  let pass = Q.flush(); await wait(50);
+  await Q.cancel('q3001');                           // waits behind the one in flight
+  inFlight[0].ok({ id: 900 }); await pass;
+  check('a message cancelled while another is being sent is never POSTed', inFlight.length === 1, `${inFlight.length} POSTs`);
+  reset(); inFlight.length = 0; seed(1, { base: 4000 });
+  pass = Q.flush(); await wait(50);
+  await Q.cancel('q4000');                           // its own POST is in flight…
+  inFlight[0].no(new Error('Network request failed')); await pass;   // …and fails
+  check('a message cancelled during a failed POST does not come back', H.rows.length === 0, `${H.rows.length} rows`);
+  H.api = realApi;
+
+  console.log('a refusal with no bubble is reported, not kept');
+  const failed: any[] = []; Q.on('failed', (e: any) => failed.push(e));
+  reset(); H.refuseDelete = true;
+  await Q.enqueueDelete('c1', 77); await wait(50);
+  check('a refused delete-for-everyone says which message', failed[0]?.op === 'delete' && failed[0]?.targetId === 77, JSON.stringify(failed));
+  check('...and leaves no dead row behind', H.rows.length === 0, `${H.rows.length} rows`);
+  H.api = async () => { throw Object.assign(new Error('blocked'), { status: 403 }); };
+  await Q.enqueueReaction('c1', 78, 'x', 'add'); await wait(50);
+  check('a refused reaction is not painted again at the next open',
+    failed[1]?.type === 'reaction' && (await Q.pendingForChat('c1')).length === 0 && H.rows.length === 0, JSON.stringify(failed[1]));
+  const txt = await Q.enqueueText('c1', 'keep me'); await wait(50);
+  check('...while a refused TEXT keeps its row and its words',
+    (await Q.pendingForChat('c1')).find((m: any) => m.tempId === txt.tempId)?.plaintext === 'keep me');
+  H.api = realApi;
 
   // ── cross-file wiring the harness stubs out, so assert it directly ──────
   console.log('boot wiring');

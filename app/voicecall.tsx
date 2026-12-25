@@ -45,7 +45,8 @@ import { CallEncryptionBadge } from '../components/call/CallEncryptionBadge';
 import { CALL_ENGINE_V2 } from '../constants/flags';
 import * as engine from '../lib/call/engine';
 import { callFail, offerTag } from '../lib/call/diag';
-import { setRingingPeer, setRingScreenPeer } from '../lib/ringTracker';
+import { releaseRing } from '../lib/ringTracker';
+import { useLeaveCallScreen } from '../lib/call/useLeaveCallScreen';
 import { DISCONNECT_GRACE_MS } from '../lib/call/types';
 import { useCallConnectedAt, useCallError, useCallFlag, useCallStatus } from '../hooks/useCall';
 import { endMessage } from '../lib/call/endMessage';
@@ -176,8 +177,8 @@ function VoiceCallEngine() {
       // Release the ring claim taken when this call was answered from the OS
       // notification, or the NEXT call from the same person is silently
       // suppressed as a duplicate ring.
-      setRingingPeer(null);
-      setRingScreenPeer(null);
+      // Only THIS person's: another caller may be ringing by now.
+      releaseRing(args.peerUid);
     };
   }, [chatId, peerUid, peerName, isIncoming, initialOffer]);
 
@@ -222,18 +223,8 @@ function VoiceCallEngine() {
     const snap = getSnapshot();
     const why = endMessage(snap.endReason, snap.error);
     if (why) Alert.alert('Call ended', why);
-    // LEAVE, even when there is nothing to go back TO.
-    //
-    // router.back() is a no-op on an empty history, and a call answered from a
-    // notification has exactly that: the app was launched INTO this screen. So
-    // ending the call left the user staring at a dead "Call ended" screen with
-    // no way out but the app switcher — reported on device.
-    const t = setTimeout(() => {
-      if (router.canGoBack()) router.back();
-      else router.replace('/' as any);
-    }, 200);
-    return () => clearTimeout(t);
-  }, [status, router]);
+  }, [status]);
+  useLeaveCallScreen(status === 'ended');
 
   // `reconnecting` MUST have its own branch: this chain falls through to
   // 'Call ended', so without it a call that is recovering would announce

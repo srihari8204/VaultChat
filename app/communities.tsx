@@ -4,22 +4,24 @@
 // group. List your communities → open one → see its groups → tap to chat.
 
 import { HEADER_TOP, SCREEN_BOTTOM } from '../constants/layout';
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  View, ScrollView, FlatList, TouchableOpacity, StyleSheet, Modal, TextInput, Alert, ActivityIndicator,
+  View, ScrollView, FlatList, TouchableOpacity, StyleSheet, Modal, TextInput, Alert, ActivityIndicator, BackHandler,
 } from 'react-native';
 import { useRouter, useFocusEffect, Stack } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { useTheme } from '../lib/theme';
 import { type Palette } from '../constants/theme';
 import {
-  listCommunities, createCommunity, getCommunity, createCommunityGroup,
+  createCommunity, getCommunity, createCommunityGroup,
   type Community, type CommunityDetail,
 } from '../lib/chatService';
+import { api } from '../lib/api';
 import { readCache, writeCache } from '../lib/localCache';
 import { AuroraBackground } from '../components/ui';
 import { KeyboardSafe } from '../components/ui/KeyboardSafe';
 import { AppText as Text } from '../components/ui/Text';
+import { LoadError } from '../components/ui/LoadError';
 
 export default function CommunitiesScreen() {
   const { colors } = useTheme();
@@ -29,43 +31,78 @@ export default function CommunitiesScreen() {
   const [list, setList] = useState<Community[]>([]);
   const [detail, setDetail] = useState<CommunityDetail | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [detailError, setDetailError] = useState<unknown>(null);
+  const [retrying, setRetrying] = useState(false);
   // Single name/desc modal, reused for "new community" and "new group".
   const [modal, setModal] = useState<null | 'community' | 'group'>(null);
   const [name, setName] = useState('');
   const [desc, setDesc] = useState('');
   const [busy, setBusy] = useState(false);
+  const creating = useRef(false);   // a double tap must not create two
 
   const loadList = useCallback(async () => {
     // Local-first: paint cached list instantly, then refresh in background.
     const cached = await readCache<Community[]>('communities');
     if (cached) { setList(cached); setLoading(false); }
     try {
-      const l = await listCommunities();
+      // Deliberately not chatService.listCommunities(): it catches every error
+      // and resolves [], so a failed request looked like "no communities" and
+      // the empty list was written over the good cached copy below.
+      const r = await api<{ communities: Community[] }>('/communities');
+      const l = r?.communities || [];
       setList(l);
+      setLoadError(null);
       writeCache('communities', l);
-    } catch { /* keep cached list for offline read */ }
+    } catch (e) { setLoadError(e); /* keep the cached list (and the cache) for offline read */ }
     finally { setLoading(false); }
   }, []);
+  const retryList = useCallback(async () => { setRetrying(true); await loadList(); setRetrying(false); }, [loadList]);
   useFocusEffect(useCallback(() => { if (!detail) loadList(); }, [detail, loadList]));
 
+  // Bumped whenever a community is opened or closed, so a reply that arrives
+  // after the user has gone back does not reopen the community on its own.
+  const openSeq = useRef(0);
+  const closeDetail = useCallback(() => {
+    openSeq.current++;
+    setDetail(null); setDetailError(null); setLoading(false);
+  }, []);
+  // Android Back returns from a community to the list instead of leaving the screen.
+  const inDetail = detail != null;
+  useEffect(() => {
+    if (!inDetail) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => { closeDetail(); return true; });
+    return () => sub.remove();
+  }, [inDetail, closeDetail]);
+
   const openCommunity = useCallback(async (id: string) => {
+    const seq = ++openSeq.current;
     // Local-first: paint cached detail instantly, else show spinner.
     const cached = await readCache<CommunityDetail>('community:' + id);
+    if (seq !== openSeq.current) return;
     if (cached) { setDetail(cached); setLoading(false); }
     else setLoading(true);
     try {
       const d = await getCommunity(id);
+      if (seq !== openSeq.current) return;
       setDetail(d);
+      setDetailError(null);
       writeCache('community:' + id, d);
-    } catch {
-      if (!cached) Alert.alert('Error', 'Could not open this community.');
+    } catch (e) {
+      if (seq !== openSeq.current) return;
+      // With a cached copy on screen, say it may be out of date; otherwise we
+      // are still on the list and an alert is the only place to report it.
+      if (cached) setDetailError(e);
+      else Alert.alert('Error', 'Could not open this community.');
     }
-    finally { setLoading(false); }
+    finally { if (seq === openSeq.current) setLoading(false); }
   }, []);
+  const retryDetail = async (id: string) => { setRetrying(true); await openCommunity(id); setRetrying(false); };
 
   const submitModal = useCallback(async () => {
     const n = name.trim();
-    if (!n || busy) return;
+    if (!n || creating.current) return;
+    creating.current = true;
     setBusy(true);
     try {
       if (modal === 'community') {
@@ -79,8 +116,8 @@ export default function CommunitiesScreen() {
         await openCommunity(detail.id);
       }
     } catch (e: any) { Alert.alert('Could not create', e?.message ?? 'Try again'); }
-    finally { setBusy(false); }
-  }, [name, desc, modal, detail, busy, openCommunity, loadList]);
+    finally { creating.current = false; setBusy(false); }
+  }, [name, desc, modal, detail, openCommunity, loadList]);
 
   // ── Community detail view ──────────────────────────────────────────
   if (detail) {
@@ -89,9 +126,13 @@ export default function CommunitiesScreen() {
       <AuroraBackground />
         <Stack.Screen options={{ headerShown: false }} />
         <View style={S.header}>
-          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back" onPress={() => setDetail(null)} style={S.hBtn} hitSlop={8}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
+          <TouchableOpacity accessibilityRole="button" accessibilityLabel="Back" onPress={closeDetail} style={S.hBtn} hitSlop={8}><Ionicons name="arrow-back" size={24} color={colors.text} /></TouchableOpacity>
           <Text style={S.hTitle} numberOfLines={1}>{detail.name}</Text>
         </View>
+
+        {detailError != null && (
+          <LoadError compact error={detailError} fallback="Couldn't refresh this community." onRetry={() => retryDetail(detail.id)} retrying={retrying} />
+        )}
 
         <FlatList
           data={detail.groups}
@@ -144,6 +185,8 @@ export default function CommunitiesScreen() {
 
       {loading ? (
         <View style={S.center}><ActivityIndicator color={colors.primary} size="large" /></View>
+      ) : list.length === 0 && loadError != null ? (
+        <LoadError style={{ flex: 1 }} error={loadError} fallback="Couldn't load your communities." onRetry={retryList} retrying={retrying} />
       ) : list.length === 0 ? (
         <ScrollView contentContainerStyle={S.center}>
           <Ionicons name="people-circle-outline" size={56} color={colors.textDim} />
@@ -156,6 +199,9 @@ export default function CommunitiesScreen() {
           data={list}
           keyExtractor={c => c.id}
           contentContainerStyle={S.listContent}
+          ListHeaderComponent={loadError != null
+            ? <LoadError compact error={loadError} fallback="Couldn't refresh your communities." onRetry={retryList} retrying={retrying} />
+            : null}
           renderItem={({ item: c }) => (
             <TouchableOpacity style={S.row} activeOpacity={0.7} onPress={() => openCommunity(c.id)}>
               <View style={S.commIconSm}><Ionicons name="people" size={22} color="#fff" /></View>

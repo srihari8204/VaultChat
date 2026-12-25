@@ -14,10 +14,14 @@ import { Buffer } from 'buffer';
 const DEK_KEY = 'vc_notes_dek_v1';
 let dekCache: Uint8Array | null = null;
 
-async function getDEK(): Promise<Uint8Array> {
+// `create` is for sealing only. Opening must never make a key: it cannot open
+// anything, and it would sit where the real one belongs (importDEKHex refuses to
+// replace an existing key, so a restored notes backup could not be opened).
+async function getDEK(create = true): Promise<Uint8Array> {
   if (dekCache) return dekCache;
   let hex = await SecureStore.getItemAsync(DEK_KEY);
   if (!hex) {
+    if (!create) throw new Error('No notes key on this device.');
     const dek = randomBytes(32);
     hex = bytesToHex(dek);
     await SecureStore.setItemAsync(DEK_KEY, hex);
@@ -58,7 +62,7 @@ export async function decryptNotes(raw: string): Promise<{ text: string; wasEncr
   if (!isCipher(parsed)) return { text: raw, wasEncrypted: false };
 
   try {
-    const key = await getDEK();
+    const key = await getDEK(false);
     const iv = Buffer.from(parsed.iv, 'base64');
     const ct = Buffer.from(parsed.ct, 'base64');
     const pt = gcm(key, iv).decrypt(ct);
@@ -90,7 +94,7 @@ export async function decryptStringToBytes(raw: string): Promise<Uint8Array | nu
   try { parsed = JSON.parse(raw); } catch { return null; }
   if (!isCipher(parsed)) return null;
   try {
-    const key = await getDEK();
+    const key = await getDEK(false);
     const iv = Buffer.from(parsed.iv, 'base64');
     const ct = Buffer.from(parsed.ct, 'base64');
     return gcm(key, iv).decrypt(ct);

@@ -236,7 +236,7 @@ func sbPriceLines(
 
 	// Coupon — resolved server-side against this shop's active coupons.
 	if couponCode != "" {
-		p.Discount, p.Coupon = sbCouponDiscount(ctx, q, shopID, couponCode, p.Subtotal)
+		p.Discount, p.Coupon = sbCouponDiscount(ctx, q, shopID, couponCode, p.Subtotal, false)
 	}
 
 	// Discount is apportioned across lines so each line's tax is charged on
@@ -270,14 +270,17 @@ func sbPriceLines(
 
 // sbCouponDiscount validates a coupon code against the shop and returns the
 // discount it earns on this subtotal (0 and "" when it doesn't apply).
-func sbCouponDiscount(ctx context.Context, q sbQ, shopID, code string, subtotal money) (money, string) {
+//
+// placed = the order already exists: a coupon switched off since then still
+// counts, because the customer ordered at that price.
+func sbCouponDiscount(ctx context.Context, q sbQ, shopID, code string, subtotal money, placed bool) (money, string) {
 	var kind string
 	var value, minOrder int64
 	err := q.QueryRow(ctx,
 		`SELECT kind, `+sbCents("value")+`, `+sbCents("min_order")+`
 		   FROM shopbook_coupon
-		  WHERE shop_id=$1 AND UPPER(code)=UPPER($2) AND active=TRUE`,
-		shopID, code).Scan(&kind, &value, &minOrder)
+		  WHERE shop_id=$1 AND UPPER(code)=UPPER($2) AND (active OR $3)`,
+		shopID, code, placed).Scan(&kind, &value, &minOrder)
 	if err != nil || subtotal < money(minOrder) {
 		return 0, ""
 	}
@@ -393,7 +396,7 @@ func sbRepriceOrder(ctx context.Context, q sbQ, orderID string) error {
 	// exceed it.
 	discount := money(billDiscount)
 	if coupon != "" {
-		c, _ := sbCouponDiscount(ctx, q, shopID, coupon, subtotal)
+		c, _ := sbCouponDiscount(ctx, q, shopID, coupon, subtotal, true)
 		discount += c
 	}
 	if discount > subtotal {

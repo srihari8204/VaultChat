@@ -1,13 +1,12 @@
 // app/video-player.tsx — World-class Video Player for crazzychat
 // Full-featured playback: controls overlay, PiP, double-tap seek, pinch-zoom, swipe dismiss
 
-import React, { useState, useEffect, useRef, useCallback , useMemo} from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import {
   View, Text, TouchableOpacity, TouchableWithoutFeedback, StyleSheet,
   StatusBar, ActivityIndicator, Dimensions, Animated, PanResponder,
   Platform, Share, useWindowDimensions } from 'react-native';
-import { useTheme } from '../lib/theme';
-import { type Palette } from '../constants/theme';
+import { AuroraDark, type Palette } from '../constants/theme';
 import { useLocalSearchParams, Stack, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Video, ResizeMode, AVPlaybackStatus } from 'expo-av';
@@ -20,6 +19,16 @@ const BG = '#000000';
 const OVERLAY = 'rgba(0,0,0,0.55)';
 const SPEEDS = [0.5, 1, 1.25, 1.5, 2];
 
+// Where playback of this video was left. The first 40 characters of the encoded
+// path were the same for every file in the app's folders, so a new video opened
+// at the point another one had been closed; and btoa() throws on any character
+// outside Latin-1, which crashed the screen for a non-Latin file name.
+const positionKey = (uri: string) => {
+  let h = 5381;
+  for (let i = 0; i < uri.length; i++) h = ((h << 5) + h + uri.charCodeAt(i)) | 0;
+  return `vc_video_pos_${(h >>> 0).toString(36)}_${uri.length}`;
+};
+
 const formatTime = (ms: number) => {
   if (!ms || ms < 0) return '0:00';
   const totalSec = Math.floor(ms / 1000);
@@ -28,22 +37,12 @@ const formatTime = (ms: number) => {
   return `${min}:${sec < 10 ? '0' : ''}${sec}`;
 };
 
-function useS() {
-  // Reactive size. The module-level Dimensions.get above is captured ONCE at
-  // import and never updates, so it froze the layout at the size the app
-  // launched with. Shadowing it here makes every use in this component follow
-  // rotation; StyleSheet.create keeps the initial value, which is fine for
-  // static rules.
-  const {width: SCREEN_W, height: SCREEN_H} = useWindowDimensions();
-
-  const { colors } = useTheme();
-  return useMemo(() => makeStyles(colors), [colors]);
-}
-
 export default function VideoPlayerScreen() {
   const { width: SCREEN_W, height: SCREEN_H } = useWindowDimensions();
-  const { colors } = useTheme();
-  const styles = useS();
+  // Always dark: the player surface is black in both themes, and with the light
+  // palette the title and every button were dark on black.
+  const colors = AuroraDark;
+  const styles = STYLES;
   const router = useRouter();
   const { uri, filename } = useLocalSearchParams();
   const videoUri = (uri || '') + '';
@@ -62,6 +61,7 @@ export default function VideoPlayerScreen() {
   const [durationMs, setDurationMs] = useState(0);
   const [bufferedMs, setBufferedMs] = useState(0);
   const [isBuffering, setIsBuffering] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [speedIndex, setSpeedIndex] = useState(1); // index into SPEEDS (1 = 1x)
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -72,8 +72,7 @@ export default function VideoPlayerScreen() {
   // Resume from last position
   useEffect(() => {
     if (!videoUri) return;
-    const key = `vc_video_pos_${btoa(videoUri).substring(0, 40)}`;
-    AsyncStorage.getItem(key).then(saved => {
+    AsyncStorage.getItem(positionKey(videoUri)).then(saved => {
       if (saved) {
         const pos = parseInt(saved, 10);
         if (pos > 1000 && videoRef.current) {
@@ -83,15 +82,29 @@ export default function VideoPlayerScreen() {
     }).catch(() => {});
   }, [videoUri]);
 
-  // Save position on unmount or pause
+  // Save the position when leaving. With positionMs as a dependency this ran on
+  // every progress tick (several storage writes a second, each one tick stale);
+  // the ref keeps the latest value for a single write.
+  const positionRef = useRef(0);
+  positionRef.current = positionMs;
+  const durationRef = useRef(0);
+  durationRef.current = durationMs;
   useEffect(() => {
     return () => {
-      if (videoUri && positionMs > 1000) {
-        const key = `vc_video_pos_${btoa(videoUri).substring(0, 40)}`;
-        AsyncStorage.setItem(key, String(positionMs)).catch(() => {});
+      if (!videoUri) return;
+      // Watched to the end: start over next time instead of opening on the last frame.
+      if (durationRef.current && positionRef.current > durationRef.current - 1500) {
+        AsyncStorage.removeItem(positionKey(videoUri)).catch(() => {});
+      } else if (positionRef.current > 1000) {
+        AsyncStorage.setItem(positionKey(videoUri), String(positionRef.current)).catch(() => {});
       }
     };
-  }, [videoUri, positionMs]);
+  }, [videoUri]);
+
+  // Give rotation back to the system however the screen is left. Leaving by the
+  // Back gesture while in fullscreen kept the whole app locked in landscape, and
+  // the close button's portrait lock then stopped it rotating until a restart.
+  useEffect(() => () => { ScreenOrientation.unlockAsync().catch(() => {}); }, []);
 
   // PiP state
   const [pipActive, setPipActive] = useState(false);
@@ -231,14 +244,17 @@ export default function VideoPlayerScreen() {
   const seekRelative = useCallback(async (deltaMs: number) => {
     if (!videoRef.current) return;
     const newPos = Math.max(0, Math.min(positionMs + deltaMs, durationMs));
-    await videoRef.current.setPositionAsync(newPos);
+    await videoRef.current.setPositionAsync(newPos).catch(() => {});
   }, [positionMs, durationMs]);
 
+  // Reads the length through a ref: the seek bar's PanResponder is created once,
+  // so it kept the first render's copy, where the length was still 0 and every
+  // drag of the bar was ignored.
   const seekToPosition = useCallback(async (fraction: number) => {
-    if (!videoRef.current || !durationMs) return;
-    const newPos = Math.max(0, Math.min(fraction * durationMs, durationMs));
-    await videoRef.current.setPositionAsync(newPos);
-  }, [durationMs]);
+    const total = durationRef.current;
+    if (!videoRef.current || !total) return;
+    await videoRef.current.setPositionAsync(Math.max(0, Math.min(fraction * total, total))).catch(() => {});
+  }, []);
 
   const cycleSpeed = useCallback(async () => {
     const nextIdx = (speedIndex + 1) % SPEEDS.length;
@@ -250,22 +266,25 @@ export default function VideoPlayerScreen() {
 
   const toggleMute = useCallback(async () => {
     if (!videoRef.current) return;
-    await videoRef.current.setIsMutedAsync(!isMuted);
-    setIsMuted(!isMuted);
+    try {
+      await videoRef.current.setIsMutedAsync(!isMuted);
+      setIsMuted(!isMuted);
+    } catch { /* not loaded yet */ }
   }, [isMuted]);
 
   const toggleFullscreen = useCallback(async () => {
-    if (isFullscreen) {
-      await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
-    } else {
-      await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT);
-    }
-    setIsFullscreen(!isFullscreen);
+    try {
+      if (isFullscreen) {
+        await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP);
+      } else {
+        await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.LANDSCAPE_RIGHT);
+      }
+      setIsFullscreen(!isFullscreen);
+    } catch { /* this device can't rotate (or refused): stay as we are */ }
   }, [isFullscreen]);
 
-  const handleClose = useCallback(async () => {
-    try { await ScreenOrientation.lockAsync(ScreenOrientation.OrientationLock.PORTRAIT_UP); } catch {}
-    router.back();
+  const handleClose = useCallback(() => {
+    if (router.canGoBack()) router.back(); else router.replace('/(tabs)/chats' as any);
   }, [router]);
 
   const handleShare = useCallback(async () => {
@@ -435,12 +454,17 @@ export default function VideoPlayerScreen() {
           rate={currentSpeed}
           progressUpdateIntervalMillis={250}
           onPlaybackStatusUpdate={onPlaybackStatusUpdate}
+          onLoad={() => setLoadFailed(false)}
+          onError={() => setLoadFailed(true)}
         />
 
         {/* Buffering spinner */}
         {isBuffering && (
           <View style={styles.bufferingOverlay}>
-            <ActivityIndicator size="large" color={ACCENT} />
+            {loadFailed
+              // A file that would not open spun here for ever.
+              ? <Text style={{ color: '#fff', fontSize: 16, fontWeight: '600' }}>This video couldn&apos;t be played.</Text>
+              : <ActivityIndicator size="large" color={ACCENT} />}
           </View>
         )}
 
@@ -514,12 +538,14 @@ export default function VideoPlayerScreen() {
                   onLayout={(e) => { seekBarWidth.current = e.nativeEvent.layout.width; }}
                   {...seekPanResponder.panHandlers}
                 >
-                  {/* Buffered track */}
-                  <View style={[styles.seekBuffered, { width: `${bufferedProgress * 100}%` }]} />
+                  {/* The tracks and the thumb take no touches: locationX is
+                      measured from whatever was touched, so taking hold of the
+                      thumb read as the start of the bar. */}
+                  <View pointerEvents="none" style={[styles.seekBuffered, { width: `${bufferedProgress * 100}%` }]} />
                   {/* Progress track */}
-                  <View style={[styles.seekProgress, { width: `${progress * 100}%` }]} />
+                  <View pointerEvents="none" style={[styles.seekProgress, { width: `${progress * 100}%` }]} />
                   {/* Thumb */}
-                  <Animated.View style={[styles.seekThumb, { left: `${progress * 100}%` }]} />
+                  <Animated.View pointerEvents="none" style={[styles.seekThumb, { left: `${progress * 100}%` }]} />
                 </View>
                 <Text style={styles.timeText}>-{formatTime(durationMs - displayPosition)}</Text>
               </View>
@@ -884,3 +910,5 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     fontWeight: '800',
   },
 });
+
+const STYLES = makeStyles(AuroraDark);

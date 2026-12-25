@@ -1,12 +1,14 @@
 // app/new-chat.tsx — WhatsApp-style "New chat": a search bar, action rows
 // (New group / New community / New contact), then your contacts list inline
-// (tap to open). Phone-number add + invite-link join live under "New contact"
-// and a footer row. Full address-book discovery stays on /contacts.
+// (tap to open). Phone-number add lives under "New contact"; a group invite
+// link or code is pasted under "Join a group with an invite link" (the https
+// link itself opens a browser, so this is how it is redeemed in the app).
+// Full address-book discovery stays on /contacts.
 
 import { useAuthHeader } from '../hooks/useAuthHeader';
 import { HEADER_TOP } from '../constants/layout';
 import { useLocalSearchParams, useRouter } from 'expo-router';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Alert, FlatList, Platform,
   StyleSheet, TextInput, TouchableOpacity, View,
@@ -17,8 +19,18 @@ import { useTheme } from '../lib/theme';
 import { AppText as Text, Avatar, AuroraBackground, KeyboardSafe } from '../components/ui';
 import { PhoneField, toE164 } from '../components/auth/PhoneField';
 import { createDirectChat, listChats, attachmentUrl, setDisappearing, type ChatSummary } from '../lib/chatService';
+import { LoadError } from '../components/ui/LoadError';
 
 type Contact = { chatId: string; userId: string; name: string; photoURL: string | null; online: boolean };
+
+// The code from a pasted invite: a …/join/CODE link (https or vaultchat://),
+// or the bare code. null when the text is neither.
+function inviteCodeOf(text: string): string | null {
+  const t = text.trim();
+  const link = t.match(/\/join\/([A-Za-z0-9_-]{1,128})(?:[/?#\s]|$)/);
+  if (link) return link[1];
+  return /^[A-Za-z0-9_-]{4,128}$/.test(t) ? t : null;
+}
 
 export default function NewChatScreen() {
   const { colors } = useTheme();
@@ -59,6 +71,7 @@ export default function NewChatScreen() {
   const [contacts, setContacts] = useState<Contact[]>([]);
   const authHeader = useAuthHeader();
   const [loadingList, setLoadingList] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   // "New contact" inline add
   const [addOpen, setAddOpen] = useState(false);
@@ -67,26 +80,44 @@ export default function NewChatScreen() {
   const [adding, setAdding] = useState(false);
   const e164 = toE164(dialCode, national);
 
-  useEffect(() => {
-    let cancel = false;
-    (async () => {
-      try {
-        const list = await listChats();
-        if (cancel) return;
-        const seen = new Set<string>();
-        const out: Contact[] = [];
-        for (const c of list as ChatSummary[]) {
-          if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
-            seen.add(c.peerUserId);
-            out.push({ chatId: c.id, userId: c.peerUserId, name: c.peerName || 'crazzychat user', photoURL: c.peerPhotoURL ?? null, online: !!c.peerOnline });
-          }
+  // "Join a group with an invite link" inline paste box
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [invite, setInvite] = useState('');
+  const inviteCode = inviteCodeOf(invite);
+  // The join screen asks before joining; this only takes the user there.
+  const openInvite = () => {
+    if (!inviteCode) return;
+    setJoinOpen(false);
+    setInvite('');
+    router.push(`/join/${inviteCode}` as any);
+  };
+
+  const cancelled = useRef(false);
+  const load = useCallback(async () => {
+    setLoadingList(true);
+    try {
+      const list = await listChats();
+      if (cancelled.current) return;
+      const seen = new Set<string>();
+      const out: Contact[] = [];
+      for (const c of list as ChatSummary[]) {
+        if (c.type === 'direct' && c.peerUserId && !seen.has(c.peerUserId)) {
+          seen.add(c.peerUserId);
+          out.push({ chatId: c.id, userId: c.peerUserId, name: c.peerName || 'crazzychat user', photoURL: c.peerPhotoURL ?? null, online: !!c.peerOnline });
         }
-        out.sort((a, b) => a.name.localeCompare(b.name));
-        setContacts(out);
-      } catch {} finally { if (!cancel) setLoadingList(false); }
-    })();
-    return () => { cancel = true; };
+      }
+      out.sort((a, b) => a.name.localeCompare(b.name));
+      setContacts(out);
+      setLoadError(null);
+    } catch (e) {
+      if (!cancelled.current) setLoadError(e ?? true);
+    } finally { if (!cancelled.current) setLoadingList(false); }
   }, []);
+  useEffect(() => {
+    cancelled.current = false;
+    load();
+    return () => { cancelled.current = true; };
+  }, [load]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -171,6 +202,31 @@ export default function NewChatScreen() {
                 </View>
               )}
 
+              {/* Not in temporary mode: the timer chosen there is not applied to a joined group. */}
+              {ttlSeconds == null && (
+                <ActionRow icon="link" title="Join a group with an invite link" onPress={() => setJoinOpen(v => !v)} />
+              )}
+
+              {joinOpen && ttlSeconds == null && (
+                <View style={S.addBox}>
+                  <TextInput
+                    style={S.inviteInput}
+                    value={invite}
+                    onChangeText={setInvite}
+                    placeholder="Paste the invite link or code"
+                    placeholderTextColor={colors.textDim}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    returnKeyType="go"
+                    onSubmitEditing={openInvite}
+                  />
+                  <TouchableOpacity style={[S.cta, !inviteCode && S.ctaOff]} onPress={openInvite} disabled={!inviteCode} activeOpacity={0.85}>
+                    <Text style={S.ctaTxt}>Continue</Text>
+                  </TouchableOpacity>
+                  <Text style={S.hint}>You will be asked to confirm before joining.</Text>
+                </View>
+              )}
+
               <ActionRow icon="book" title="Find from address book" onPress={() => router.push('/contacts' as any)} />
 
               <Text style={S.sectionLabel}>CONTACTS ON CRAZZYCHAT</Text>
@@ -187,7 +243,8 @@ export default function NewChatScreen() {
           </TouchableOpacity>
         )}
         ListEmptyComponent={
-          loadingList ? <ActivityIndicator color={colors.primary} style={{ marginTop: 24 }} />
+          loadError != null ? <LoadError error={loadError} fallback="Couldn't load your contacts." onRetry={load} retrying={loadingList} />
+          : loadingList ? <ActivityIndicator color={colors.primary} style={{ marginTop: 24 }} />
           : <Text style={S.empty}>{searching ? 'No contacts found' : 'No contacts yet — add one above or find from your address book.'}</Text>
         }
       />
@@ -218,6 +275,7 @@ const makeStyles = (c: Palette) => StyleSheet.create({
   actionIcon: { width: 46, height: 46, borderRadius: 23, backgroundColor: c.primary, alignItems: 'center', justifyContent: 'center' },
   actionTitle: { flex: 1, minWidth: 0, color: c.text, fontSize: 16, fontWeight: '600' },
   addBox: { paddingHorizontal: 18, paddingVertical: 8, gap: 4 },
+  inviteInput: { minHeight: 50, paddingVertical: 10, borderRadius: 14, paddingHorizontal: 14, backgroundColor: c.glass, borderWidth: 1, borderColor: c.glassStroke, color: c.text, fontSize: 15 },
   cta: { marginTop: 12, minHeight: 50, paddingVertical: 10, borderRadius: 14, backgroundColor: c.primary, alignItems: 'center', justifyContent: 'center' },
   ctaOff: { opacity: 0.4 },
   ctaTxt: { color: '#fff', fontSize: 16, fontWeight: '800' },

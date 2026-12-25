@@ -46,9 +46,21 @@ export async function snoozeReminder(id: string, nextAt: number, notifId: string
   await d.runAsync(`UPDATE reminders SET next_at = ?, status = 'active', notif_id = ? WHERE id = ?`, [nextAt, notifId, id]);
 }
 
+/** Point a reminder at a (re)scheduled notification without touching its time. */
+export async function setReminderNotif(id: string, notifId: string | null): Promise<void> {
+  const d = await financeDb();
+  await d.runAsync(`UPDATE reminders SET notif_id = ? WHERE id = ?`, [notifId, id]);
+}
+
+/** The reminders that were set from one ledger or group. */
+export async function listRemindersOf(refType: 'ledger' | 'chitti', refId: string): Promise<Reminder[]> {
+  const d = await financeDb();
+  return d.getAllAsync<Reminder>(`SELECT * FROM reminders WHERE ref_type = ? AND ref_id = ?`, [refType, refId]);
+}
+
 export async function deleteReminder(id: string): Promise<void> {
   const d = await financeDb();
   await d.runAsync(`DELETE FROM reminders WHERE id = ?`, [id]);
 }
 
-export default { insertReminder, listReminders, setReminderStatus, snoozeReminder, deleteReminder };
+export default { insertReminder, listReminders, setReminderStatus, snoozeReminder, setReminderNotif, listRemindersOf, deleteReminder };

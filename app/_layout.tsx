@@ -28,7 +28,7 @@ import '../lib/domExceptionPolyfill';
 import { Buffer } from 'buffer';
 
 import { Stack, usePathname, useRouter } from 'expo-router';
-import { type ComponentType, useEffect, useRef, useState } from 'react';
+import { type ComponentType, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { setSecure } from '../lib/screenGuard';
 import { installAlertGuard } from '../lib/alertGuard';
 import { loadRemoteFlags } from '../lib/remoteFlags';
@@ -44,7 +44,7 @@ import * as SplashScreen from 'expo-splash-screen';
 import * as Sentry from '@sentry/react-native';
 import { StatusBar } from 'expo-status-bar';
 import { HEADER_TOP, SCREEN_BOTTOM } from '../constants/layout';
-import { Platform, AppState, InteractionManager, View } from 'react-native';
+import { Platform, AppState, InteractionManager, StyleSheet, View } from 'react-native';
 import notifee, { EventType } from '@notifee/react-native';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { CallBar } from '../components/CallBar';
@@ -56,12 +56,20 @@ import { ThemeProvider, useTheme } from '../lib/theme';
 import { VisionComfortProvider } from '../lib/visionComfort';
 
 import { runSecurityCheck } from '../services/securityService';
-import { attachTapHandler } from '../lib/push';
+import { attachTapHandler, routeNotificationTap } from '../lib/push';
 import { notify as notifyMessage, setSelfId } from '../lib/messageNotifications';
 import { addPersistentListener, getSocket } from '../lib/socket';
-import { registerForCalls, refreshCallRegistration, getInitialCallIntent, drainDeclinedCall } from '../lib/CallService';
+import {
+  registerForCalls, refreshCallRegistration, getInitialCallIntent, drainDeclinedCall, drainNativeCallLog,
+  dismissIncomingNotification, quietIncomingNotification, setOverLockScreen,
+} from '../lib/CallService';
+import { getPushOutcome } from '../lib/pushRegistration';
+import { RING_TIMEOUT_MS } from '../lib/call/types';
 import { getActiveCall } from '../lib/callState';
-import { getRingingPeer, setRingingPeer, getRingScreenPeer, setRingScreenPeer, consumePendingCall } from '../lib/ringTracker';
+import {
+  acceptOnRingScreen, consumePendingCall, getRingingPeer, getRingScreenPeer, releaseRing, ringOnScreen,
+  setRingingPeer, setRingScreenPeer,
+} from '../lib/ringTracker';
 import { cancelIncomingCall } from '../lib/callNotification';
 import '../lib/callBackground';   // registers notifee bg event + bg notification task
 // Registers the VaultChatSync headless task at JS-load time, so a chat push can
@@ -75,8 +83,9 @@ import '../lib/family/background'; // registers the bg-location task — a headl
 import '../lib/lock/background';   // registers the Location Lock geofence task — same
                                    // rule: headless wakes need it defined at load
 import { getAccessToken, getLaunchSessionState } from '../lib/api';
-import { settleLaunchGate } from '../lib/launchGate';
-import { stashLaunchLink } from '../lib/pendingLink';
+import { launchAllowed, settleLaunchGate } from '../lib/launchGate';
+import { clearLaunchLink, stashLaunchLink } from '../lib/pendingLink';
+import { getHold, holdAt, onHoldChange, openWhileHeld } from '../lib/sessionLock';
 import { isMfaEnabled } from '../lib/mfa';
 import { E2EE_ENABLED, SCHEDULED_LOCAL } from '../constants/flags';
 import { mark } from '../lib/perf';
@@ -230,6 +239,8 @@ function RootLayoutInner() {
   const selfIdRef = useRef<string | null>(null);
   const router = useRouter();
   const pathname = usePathname();
+  const pathnameRef = useRef(pathname);
+  pathnameRef.current = pathname;
   const [launchGate, setLaunchGate] = useState<'checking' | 'allow' | '/onboard' | '/app-lock'>('checking');
   const [PdfHost, setPdfHost] = useState<ComponentType | null>(null);
 
@@ -266,17 +277,20 @@ function RootLayoutInner() {
         if (!live) return;
         if (!session.signedIn) {
           stashLaunchLink(pathname);
+          holdAt('/onboard');
           settleLaunchGate(false);
           setLaunchGate('/onboard');
           router.replace('/onboard' as any);
         } else if (mfaOn || session.sealedLocked) {
           stashLaunchLink(pathname);
+          holdAt('/app-lock');
           settleLaunchGate(false);
           setLaunchGate('/app-lock');
           router.replace('/app-lock' as any);
         } else {
           settleLaunchGate(true);
           setLaunchGate('allow');
+          clearLaunchLink();   // the router opened it; nothing left to replay
         }
       })
       .catch(() => {
@@ -285,6 +299,7 @@ function RootLayoutInner() {
         // theoretical: a SecureStore read that throws lands here, and on some
         // Android skins that is the common cold-start failure.
         stashLaunchLink(pathname);
+        holdAt('/onboard');
         settleLaunchGate(false);
         setLaunchGate('/onboard');
         router.replace('/onboard' as any);
@@ -315,6 +330,42 @@ function RootLayoutInner() {
   useEffect(() => {
     if (launchReady) SplashScreen.hideAsync().catch(() => {});
   }, [launchReady]);
+
+  // NOTHING OPENS ABOVE THE LOCK.
+  //
+  // The gate above decides once, at launch. After that the lock was only a
+  // screen in the stack, so anything that pushed a route while it was up (a
+  // message notification, a warm link, the end of a call answered from the lock
+  // screen) landed on top of it, inside the app. While the app is held, every
+  // other screen is covered and sent back; where it was going is opened after
+  // the unlock. Signed out is the same: some screens read only local data.
+  const hold = useSyncExternalStore(onHoldChange, getHold);
+  const covered = launchReady && hold !== null && !openWhileHeld(pathname);
+  useEffect(() => {
+    if (!covered || !hold) return;
+    if (hold === '/app-lock') stashLaunchLink(pathname);
+    try { router.dismissTo(hold as any); } catch {}
+    // If that did not land, never leave the cover up over nothing.
+    const again = setTimeout(() => { try { router.replace(hold as any); } catch {} }, 1500);
+    return () => clearTimeout(again);
+  }, [covered, hold, pathname, router]);
+
+  // ONLY A CALL MAY BE SEEN OVER THE PHONE'S LOCK SCREEN (CallModule.kt).
+  // Not decided until the launch intent has been read: a call answered from the
+  // lock screen starts on another route, and dropping the app behind the
+  // phone's PIN for that moment would hide the call being answered.
+  const [launchIntentRead, setLaunchIntentRead] = useState(false);
+  const onCallScreen = pathname === '/incoming-call' || pathname === '/voicecall'
+    || pathname === '/videocall' || pathname === '/group-call-active';
+  const wasOnCallScreen = useRef(false);
+  useEffect(() => {
+    if (!launchIntentRead) return;
+    if (onCallScreen) { wasOnCallScreen.current = true; setOverLockScreen(true); return; }
+    // At once when a call ends: what is behind it is the chat list.
+    if (wasOnCallScreen.current) { wasOnCallScreen.current = false; setOverLockScreen(false); return; }
+    const t = setTimeout(() => setOverLockScreen(false), 1000);
+    return () => clearTimeout(t);
+  }, [launchIntentRead, onCallScreen]);
 
   useEffect(() => {
     // Boot timeline. These marks are what make a startup claim checkable
@@ -394,12 +445,43 @@ function RootLayoutInner() {
         if (tok) registerForCalls();
       })
       .catch(() => {});
+    // The same for a session that appears AFTER launch: a sign-in, or a session
+    // that was sealed under the device PIN until now. It used to wait for the
+    // next cold start, so the phone did not ring and nobody could encrypt to it.
+    const offHold = onHoldChange(() => {
+      if (getHold()) return;
+      if (E2EE_ENABLED) {
+        import('../services/crypto/e2eeSession.rn').then(m => m.provisionE2EEIdentity()).catch(() => {});
+      }
+      void refreshCallRegistration().catch(() => {});
+      refreshSelf();
+      // The sign-out cancelled this account's finance reminders: put them back.
+      void (async () => {
+        const { getCurrentUserAsync } = await import('./(constants)/authService');
+        const { listReminders } = await import('../db/reminders');
+        const { rearmReminders } = await import('../components/finance/notify');
+        const u = await getCurrentUserAsync();
+        if (u?.id) await rearmReminders(await listReminders(String(u.id)));
+      })().catch(() => {});
+    });
 
     // Nothing in this effect gates the first render.
     mark('boot_unblocked');
 
     // (attachTapHandler is wired below, after the call handlers are defined)
     let cleanupListeners = () => {};
+
+    // A CALL THAT CANNOT BE OPENED YET: answered from a notification while the
+    // app is locked, or a group ring that arrived behind another app. Opened
+    // when that changes, unless the ring is over by then.
+    let held: { chatId: string; peerUid: string; until: number; open: () => void } | null = null;
+    const openHeld = () => {
+      const h = held;
+      held = null;
+      if (h && Date.now() < h.until) h.open();
+    };
+    // After the unlock has put the chats on screen, or that would close the call.
+    const offHeld = onHoldChange(() => { if (!getHold()) setTimeout(openHeld, 300); });
 
     // Open the in-app ringing screen for a call. `offer` may be empty (push /
     // backgrounded) — incoming-call captures the caller's re-sent offer live.
@@ -421,8 +503,10 @@ function RootLayoutInner() {
       // Guard on the RING SCREEN, not on ringingPeer: the latter is already set
       // by the time a backgrounded device shows its notification, so using it
       // here refused to open the screen on the tap that was supposed to open it.
+      if (held?.peerUid === p.peerUid) held = null;
       if (getRingScreenPeer() === p.peerUid) {
         cancelIncomingCall();           // the in-app UI owns the ring; drop the OS one
+        quietIncomingNotification();
         return;
       }
       cancelIncomingCall();             // clear any OS full-screen call once the in-app UI takes over
@@ -441,6 +525,17 @@ function RootLayoutInner() {
     };
 
     // ── Incoming-call listener (realtime) ──────────────────────────────
+    // Calls that arrived while somebody else's was ringing.
+    const unheard = new Map<string, { chatId: string; peerUid: string; peerName: string; type: string; group: boolean }>();
+    const logUnheard = (from: string) => {
+      const c = unheard.get(from);
+      if (!c || !unheard.delete(from)) return;
+      void import('../lib/callLog').then(m => m.addCallLog({
+        chatId: String(c.chatId), peerUid: c.group ? '' : c.peerUid, peerName: c.peerName || 'crazzychat user',
+        kind: c.type === 'video' ? 'video' : 'audio', direction: 'missed', at: Date.now(), durationSec: 0,
+        ...(c.group ? { group: true } : {}),
+      })).catch(() => {});
+    };
     const onIncoming = (data: any) => {
       if (!data?.from || !data?.chatId) return;
 
@@ -460,7 +555,6 @@ function RootLayoutInner() {
       const active = getActiveCall();
       if (active && active.peerUid === data.from && !data.group) return;   // call-waiting same peer
       if (getRingingPeer() === data.from) return;                          // de-dupe repeated rings
-      setRingingPeer(data.from);
       // EMPTY, not the placeholder string, when the signal carries no name.
       //
       // The call screens resolve a blank peerName via getChat(chatId) — but the
@@ -475,8 +569,27 @@ function RootLayoutInner() {
       // App in the FOREGROUND (or a group call) → show the in-app screen.
       // App BACKGROUNDED with a live socket → raise the OS full-screen call UI
       // (lock screen). Answering it routes into the app via the notifee events.
-      if (AppState.currentState === 'active' || data.group) {
-        routeToIncoming({ chatId: data.chatId, peerUid: data.from, peerName: name, type, offer: data.offer ? JSON.stringify(data.offer) : '', group: !!data.group, groupName: data.groupName, waiting: !!active });
+      const ring = { chatId: data.chatId, peerUid: data.from, peerName: name, type, offer: data.offer ? JSON.stringify(data.offer) : '', group: !!data.group, groupName: data.groupName, waiting: !!active };
+      // ONE RING AT A TIME. Two people calling at once each re-ring every 3 s,
+      // and each repeat put another ring screen on top of the other's. The
+      // second one shows as soon as the first is dealt with; if they give up
+      // before that, it is a missed call.
+      const up = ringOnScreen();
+      if (up && up !== data.from) {
+        unheard.set(data.from, ring);
+        if (data.group) logUnheard(data.from);   // a group ring is not repeated, and nobody hangs it up
+        return;
+      }
+      unheard.delete(data.from);
+      if (AppState.currentState === 'active') routeToIncoming(ring);
+      else if (data.group) {
+        // The server pushes a group ring as well, and on Android the messaging
+        // service rings for it (see below), so ringing here too was a second
+        // ringtone with nothing on screen to stop it. It is sent once, so keep
+        // it for a user who opens the app instead of the notification.
+        if (Platform.OS === 'android' && getPushOutcome() === 'ok') {
+          held = { chatId: String(data.chatId), peerUid: data.from, until: Date.now() + RING_TIMEOUT_MS, open: () => routeToIncoming(ring) };
+        } else routeToIncoming(ring);
       }
       // NOT backgrounded → do NOT raise a notifee ring here.
       //
@@ -487,7 +600,22 @@ function RootLayoutInner() {
       // hasLiveSocket, and the native side stays silent while we are foreground,
       // so exactly one of us rings in every state.
     };
-    const cleanupCallListener = addPersistentListener('call_incoming', onIncoming);
+    const offRing = addPersistentListener('call_incoming', onIncoming);
+    // The caller gave up, or it ended. A ring screen that is up handles its own;
+    // this is for a ring that has none: closed with Back, held, or not shown.
+    const offEnd = addPersistentListener('webrtc_end', (data: any) => {
+      const from = data?.from ?? data?.fromUid;
+      if (!from) return;
+      logUnheard(from);
+      if (held?.peerUid === from && held?.chatId === String(data?.chatId ?? '')) held = null;
+      if (ringOnScreen() !== from) releaseRing(from);
+    });
+    const offCallEnded = addPersistentListener('call_session_ended', (data: any) => {
+      if (!held || held.chatId !== String(data?.chatId ?? '')) return;
+      held = null;
+      quietIncomingNotification();
+    });
+    const cleanupCallListener = () => { offRing(); offEnd(); offCallEnded(); offHeld(); };
 
     // E2EE Stage-2 auto-recovery: a peer that couldn't decrypt us asks us to
     // reset our session so our next message re-runs X3DH (persistent so it
@@ -573,10 +701,19 @@ function RootLayoutInner() {
     // inbound message. Global + persistent so it fires while the app is
     // backgrounded-but-alive (foreground-service connection). notify() self-gates
     // (skips push-capable devices, foregrounded app, own echo, duplicates).
-    import('./(constants)/authService').then(m => m.getCurrentUserAsync().then((u: any) => {
-      setSelfId(u?.id ?? null);
-      selfIdRef.current = u?.id != null ? String(u.id) : null;   // famEvent ingest skips my own events
-    })).catch(() => {});
+    function refreshSelf() {
+      import('./(constants)/authService').then(m => m.getCurrentUserAsync().then((u: any) => {
+        setSelfId(u?.id ?? null);
+        selfIdRef.current = u?.id != null ? String(u.id) : null;   // famEvent ingest skips my own events
+        // Record whose data this phone holds (lib/accountData.ts).
+        if (u?.id) import('../lib/accountData').then(a => a.adoptCurrentOwner(String(u.id))).catch(() => {});
+        // Another member's SOS alerts on every screen, not only on Family. The
+        // famEvent code below is enter / leave / overspeed only, so no double
+        // alert. Stopped at sign-out by quiesceAccount() (lib/accountData.ts).
+        import('../lib/family/watch').then(w => (u?.id ? w.startFamilyWatch(String(u.id)) : w.stopFamilyWatch())).catch(() => {});
+      })).catch(() => {});
+    }
+    refreshSelf();
     const cleanupMsgNotif = addPersistentListener('new_message', (m: any) => {
       // famEvent envelopes ride `system`-type messages, and `type` is a
       // plaintext DB column — only `content` is E2EE (group chats default to
@@ -656,18 +793,44 @@ function RootLayoutInner() {
     // exactly when a tap brings the app forward. getInitialCallIntent clears
     // the extras as it reads them, so an ordinary resume with no pending tap
     // reads null and does nothing — no navigation, no visual change.
+    // A tapped notification names a screen. While the app is locked, keep it and
+    // open it after the unlock, like a launch link (it used to open above the
+    // lock). Signed out, it belonged to the account that left: drop it. Waits for
+    // the launch decision, or the gate would replace the screen it had opened.
+    //
+    // And for app/index.tsx to have gone on to the chats. That replaces whatever
+    // is in FRONT, so on a cold start a tapped message landed on the chat list,
+    // and a call answered from its notification was closed again and hung up.
+    const pastIndex = async () => {
+      for (let i = 0; i < 40 && pathnameRef.current === '/'; i++) await new Promise((ok) => setTimeout(ok, 50));
+    };
+    const q = encodeURIComponent;
+    const openFromTap = (to: string | { pathname: string; params: Record<string, string> }) => {
+      const href = typeof to === 'string' ? to
+        : [to.pathname, Object.entries(to.params).map(([k, v]) => `${k}=${q(v)}`).join('&')].filter(Boolean).join('?');
+      void launchAllowed.then(pastIndex).then(() => {
+        const at = getHold();
+        if (!at) router.push(href as any);
+        else if (at === '/app-lock') stashLaunchLink(href);
+      });
+    };
     const consumeNativeLaunchIntent = async () => {
       try {
         const ci = await getInitialCallIntent();
         if (ci?.action === 'open_chat' && ci.chatId) {
           // Native message-notification tap (F2 content-free doorbell).
-          router.push({ pathname: '/chat', params: { id: ci.chatId } } as any);
+          openFromTap(`/chat?id=${q(ci.chatId)}`);
         } else if (ci?.action === 'open_game') {
           // VaultGames turn/invite tap. game+room are carried through so the
           // WebView opens the exact table the push was about — landing on the
           // hub instead would make the player hunt for their own game.
-          router.push({ pathname: '/games', params: { game: ci.game ?? '', room: ci.room ?? '' } } as any);
-        } else if (ci?.callId && ci.action !== 'open_calls') {
+          openFromTap({ pathname: '/games', params: { game: String(ci.game ?? ''), room: String(ci.room ?? '') } });
+        } else if (ci?.action === 'open_calls') {
+          openFromTap('/calls');   // a "Missed call" notification
+        } else if (ci?.action === 'open_push') {
+          // Drawn natively from one of the pushes attachTapHandler sees on iOS.
+          routeNotificationTap(JSON.parse(ci.pushData || '{}'), '', ...tapRoutes);
+        } else if (ci?.callId) {
           // A GROUP ring answered from the lock screen must open the GROUP call.
           //
           // Every field here is shaped for 1:1 — peerUid is the caller, and the
@@ -675,8 +838,8 @@ function RootLayoutInner() {
           // group call the notification was about. `isGroup` rides the intent
           // from VaultCallMessagingService and defaults false, so a 1:1 ring and
           // any intent built by an older native build behave exactly as before.
-          const to = ci.action === 'answer' ? routeToCall : routeToIncoming;
-          to({
+          const answer = ci.action === 'answer';
+          const call = {
             // Blank, not the placeholder — see the note on the socket ring above.
             // peerUid stays the CALLER even for a group: it is the de-dupe key
             // both routers guard on, and an empty one would collide with "no
@@ -686,12 +849,41 @@ function RootLayoutInner() {
             peerName: ci.callerName || '',
             type: ci.isVideo ? 'video' : 'audio', offer: '',
             group: !!ci.isGroup, groupName: ci.callerName || '',
-          });
+          };
+          const open = () => { if (answer) routeToCall(call); else routeToIncoming({ ...call, waiting: !!getActiveCall() }); };
+          // THE LOCK FIRST. A ring may show above the app lock, like any phone's,
+          // but an ANSWER from the notification opened the call under the unlock
+          // prompt, and unlocking then closed it and hung up. And with the
+          // session sealed there is nothing to join a call with at all.
+          await launchAllowed;
+          await pastIndex();
+          const at = getHold();
+          if (at === '/onboard') return;   // it rang for the account that signed out
+          if (at === '/app-lock' && (answer || !(await getAccessToken().catch(() => null)))) {
+            if (answer) quietIncomingNotification();
+            held = { chatId: call.chatId, peerUid: call.peerUid, until: Date.now() + RING_TIMEOUT_MS, open };
+            return;
+          }
+          open();
         }
       } catch {}
     };
+    // A decline pressed on the notification while the app was closed → stop the
+    // caller's ring, if the native side could not. Then calls that rang and ended
+    // meanwhile go into the log.
+    const catchUpOnCalls = async () => {
+      try {
+        const declined = await drainDeclinedCall();
+        if (declined) {
+          if (held?.chatId === declined.chatId) held = null;
+          getSocket().then(s => s.emit('webrtc_end', { to: declined.callerId, chatId: declined.chatId })).catch(() => {});
+        }
+      } catch {}
+      await drainNativeCallLog();
+    };
     const launchIntentSub = AppState.addEventListener('change', (s) => {
-      if (s === 'active') consumeNativeLaunchIntent();
+      if (s !== 'active') return;
+      void consumeNativeLaunchIntent().then(catchUpOnCalls).then(() => { if (!getHold()) openHeld(); });
     });
 
     // ── Notifee full-screen call events (foreground) ────────────────────
@@ -732,7 +924,10 @@ function RootLayoutInner() {
       const dedupeKey = `${p.peerUid}|${p.type}|${p.group ? 'g' : 'd'}`;
       if (Date.now() - (routedCalls.get(dedupeKey) ?? 0) < ROUTE_DEDUPE_MS) return;
       routedCalls.set(dedupeKey, Date.now());
+      if (held?.peerUid === p.peerUid) held = null;
       cancelIncomingCall();
+      dismissIncomingNotification();
+      if (acceptOnRingScreen(p.peerUid)) return;
       // CLAIM the ring, do not release it.
       //
       // Clearing these was a bug I introduced with this route: the caller keeps
@@ -782,6 +977,8 @@ function RootLayoutInner() {
         const initial = await notifee.getInitialNotification();
         if (initial?.notification?.data?.type === 'call') {
           onNotifeeAnswerOrDecline(initial.pressAction?.id === 'decline' ? 'decline' : 'answer', initial.notification.data);
+        } else if (initial?.notification?.data?.type === 'lock-alarm') {
+          openFromTap('/lock-alert');   // the location-lock alarm; after the app lock, like every tap
         }
       } catch {}
       const pending = consumePendingCall();   // chosen from a bg notification action
@@ -790,39 +987,35 @@ function RootLayoutInner() {
       // Native full-screen-intent (FCM) launch → open the in-app ringing screen.
       // The caller re-emits the offer over the socket; incoming-call captures it live.
       await consumeNativeLaunchIntent();
-
-      // A decline tapped on the killed lock-screen notification → stop the caller's ring.
-      try {
-        const declined = await drainDeclinedCall();
-        if (declined) getSocket().then(s => s.emit('webrtc_end', { chatId: declined })).catch(() => {});
-      } catch {}
+      setLaunchIntentRead(true);
+      await catchUpOnCalls();
     })();
 
     // Expo notification tap / actions (heads-up call push fallback).
     const onCallNotification = (data: any, action: string) =>
       onNotifeeAnswerOrDecline(action === 'decline' ? 'decline' : 'answer', { ...data, type: 'call' });
 
-    if (Platform.OS !== 'web') {
-      cleanupListeners = attachTapHandler(
-        (chatId) => { router.push({ pathname: '/chat', params: { id: chatId } } as any); },
+    const tapRoutes: Parameters<typeof attachTapHandler> = [
+        (chatId) => { openFromTap(`/chat?id=${q(chatId)}`); },
         onCallNotification,
         // Membership pushes: an accepted member lands in the space, an invitee
         // lands on the invitation itself — never in a chat they cannot open.
         (event, chatId) => {
           if (event === 'member_approved' && chatId) {
-            router.push({ pathname: '/family', params: { groupId: chatId } } as any);
+            openFromTap(`/family?groupId=${q(chatId)}`);
           } else {
-            router.push('/group-invitations' as any);
+            openFromTap('/group-invitations');
           }
         },
         // A games turn push: land ON the table, not on the hub. An unknown game
         // or a blank room opens the hub, which is what /games does with params
         // it does not recognise anyway.
         (game, room) => {
-          router.push({ pathname: '/games', params: game && room ? { game, room } : {} } as any);
+          openFromTap({ pathname: '/games', params: game && room ? { game, room } : {} });
         },
-      );
-    }
+        (href) => { openFromTap(href); },
+    ];
+    if (Platform.OS !== 'web') cleanupListeners = attachTapHandler(...tapRoutes);
 
     return () => {
       if (Platform.OS !== 'web') {
@@ -834,6 +1027,7 @@ function RootLayoutInner() {
       cleanupCallListener();
       cleanupRekey();
       cleanupMsgNotif();
+      offHold();
       notifeeFg();
     };
   }, [router]);
@@ -1058,6 +1252,7 @@ function RootLayoutInner() {
           }}
         />
       )}
+      {covered && <View style={[StyleSheet.absoluteFill, { zIndex: 100000, backgroundColor: colors.bg }]} />}
     </GestureHandlerRootView>
     </FontReadyContext.Provider>
   );
