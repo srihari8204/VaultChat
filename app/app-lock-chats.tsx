@@ -31,7 +31,7 @@ import { listChats } from '../lib/chatService';
 import { friendlyError } from '../lib/friendlyError';
 import { verifyMpinRemote } from '../lib/onboarding';
 import {
-  getAllLocks, getLock, setChatLock, removeChatLock, verifyBiometric, verifyPin, hasBiometric,
+  getAllLocks, getLock, setChatLock, removeChatLock, verifyBiometric, tryChatPin, clearChatPinFails, hasBiometric,
   type LockedChat, type LockMethod,
 } from '../lib/chatLock';
 
@@ -178,13 +178,15 @@ export default function AppLockChatsScreen() {
     try {
       if (unlockMode === 'pin') {
         const lock = await getLock(chatId);
-        if (lock && !verifyPin(lock, unlockPin)) { setUnlockErr('Wrong PIN. Try again.'); setUnlockPin(''); return; }
+        const refused = lock ? await tryChatPin(lock, unlockPin) : null;
+        if (refused) { setUnlockErr(refused); setUnlockPin(''); return; }
       } else {
         if (unlockPin.length !== 6) { setUnlockErr('Enter your 6-digit account MPIN.'); return; }
         try {
           const userId = (await getCachedUser())?.id;
           if (!userId) { setUnlockErr('Sign in again to do this.'); return; }
           await verifyMpinRemote(userId, unlockPin);
+          await clearChatPinFails();
         } catch (e: any) {
           setUnlockPin('');
           setUnlockErr(e?.status === 401 ? 'Wrong MPIN. Try again.' : friendlyError(e, 'Could not check your MPIN. Please try again.'));

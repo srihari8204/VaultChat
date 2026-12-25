@@ -405,9 +405,9 @@ export default function LocationLockScreen() {
 
         <Text style={[st.h, { color: colors.text, marginTop: 22 }]}>Alerts</Text>
         <View style={[st.row, { gap: 8 }]}>
-          <TouchableOpacity onPress={() => router.push('/lock-settings')} style={[st.srcBtn, { borderColor: colors.border }]}>
+          <TouchableOpacity onPress={() => router.push('/lock-settings')} style={[st.srcBtn, { borderColor: colors.border, flexShrink: 1 }]}>
             <Ionicons name="options" size={16} color={colors.primary} />
-            <Text style={{ color: colors.text, fontSize: 13 }}>
+            <Text style={{ color: colors.text, fontSize: 13, flexShrink: 1 }} numberOfLines={1}>
               {[settings.alerts.siren && 'Siren', settings.alerts.vibration && 'Vibration',
                 settings.alerts.voice && 'Voice', settings.alerts.flash && 'Flash']
                 .filter(Boolean).join(' · ') || 'All off'} · {settings.alerts.graceS}s grace

@@ -159,7 +159,7 @@ export default function VaultCheckScreen() {
             )}
 
             <TouchableOpacity style={S.shareBtn} onPress={onShare} activeOpacity={0.85}>
-              <Ionicons name="share-outline" size={16} color="#000" />
+              <Ionicons name="share-outline" size={16} color="#fff" />
               <Text style={S.shareTxt}>Share this report</Text>
             </TouchableOpacity>
 
@@ -214,6 +214,6 @@ const makeStyles = (c: Palette) => StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
     backgroundColor: c.primary, borderRadius: 14, paddingVertical: 14, marginTop: 4,
   },
-  shareTxt: { color: '#000', fontSize: 14, fontWeight: '800' },
+  shareTxt: { color: '#fff', fontSize: 14, fontWeight: '800' },
   disclaimer: { color: c.textDim, fontSize: 11, lineHeight: 16, textAlign: 'center', marginTop: 14 },
 });

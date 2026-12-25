@@ -40,7 +40,7 @@ const SECURE_ACCOUNT_KEYS = [
   'vc_search_k_v1', 'vc_cache_dek', 'vc_session_salt', 'vc_session_sealed',
   'vc_did_ed25519_priv', 'vc_did_record', 'vaultchat_private_key', 'vaultchat_vault_id',
   'vc_secret_code_hash', 'vc_shadow_code_hash', 'vc_family_bg_key',
-  'vault_pin', 'vault_fake_pin', 'vault_manifest', 'vault_salt', 'vault_last_backup', 'vault_pin_fails',
+  'vault_pin', 'vault_fake_pin', 'vault_manifest', 'vault_salt', 'vault_last_backup', 'vault_pin_fails', 'chat_pin_fails',
   'vault_chat_code', 'vault_chat_code_expiry', 'vault_features_settings',
   'security_answers', 'user_profile', 'active_sessions', 'setup_complete',
   // The duress vault's wrapped keys, the wrong-PIN count that escalates towards
@@ -52,7 +52,7 @@ const quiet = async (fn: () => any) => { try { await fn(); } catch {} };
 
 // Folders the capture / pick / edit / print libraries leave their output in,
 // under the cache directory. All of it is the signed-in person's own media.
-const CACHE_OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|vault_open|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
+const CACHE_OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|vault_open|finance-export|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
 
 /**
  * Remove the account's readable media from the cache directory: decrypted

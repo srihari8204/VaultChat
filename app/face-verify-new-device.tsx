@@ -102,7 +102,7 @@ export default function FaceVerifyNewDeviceScreen() {
   }[stage];
 
   return (
-    <LinearGradient colors={["#FFFFFF","#020E1A","#FFFFFF"]} style={{flex:1}}>
+    <LinearGradient colors={["#061426","#020E1A","#061426"]} style={{flex:1}}>
       <View style={S.container}>
 
         {/* Header */}

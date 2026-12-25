@@ -324,7 +324,7 @@ export default function VaultFeaturesScreen() {
             <View style={{ flex: 1 }}>
               <Text style={styles.sectionTitle}>Decoy / Duress PIN</Text>
               <Text style={styles.sectionDesc}>
-                Set a separate PIN that opens a believable decoy vault — real and cryptographically isolated from your data.
+                Set a second PIN for the lock screen. It opens a decoy account with made-up chats, and your real chats stay locked.
               </Text>
             </View>
             <Ionicons name="chevron-forward" size={18} color={colors.textFaint} style={{ marginLeft: 'auto' }} />

@@ -458,10 +458,10 @@ export default function MeetingSchedulerScreen() {
             style={s.createBtn}
           >
             {saving ? (
-              <ActivityIndicator color={C.text} size="small" />
+              <ActivityIndicator color="#fff" size="small" />
             ) : (
               <>
-                <Ionicons name="calendar-sharp" size={20} color={C.text} />
+                <Ionicons name="calendar-sharp" size={20} color="#fff" />
                 <Text style={s.createBtnText}>Create Event</Text>
               </>
             )}
@@ -624,7 +624,7 @@ const makeS = (C: Pal) => StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
     paddingVertical: 15, borderRadius: 14,
   },
-  createBtnText: { color: C.text, fontSize: 16, fontWeight: '700', marginLeft: 8 },
+  createBtnText: { color: '#fff', fontSize: 16, fontWeight: '700', marginLeft: 8 },
 
   // Meeting list
   meetingCard: {

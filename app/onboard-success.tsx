@@ -43,8 +43,11 @@ export default function OnboardSuccess() {
         let enabled = false;
         try { enabled = await enableMfa(); }
         catch { Alert.alert("Couldn't turn on device lock", 'You can enable this later in Settings.'); enabled = true; }
-        if (!enabled && !hasDeviceSecurity) {
-          Alert.alert('No device security found', 'You can enable this later in Settings.');
+        if (!enabled) {
+          Alert.alert(
+            hasDeviceSecurity ? 'Device lock is off' : 'No device security found',
+            hasDeviceSecurity ? "It wasn't confirmed, so it was not turned on. You can do that later in Settings." : 'You can enable this later in Settings.',
+          );
         }
       }
       onboarding.reset();                                // wipe plaintext MPIN/answers

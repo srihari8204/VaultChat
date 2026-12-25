@@ -127,12 +127,13 @@ export type CacheEntryKind =
 
 // Same folders as lib/accountData.ts (purgeCacheFiles), which clears them on an
 // account switch.
-const OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
+const OUTPUT_DIRS = /^(ImagePicker|Camera|DocumentPicker|ImageManipulator|Print|AV|VideoThumbnails|Sharing|vault_open|finance-export|ReactNative-snapshot-image.*|vision-camera.*|mrousavy.*)$/i;
 const IMAGE_CACHE_DIR = /^(image_manager_disk_cache|.*ImageCache.*)$/i;   // Glide (Android), SDWebImage (iOS)
 
 /** How one TOP-LEVEL entry of the cache directory is treated. Pure. */
 export function classifyCacheEntry(name: string, isDirectory: boolean): CacheEntryKind {
   if (typeof name !== 'string' || !name || name === '.' || name === '..' || /[\\/]/.test(name)) return 'foreign';
+  if (/^ExponentAsset-/.test(name)) return 'foreign';   // the app's own sounds, unpacked: silent until restart without them
   if (!isDirectory) return 'file';
   if (OUTPUT_DIRS.test(name)) return 'outputDir';
   if (IMAGE_CACHE_DIR.test(name)) return 'imageCacheDir';

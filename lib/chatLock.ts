@@ -13,6 +13,7 @@ import * as LocalAuthentication from 'expo-local-authentication';
 import { Platform } from 'react-native';
 import { sha256 } from '@noble/hashes/sha2.js';
 import { bytesToHex } from '@noble/hashes/utils.js';
+import { clearPinFails, tryPin } from './pinThrottle';
 
 const KEY = 'vc_locked_chats';
 
@@ -77,6 +78,16 @@ export async function removeChatLock(chatId: string): Promise<void> {
 export function verifyPin(lock: LockedChat, pin: string): boolean {
   return !!lock.pinHash && lock.pinHash === hashPin(pin);
 }
+
+const FAILS_KEY = 'chat_pin_fails';
+/** Check a chat PIN under the wrong-PIN limit. Null when right, otherwise what
+ *  to tell the user. A 4-digit PIN could be guessed without any limit before. */
+export function tryChatPin(lock: LockedChat, pin: string): Promise<string | null> {
+  return tryPin(FAILS_KEY, () => verifyPin(lock, pin));
+}
+
+/** The account MPIN was accepted instead: the wait does not apply any more. */
+export const clearChatPinFails = (): Promise<void> => clearPinFails(FAILS_KEY);
 
 export async function verifyBiometric(reason = 'Unlock chat'): Promise<boolean> {
   if (Platform.OS === 'web') return true;

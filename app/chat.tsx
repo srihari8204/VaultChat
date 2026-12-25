@@ -68,7 +68,7 @@ import GifPicker from '../components/GifPicker';
 import { LinearGradient } from 'expo-linear-gradient';
 import { getWallpaper, type WallpaperConfig } from './chat-wallpaper';
 import { getBubbleColors } from './chat-themes';
-import { getLock, verifyBiometric, verifyPin, type LockedChat } from '../lib/chatLock';
+import { getLock, verifyBiometric, tryChatPin, type LockedChat } from '../lib/chatLock';
 import { preloadViewedOnce, isViewedOnce, isViewedOnceSync, onViewedOnce } from '../lib/viewOnceStore';
 import { preloadRevoked, isRevokedSync, wipeRevokedMedia } from '../lib/protectedMedia';
 
@@ -2086,14 +2086,14 @@ export default function ChatScreen() {
   // start open, so a locked chat flashed its messages (and marked them read).
   const [lockChecked, setLockChecked] = useState(false);
   const [lockPin, setLockPin] = useState('');
-  const [lockErr, setLockErr] = useState(false);
+  const [lockErr, setLockErr] = useState<string | null>(null);
   useFocusEffect(useCallback(() => {
     let cancel = false;
     (async () => {
       const lock = await getLock(chatId);
       if (cancel) return;
       setLockInfo(lock);
-      setLockPin(''); setLockErr(false);
+      setLockPin(''); setLockErr(null);
       if (!lock) { setLockOpen(true); setLockChecked(true); return; }
       // Already unlocked while this chat has been open (e.g. coming back from
       // its media gallery) → don't ask again.
@@ -2107,9 +2107,16 @@ export default function ChatScreen() {
     return () => { cancel = true; };
   }, [chatId]));
 
-  const submitLockPin = useCallback(() => {
-    if (lockInfo && verifyPin(lockInfo, lockPin)) { grantChatAccess(chatId); setLockOpen(true); setLockErr(false); setLockPin(''); }
-    else setLockErr(true);
+  const lockPinBusy = useRef(false);
+  const submitLockPin = useCallback(async () => {
+    if (!lockInfo || !lockPin || lockPinBusy.current) return;
+    lockPinBusy.current = true;
+    try {
+      const refused = await tryChatPin(lockInfo, lockPin);
+      setLockPin('');
+      setLockErr(refused);
+      if (!refused) { grantChatAccess(chatId); setLockOpen(true); }
+    } finally { lockPinBusy.current = false; }
   }, [lockInfo, lockPin, chatId]);
 
   // Unlock grants last only while this chat is open.
@@ -3211,7 +3218,7 @@ export default function ChatScreen() {
               <TextInput
                 style={S.lockGateInput}
                 value={lockPin}
-                onChangeText={(t) => { setLockPin(t); setLockErr(false); }}
+                onChangeText={(t) => { setLockPin(t); setLockErr(null); }}
                 keyboardType="number-pad"
                 secureTextEntry
                 maxLength={8}
@@ -3219,10 +3226,11 @@ export default function ChatScreen() {
                 placeholderTextColor={colors.textFaint}
                 onSubmitEditing={submitLockPin}
               />
-              {lockErr && <Text style={S.lockGateErr}>Incorrect PIN</Text>}
+              {!!lockErr && <Text style={S.lockGateErr}>{lockErr}</Text>}
               <TouchableOpacity style={[S.lockGateBtn, { marginTop: 12 }]} onPress={submitLockPin}>
                 <Text style={S.lockGateBtnTxt}>Unlock</Text>
               </TouchableOpacity>
+              <Text style={[S.lockGateSub, { marginTop: 14 }]}>Forgot it? Remove the lock in Settings, Chat locks.</Text>
             </View>
           )}
 

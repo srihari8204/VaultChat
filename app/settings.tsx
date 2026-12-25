@@ -414,7 +414,7 @@ export default function SettingsScreen() {
           <LinkRow icon="speedometer-outline" title="Privacy dashboard" sub="Your privacy score and what is protecting you" onPress={() => router.push('/privacy-dashboard' as any)} />
           <LinkRow icon="checkmark-done-outline" title="Read receipts" sub="Control who sees when you have read a message" onPress={() => router.push('/receipt-control' as any)} />
           <LinkRow icon="time-outline" title="Last seen & privacy" sub="Last seen, read receipts, who can find you" onPress={() => router.push('/last-seen-privacy' as any)} />
-          <LinkRow icon="flame-outline" title="Memory Shield" sub="Panic wipe, auto-destruct, failed-login limit" onPress={() => router.push('/memoryshield' as any)} last />
+          <LinkRow icon="flame-outline" title="Memory Shield" sub="Erase VaultChat from this phone" onPress={() => router.push('/memoryshield' as any)} last />
         </View>
       </View>
 
@@ -431,7 +431,6 @@ export default function SettingsScreen() {
           <LinkRow icon="eye-off-outline" title="Hidden chats" sub="PIN-gated chats, hidden from the list" onPress={() => router.push('/hidden-chats' as any)} />
           <LinkRow icon="lock-closed-outline" title="Chat locks" sub="Lock individual chats with fingerprint or PIN" onPress={() => router.push('/app-lock-chats' as any)} />
           <LinkRow icon="desktop-outline" title="Active devices" sub="Where you're signed in" onPress={() => router.push('/login-history' as any)} />
-          <LinkRow icon="mail-unread-outline" title="Message requests" sub="Messages from people you have not accepted" onPress={() => router.push('/msgrequests' as any)} />
           <LinkRow icon="pie-chart-outline" title="Storage & data" sub="What is using space on this device" onPress={() => router.push('/storage-manager' as any)} />
           <LinkRow icon="cloud-offline-outline" title="Offline mode" sub="What works without a connection, and the pending queue" onPress={() => router.push('/offline-mode' as any)} />
           <LinkRow icon="glasses-outline" title="Ghost Mode contacts" sub="Hidden online, typing, read, last-seen" onPress={() => router.push('/ghost-mode' as any)} />

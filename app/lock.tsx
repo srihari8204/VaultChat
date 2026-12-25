@@ -253,7 +253,7 @@ export default function LockScreen() {
       >
         {/* Time Display */}
         <View style={S.clockWrap}>
-          <Text style={S.clock}>{time}</Text>
+          <Text style={S.clock} numberOfLines={1} adjustsFontSizeToFit>{time}</Text>
           <Text style={S.date}>{today}</Text>
         </View>
 

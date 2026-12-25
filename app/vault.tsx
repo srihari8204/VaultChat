@@ -17,6 +17,7 @@ import {
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as SecureStore from 'expo-secure-store';
+import { tryPin } from '../lib/pinThrottle';
 import * as DocumentPicker from 'expo-document-picker';
 import * as ImagePicker from 'expo-image-picker';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -65,21 +66,6 @@ const FAILS_KEY = 'vault_pin_fails';   // SecureStore: wrong-PIN count + when th
 // absolute, and iOS moves the app's folder on every update, after which the
 // saved path pointed nowhere and no vault file could be opened.
 const encPathOf = (f: VaultFile) => VAULT_DIR + f.id + '.enc';
-
-// Wrong-PIN throttle: five free tries, then a wait that doubles up to an hour.
-// Kept in SecureStore so closing the app does not reset it.
-const FREE_TRIES = 5;
-const waitAfter = (n: number) => (n < FREE_TRIES ? 0 : Math.min(60_000 * 2 ** (n - FREE_TRIES), 3_600_000));
-async function readFails(): Promise<{ n: number; until: number }> {
-  try {
-    const v = JSON.parse((await SecureStore.getItemAsync(FAILS_KEY)) || '{}');
-    return { n: Number(v.n) || 0, until: Number(v.until) || 0 };
-  } catch { return { n: 0, until: 0 }; }
-}
-function waitText(ms: number): string {
-  const min = Math.ceil(ms / 60_000);
-  return min <= 1 ? 'a minute' : `${min} minutes`;
-}
 
 function formatSize(bytes: number): string {
   if (bytes < 1024)       return `${bytes} B`;
@@ -132,18 +118,9 @@ function PinGate({ onUnlock, onBack }: { onUnlock: (pin: string) => void; onBack
   };
 
   const check = async (code: string) => {
-    const fails = await readFails();
-    const wait = fails.until - Date.now();
-    if (wait > 0) { reject(`Too many wrong PINs. Try again in ${waitText(wait)}.`); return; }
-    if (code === saved) {
-      if (fails.n) await SecureStore.deleteItemAsync(FAILS_KEY).catch(() => {});
-      onUnlock(code);
-      return;
-    }
-    const n = fails.n + 1;
-    const pause = waitAfter(n);
-    await SecureStore.setItemAsync(FAILS_KEY, JSON.stringify({ n, until: Date.now() + pause })).catch(() => {});
-    reject(pause ? `Incorrect PIN. Try again in ${waitText(pause)}.` : 'Incorrect PIN. Try again.');
+    const refused = await tryPin(FAILS_KEY, () => code === saved);
+    if (refused) reject(refused);
+    else onUnlock(code);
   };
 
   const handleKey = async (key: string) => {
